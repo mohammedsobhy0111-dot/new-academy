@@ -31,18 +31,30 @@ import {
   FIELD_LIMITS,
   studentBelongsToTeacher,
   SUBJECT_OPTIONS,
+  type Accomplishment,
+  type Announcement,
+  type AuditLogEntry,
   type ClassGroup,
   type ClassSession,
+  type FormResponse,
+  type Honor,
+  type LessonSummary,
   type ParentAlert,
+  type PortalRegistration,
   type ScheduleItem,
   type Student,
   type StudentRecord,
   type StudentTeacherLink,
+  type SupportMessage,
+  type SurveyForm,
+  type TeacherPageTab,
   type TeacherProfile,
+  type TeacherTask,
 } from '../../types';
 import { recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
 import type { ContentSubTab } from './PortalContentManager';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
+import { TeacherVisualAnalytics } from './TeacherVisualAnalytics';
 import { TableExportActions } from '../center/TableExportActions';
 
 export type OverviewTargetSection =
@@ -77,6 +89,17 @@ interface TeacherOverviewProps {
   schedules: ScheduleItem[];
   parentAlerts: ParentAlert[];
   teacherProfiles: TeacherProfile[];
+  teacherPageTabs?: TeacherPageTab[];
+  registrations?: PortalRegistration[];
+  honors?: Honor[];
+  summaries?: LessonSummary[];
+  announcements?: Announcement[];
+  accomplishments?: Accomplishment[];
+  teacherTasks?: TeacherTask[];
+  supportMessages?: SupportMessage[];
+  forms?: SurveyForm[];
+  formResponses?: FormResponse[];
+  auditLogs?: AuditLogEntry[];
   isEmptyCenter: boolean;
   seeding: boolean;
   onSeedData: () => void;
@@ -113,6 +136,17 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
   schedules,
   parentAlerts,
   teacherProfiles,
+  teacherPageTabs = [],
+  registrations = [],
+  honors = [],
+  summaries = [],
+  announcements = [],
+  accomplishments = [],
+  teacherTasks = [],
+  supportMessages = [],
+  forms = [],
+  formResponses = [],
+  auditLogs = [],
   isEmptyCenter,
   seeding,
   onSeedData,
@@ -125,6 +159,7 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
 }) => {
   // Quick inline "+ إضافة معلم جديد" state for Top / Center Admin
   const [showAddTeacherForm, setShowAddTeacherForm] = useState(false);
+  const [adminReportTeacherId, setAdminReportTeacherId] = useState<string>('all');
   const [newName, setNewName] = useState('');
   const [newSubject, setNewSubject] = useState<string>(SUBJECT_OPTIONS[0]);
   const [newCustomSubject, setNewCustomSubject] = useState('');
@@ -367,6 +402,11 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
   //    (Strictly NO adding students, NO support inbox, NO impersonating sheets)
   // ============================================================================
   if (!scopedTeacher && isCenterAdmin) {
+    const selectedAdminTeacher =
+      adminReportTeacherId === 'all'
+        ? null
+        : mergedTeachers.find((t) => t.id === adminReportTeacherId) || null;
+
     return (
       <div className="space-y-6">
         {/* Clean Action Header */}
@@ -374,10 +414,10 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
           <div>
             <p className="text-xs font-medium text-[#8A641E] mb-1">{todayDateFormatted}</p>
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#0F1E2E]">
-              لوحة الإجماليات وإدارة المنصة
+              إدارة السنتر، الصلاحيات، والتقارير التحليلية
             </h1>
             <p className="text-sm text-[#4A5568] mt-1">
-              ملخص شامل لأعداد الطلاب والمصاريف والحصص عبر السنتر، مع التحكم الكامل في واجهة الموقع، قسم حاجات تهمك، وإدارة المعلمين والصلاحيات.
+              لوحة الإدارة العليا لإضافة المعلمين ومنح الصلاحيات واستعراض الرسومات البيانية وإحصائيات كل معلم والسنتر بالكامل — إضافة الطلاب تتم من حساب كل معلم فقط.
             </p>
           </div>
 
@@ -697,6 +737,89 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
           </form>
         )}
 
+        {/* Admin Scope Switcher: Whole Center vs Individual Teacher Visual Reports */}
+        <div className="bg-white border border-[#E5E0D5] rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-bold text-[#0F1E2E]">
+                تقارير ورسومات بيانية لكل معلم والسنتر
+              </h2>
+              <p className="text-xs text-[#64748B]">
+                اختر «التقرير العام» لمقارنة جميع المعلمين، أو اختر أي معلم لعرض تقاريره ورسوماته البيانية المستقلة
+              </p>
+            </div>
+            {selectedAdminTeacher && (
+              <button
+                type="button"
+                onClick={() => setAdminReportTeacherId('all')}
+                className="text-xs font-bold text-[#0B3B32] hover:underline cursor-pointer"
+              >
+                العودة للتقرير العام للسنتر ←
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAdminReportTeacherId('all')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                adminReportTeacherId === 'all'
+                  ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                  : 'bg-[#FAF8F5] border-[#D8D1C4] text-[#0F1E2E] hover:border-[#9E7221]'
+              }`}
+            >
+              التقرير العام للسنتر (كل المعلمين · {mergedTeachers.length})
+            </button>
+            {mergedTeachers.map((tp) => {
+              const active = adminReportTeacherId === tp.id;
+              const stats = teacherStatsMap.get(tp.id);
+              return (
+                <button
+                  key={tp.id}
+                  type="button"
+                  onClick={() => setAdminReportTeacherId(tp.id)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-[#9E7221] border-[#9E7221] text-white'
+                      : 'bg-[#FAF8F5] border-[#D8D1C4] text-[#0F1E2E] hover:border-[#0B3B32]'
+                  }`}
+                >
+                  {tp.name} ({tp.subject}) · {stats?.studentCount ?? 0} طالب
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Corporate Recharts Visual Analytics & 360° Diagnostics */}
+        <TeacherVisualAnalytics
+          mode={selectedAdminTeacher ? 'teacher_report' : 'center_overview'}
+          teacher={selectedAdminTeacher}
+          teacherProfiles={mergedTeachers}
+          students={students}
+          records={records}
+          sessions={sessions}
+          groups={groups}
+          parentAlerts={parentAlerts}
+          studentLinks={studentLinks}
+          teacherPageTabs={teacherPageTabs}
+          schedules={schedules}
+          registrations={registrations}
+          honors={honors}
+          summaries={summaries}
+          announcements={announcements}
+          accomplishments={accomplishments}
+          teacherTasks={teacherTasks}
+          supportMessages={supportMessages}
+          forms={forms}
+          formResponses={formResponses}
+          auditLogs={auditLogs}
+          onInspectTeacher={(tid) => setAdminReportTeacherId(tid)}
+          onOpenStudentById={onOpenStudentById}
+          onNavigateAction={(target, tab) => onNavigate(target, tab)}
+        />
+
         {/* Read-Only Per-Teacher Aggregate Summary Table */}
         <div className="bg-white border border-[#E5E0D5] rounded-2xl overflow-hidden">
           <div className="px-6 py-4 border-b border-[#E5E0D5] flex flex-wrap items-center justify-between gap-3">
@@ -818,17 +941,27 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
                           : '—'}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenTeacherSheet
-                              ? onOpenTeacherSheet(teacher.id)
-                              : onNavigate('students')
-                          }
-                          className="px-3 py-1.5 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
-                        >
-                          فتح الشيت
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAdminReportTeacherId(teacher.id);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="px-3 py-1.5 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+                          >
+                            الرسومات والتقرير
+                          </button>
+                          {onOpenTeacherSheet && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenTeacherSheet(teacher.id)}
+                              className="px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-xs font-semibold rounded-lg hover:border-[#0B3B32] cursor-pointer"
+                            >
+                              الطلاب (للعرض)
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -991,6 +1124,44 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
           </p>
         </div>
       </div>
+
+      {/* Corporate Visual Analytics & 360° Diagnostics for this Individual Teacher */}
+      <TeacherVisualAnalytics
+        mode="teacher_report"
+        teacher={
+          mergedTeachers.find((t) => t.id === scopedTeacher?.id) ||
+          (scopedTeacher
+            ? {
+                id: scopedTeacher.id,
+                name: scopedTeacher.name,
+                subject: scopedTeacher.subject,
+                displayOrder: 1,
+                isVisible: true,
+              }
+            : null)
+        }
+        teacherProfiles={mergedTeachers}
+        students={students}
+        records={records}
+        sessions={sessions}
+        groups={groups}
+        parentAlerts={parentAlerts}
+        studentLinks={studentLinks}
+        teacherPageTabs={teacherPageTabs}
+        schedules={schedules}
+        registrations={registrations}
+        honors={honors}
+        summaries={summaries}
+        announcements={announcements}
+        accomplishments={accomplishments}
+        teacherTasks={teacherTasks}
+        supportMessages={supportMessages}
+        forms={forms}
+        formResponses={formResponses}
+        auditLogs={auditLogs}
+        onOpenStudentById={onOpenStudentById}
+        onNavigateAction={(target, tab) => onNavigate(target, tab)}
+      />
 
       {/* Ordered Sequential Teacher Workflow */}
       <div className="space-y-2.5">

@@ -24,6 +24,7 @@ interface RegistrationsManagerProps {
   teacherProfiles?: TeacherProfile[];
   scopedTeacher?: ScopedTeacherContext | null;
   isCenterAdmin?: boolean;
+  allowConvertToStudent?: boolean;
   auditActor?: AuditActorContext;
   ownerId: string;
 }
@@ -35,6 +36,7 @@ export const RegistrationsManager: React.FC<RegistrationsManagerProps> = ({
   teacherProfiles = [],
   scopedTeacher = null,
   isCenterAdmin = true,
+  allowConvertToStudent = true,
   auditActor,
   ownerId,
 }) => {
@@ -248,7 +250,7 @@ export const RegistrationsManager: React.FC<RegistrationsManagerProps> = ({
           </p>
         </div>
 
-        {pendingConvertList.length > 0 && (
+        {allowConvertToStudent && pendingConvertList.length > 0 && (
           <button
             type="button"
             disabled={bulkSyncing}
@@ -264,6 +266,12 @@ export const RegistrationsManager: React.FC<RegistrationsManagerProps> = ({
           </button>
         )}
       </div>
+
+      {!allowConvertToStudent && (
+        <div className="p-3.5 rounded-xl bg-[#FAF5EB] border border-[#9E7221]/40 text-xs font-semibold text-[#8A641E]">
+          لوحة الإدارة تعرض طلبات التسجيل للمراجعة — إضافة الطالب لشيت أي معلم تتم حصراً من حساب المعلم نفسه.
+        </div>
+      )}
 
       {syncNotice && (
         <div className="p-3.5 rounded-xl bg-[#ECFDF5] border border-[#10B981]/30 flex items-center justify-between gap-3 text-xs text-[#065F46]">
@@ -520,15 +528,21 @@ export const RegistrationsManager: React.FC<RegistrationsManagerProps> = ({
                     <td className="py-3.5 px-4 whitespace-nowrap">
                       <div className="flex items-center gap-2">
                         {reg.status !== 'مسجل بالسنتر' ? (
-                          <button
-                            type="button"
-                            disabled={convertingId === reg.id}
-                            onClick={() => convertToStudent(reg)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0F1E2E] text-white text-xs font-semibold rounded hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
-                          >
-                            <UserPlus className="w-3.5 h-3.5" />
-                            <span>إضافة للطلاب</span>
-                          </button>
+                          allowConvertToStudent ? (
+                            <button
+                              type="button"
+                              disabled={convertingId === reg.id}
+                              onClick={() => convertToStudent(reg)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0F1E2E] text-white text-xs font-semibold rounded hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+                            >
+                              <UserPlus className="w-3.5 h-3.5" />
+                              <span>إضافة للطلاب</span>
+                            </button>
+                          ) : (
+                            <span className="text-[11px] font-semibold text-[#64748B]">
+                              تُضاف من حساب المعلم
+                            </span>
+                          )
                         ) : (
                           <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D6E52]">
                             <CheckCircle2 className="w-3.5 h-3.5" />

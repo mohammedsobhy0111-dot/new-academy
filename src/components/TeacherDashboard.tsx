@@ -12,21 +12,21 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
-  Award,
   BellRing,
   BookOpen,
+  Check,
+  ChevronDown,
+  ChevronUp,
   ClipboardCheck,
-  ClipboardList,
-  FilePlus2,
+  Copy,
   GraduationCap,
   KeyRound,
-  Layers,
   LayoutDashboard,
   Lock,
   LogIn,
   LogOut,
-  MessageSquare,
   Palette,
+  Settings,
   ShieldAlert,
   ShieldCheck,
   UserPlus,
@@ -76,6 +76,7 @@ import {
   type TeacherTask,
 } from '../types';
 import type { AuditActorContext } from '../utils/auditLog';
+import { isSystemConfigTab } from '../utils/methodologyConfig';
 import { syncRegistrationsToTeacherSheets } from '../utils/registrationSync';
 import { AppearanceCustomizer } from './teacher/AppearanceCustomizer';
 import { AuthorizedTeachersManager } from './teacher/AuthorizedTeachersManager';
@@ -124,7 +125,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 }) => {
   const [section, setSection] = useState<TeacherSection>('students');
   const [contentTab, setContentTab] = useState<ContentSubTab>('announcements');
+  const [overviewSubTab, setOverviewSubTab] = useState<'summary' | 'groups' | 'manual'>('summary');
+  const [inboxSubTab, setInboxSubTab] = useState<'registrations' | 'support'>('registrations');
+  const [contentHubTab, setContentHubTab] = useState<
+    'portal' | 'page_tabs' | 'subject_tabs' | 'surveys'
+  >('portal');
+  const [settingsSubTab, setSettingsSubTab] = useState<'teachers' | 'appearance' | 'access'>(
+    'teachers'
+  );
+  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
   const [authError, setAuthError] = useState<string | null>(null);
+  const [unauthorizedHost, setUnauthorizedHost] = useState<string | null>(null);
+  const [copiedHost, setCopiedHost] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [seeding, setSeeding] = useState(false);
 
@@ -154,7 +166,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [prefillSheet, setPrefillSheet] = useState<{
     teacherId?: string;
     gradeLevel?: string;
+    monthPrefix?: string;
   } | null>(null);
+  const [prefillSessionId, setPrefillSessionId] = useState<string | null>(null);
+  const [alertsInitialFilter, setAlertsInitialFilter] = useState<
+    'all' | 'pending' | 'sent' | 'absence' | 'reports'
+  >('all');
   const [prefillStudentId, setPrefillStudentId] = useState<string | null>(null);
   const [selectedSheetTeacherId, setSelectedSheetTeacherId] = useState<string | null>(null);
   const syncedRegIdsRef = useRef<Set<string>>(new Set());
@@ -259,14 +276,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       if (cancelled) return;
       if (matchedTop) {
-        const defaultSheetId = DEFAULT_TEACHER_PROFILES[0]?.id || 'tch_mohammed_sobhy';
         setResolvedTopAdminEmail(activeTopEmail);
         setIsTopOwner(true);
         setIsAllowlistedTeacher(true);
         setAuthRecord(null);
-        setActiveTeacherId((prev) => prev || defaultSheetId);
-        setSelectedSheetTeacherId((prev) => prev || defaultSheetId);
-        setSection('students');
+        setActiveTeacherId(null);
+        setSelectedSheetTeacherId(null);
+        setSection('overview');
+        setOverviewSubTab('summary');
         setCheckingAccess(false);
         return;
       }
@@ -287,10 +304,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             setSelectedSheetTeacherId(data.teacherProfileId);
             setSection('students');
           } else {
-            const defaultSheetId = DEFAULT_TEACHER_PROFILES[0]?.id || 'tch_mohammed_sobhy';
-            setActiveTeacherId((prev) => prev || defaultSheetId);
-            setSelectedSheetTeacherId((prev) => prev || defaultSheetId);
-            setSection('students');
+            setActiveTeacherId(null);
+            setSelectedSheetTeacherId(null);
+            setSection('overview');
+            setOverviewSubTab('summary');
           }
         } else {
           setAuthRecord(null);
@@ -682,6 +699,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const handleLogin = async () => {
     setAuthError(null);
+    setUnauthorizedHost(null);
+    setCopiedHost(false);
     setSigningIn(true);
     try {
       await signInWithPopup(auth, googleProvider);
@@ -696,8 +715,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           'قام المتصفح بحظر نافذة تسجيل الدخول المنبثقة. يرجى السماح بالنوافذ المنبثقة لهذا الموقع ثم المحاولة مرة أخرى.'
         );
       } else if (code === 'auth/unauthorized-domain') {
+        const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+        setUnauthorizedHost(currentHost || null);
         setAuthError(
-          `هذا النطاق (${typeof window !== 'undefined' ? window.location.hostname : ''}) غير مضاف في قائمة النطاقات المصرح بها داخل إعدادات Firebase Authentication.`
+          'هذا النطاق غير مضاف (أو مضاف بحرف مختلف) في قائمة النطاقات المصرح بها داخل إعدادات Firebase Authentication للمشروع الحالي.'
         );
       } else if (code === 'auth/network-request-failed') {
         setAuthError(
@@ -738,9 +759,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return Array.from(byId.values()).sort((a, b) => a.displayOrder - b.displayOrder);
   }, [teacherProfiles]);
 
-  const effectiveTeacherId = !isCenterAdmin
-    ? boundProfileId
-    : activeTeacherId || selectedSheetTeacherId || mergedTeacherProfiles[0]?.id || null;
+  const effectiveTeacherId = !isCenterAdmin ? boundProfileId : activeTeacherId;
 
   const activeTeacherProfile = useMemo(() => {
     if (!effectiveTeacherId) return null;
@@ -1188,7 +1207,31 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </p>
           </div>
           {authError && (
-            <div className="p-3 rounded-lg bg-[#FEF2F2] text-xs text-[#B91C1C]">{authError}</div>
+            <div className="p-3.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#B91C1C] space-y-2.5 text-right">
+              <p className="leading-relaxed">{authError}</p>
+              {unauthorizedHost && (
+                <div className="bg-white border border-[#FECACA] rounded-lg p-2.5 flex items-center justify-between gap-2">
+                  <code
+                    dir="ltr"
+                    className="font-mono text-[11px] text-[#0F1E2E] select-all break-all text-left"
+                  >
+                    {unauthorizedHost}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(unauthorizedHost);
+                      setCopiedHost(true);
+                      setTimeout(() => setCopiedHost(false), 2000);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#0B3B32] text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                  >
+                    {copiedHost ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedHost ? 'تم النسخ' : 'نسخ النطاق'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
           )}
           <button
             type="button"
@@ -1396,104 +1439,200 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const pendingParentAlertsCount = scopedAlerts.filter((a) => a.status === 'جديد').length;
   const unreadSupportCount = scopedSupportMessages.filter((m) => m.status === 'جديد').length;
+  const pendingRegistrationsCount = scopedOverviewRegistrations.filter(
+    (r) => r.status === 'جديد'
+  ).length;
 
-  const navItems: {
+  const navigateToSection = (target: string, tab?: ContentSubTab) => {
+    if (tab) setContentTab(tab);
+    if (target === 'groups') {
+      setOverviewSubTab('groups');
+      setSection('overview');
+    } else if (target === 'manual') {
+      setOverviewSubTab('manual');
+      setSection('overview');
+    } else if (target === 'overview') {
+      setOverviewSubTab('summary');
+      setSection('overview');
+    } else if (target === 'support_inbox') {
+      setInboxSubTab('support');
+      setSection('registrations');
+    } else if (target === 'registrations') {
+      setInboxSubTab('registrations');
+      setSection('registrations');
+    } else if (target === 'honors') {
+      setContentTab('honors');
+      setContentHubTab('portal');
+      setSection('content');
+    } else if (target === 'teacher_page_tabs') {
+      setContentHubTab('page_tabs');
+      setSection('content');
+    } else if (target === 'subject_tabs') {
+      setContentHubTab('subject_tabs');
+      setSection('content');
+    } else if (target === 'surveys') {
+      setContentHubTab('surveys');
+      setSection('content');
+    } else if (target === 'content') {
+      setContentHubTab('portal');
+      setSection('content');
+    } else if (target === 'appearance') {
+      setSettingsSubTab('appearance');
+      setSection('teachers');
+    } else if (target === 'access') {
+      setSettingsSubTab('access');
+      setSection('teachers');
+    } else if (target === 'teachers') {
+      setSettingsSubTab('teachers');
+      setSection('teachers');
+    } else {
+      setSection(target as TeacherSection);
+    }
+  };
+
+  type NavItem = {
     id: TeacherSection;
     label: string;
+    subtitle: string;
     icon: React.ReactNode;
     badgeCount?: number;
-  }[] = [
-    {
-      id: 'students',
-      label: `شيت الطلاب والسنوات والشهور (${scopedStudents.length})`,
-      icon: <Users className="w-4 h-4" />,
-    },
-    {
-      id: 'sessions',
-      label: `الحصص والامتحان والغياب (${scopedOverviewSessions.length})`,
-      icon: <ClipboardCheck className="w-4 h-4" />,
-    },
-    {
-      id: 'parent_alerts',
-      label: 'التقارير وتنبيهات الواتساب',
-      icon: <BellRing className="w-4 h-4" />,
-      badgeCount: pendingParentAlertsCount,
-    },
-    {
-      id: 'manual',
-      label: `المصاريف والدرجات (${scopedRecords.length})`,
-      icon: <FilePlus2 className="w-4 h-4" />,
-    },
-    {
-      id: 'groups',
-      label: `المجموعات والربط (${scopedGroups.length})`,
-      icon: <Layers className="w-4 h-4" />,
-    },
-    {
-      id: 'overview',
-      label: isCenterAdmin ? 'إدارة السنتر والتقارير العامة' : 'مسار العمل والبحث بالكود',
-      icon: <LayoutDashboard className="w-4 h-4" />,
-    },
-    {
-      id: 'surveys',
-      label: `الفورم والاستطلاعات (${sheetForms.length})`,
-      icon: <ClipboardList className="w-4 h-4" />,
-    },
-    {
-      id: 'teacher_page_tabs',
-      label: 'تابات وشهور صفحتي',
-      icon: <Layers className="w-4 h-4" />,
-    },
-    {
-      id: 'subject_tabs',
-      label: 'تبويبات المادة والخطط والصور',
-      icon: <BookOpen className="w-4 h-4" />,
-    },
-    {
-      id: 'content',
-      label: isCenterAdmin ? 'المواعيد والملخصات وحاجات تهمك' : 'المواعيد والملخصات والإنجازات',
-      icon: <BookOpen className="w-4 h-4" />,
-    },
-    {
-      id: 'honors',
-      label: `أوائل الطلاب والتكريمات (${scopedHonors.length})`,
-      icon: <Award className="w-4 h-4" />,
-    },
-    {
-      id: 'support_inbox',
-      label: 'رسائل الدعم الواردة',
-      icon: <MessageSquare className="w-4 h-4" />,
-      badgeCount: unreadSupportCount,
-    },
-    {
-      id: 'registrations',
-      label: `طلبات التسجيل (${scopedOverviewRegistrations.length})`,
-      icon: <UserPlus className="w-4 h-4" />,
-    },
-    {
-      id: 'teachers',
-      label: isCenterAdmin ? 'إدارة المعلمين وكلمات المرور' : 'ملفي وكلمة المرور',
-      icon: <GraduationCap className="w-4 h-4" />,
-    },
-    ...(isCenterAdmin
-      ? [
-          {
-            id: 'appearance' as TeacherSection,
-            label: 'تصميم وإظهار/إخفاء الأقسام',
-            icon: <Palette className="w-4 h-4" />,
-          },
-        ]
-      : []),
-    ...(isPrimaryOwner
-      ? [
-          {
-            id: 'access' as TeacherSection,
-            label: 'صلاحيات المعلمين والإدارة العليا',
-            icon: <ShieldCheck className="w-4 h-4" />,
-          },
-        ]
-      : []),
-  ];
+  };
+
+  const navGroups: { groupId: string; groupTitle: string; items: NavItem[] }[] = isCenterAdmin
+    ? [
+        {
+          groupId: 'admin_core',
+          groupTitle: '1. الإدارة والتقارير والرسومات البيانية',
+          items: [
+            {
+              id: 'overview',
+              label: 'التقارير والرسومات البيانية',
+              subtitle: `السنتر بالكامل · تقارير كل معلم · ${groups.length} مجموعة`,
+              icon: <LayoutDashboard className="w-5 h-5" />,
+            },
+            {
+              id: 'teachers',
+              label: 'إدارة المعلمين والصلاحيات والتصميم',
+              subtitle: 'إضافة معلم · صلاحيات البريد · تصميم البوابة',
+              icon: <Settings className="w-5 h-5" />,
+            },
+          ],
+        },
+        {
+          groupId: 'daily',
+          groupTitle: '2. متابعة الشيتات والحصص والغياب (للعرض)',
+          items: [
+            {
+              id: 'students',
+              label: `شيتات المعلمين والطلاب (${students.length})`,
+              subtitle: 'عرض الشهور والصفوف بدون إضافة طلاب',
+              icon: <Users className="w-5 h-5" />,
+            },
+            {
+              id: 'sessions',
+              label: `سجل الحصص والامتحانات (${sessions.length})`,
+              subtitle: 'متابعة الحضور والدرجات والبنود',
+              icon: <ClipboardCheck className="w-5 h-5" />,
+            },
+            {
+              id: 'parent_alerts',
+              label: 'تنبيهات ولي الأمر والغياب',
+              subtitle: 'مراقبة الغياب وتنبيهات الواتساب',
+              icon: <BellRing className="w-5 h-5" />,
+              badgeCount: pendingParentAlertsCount,
+            },
+          ],
+        },
+        {
+          groupId: 'portal',
+          groupTitle: '3. البوابة والطلبات والمحتوى',
+          items: [
+            {
+              id: 'registrations',
+              label: 'طلبات التسجيل ورسائل الدعم',
+              subtitle: `طلبات واردة (${registrations.length}) · الدعم`,
+              icon: <UserPlus className="w-5 h-5" />,
+              badgeCount: pendingRegistrationsCount + unreadSupportCount,
+            },
+            {
+              id: 'content',
+              label: 'محتوى البوابة والأوائل والفورم',
+              subtitle: `المواعيد · حاجات تهمك · الأوائل (${honors.length})`,
+              icon: <BookOpen className="w-5 h-5" />,
+            },
+          ],
+        },
+      ]
+    : [
+        {
+          groupId: 'daily',
+          groupTitle: '1. متابعة الطلاب والشغل اليومي',
+          items: [
+            {
+              id: 'students',
+              label: `الشهر والصفوف والطلاب (${scopedStudents.length})`,
+              subtitle: 'إضافة طالب · الشهور · ملفات الطلاب',
+              icon: <Users className="w-5 h-5" />,
+            },
+            {
+              id: 'sessions',
+              label: `الحصص والغياب والامتحانات (${scopedOverviewSessions.length})`,
+              subtitle: 'رصد الحضور · الدرجات · البنود المفتوحة',
+              icon: <ClipboardCheck className="w-5 h-5" />,
+            },
+            {
+              id: 'parent_alerts',
+              label: 'تنبيهات ولي الأمر والغياب',
+              subtitle: 'ربط الغياب · واتساب · بنود التقرير',
+              icon: <BellRing className="w-5 h-5" />,
+              badgeCount: pendingParentAlertsCount,
+            },
+          ],
+        },
+        {
+          groupId: 'reports_inbox',
+          groupTitle: '2. الرسومات البيانية والتقارير والطلبات',
+          items: [
+            {
+              id: 'overview',
+              label: 'الرسومات البيانية والتقارير والمالية',
+              subtitle: `إحصائياتك البصرية · ${scopedGroups.length} مجموعة · المالية`,
+              icon: <LayoutDashboard className="w-5 h-5" />,
+            },
+            {
+              id: 'registrations',
+              label: 'الطلبات ورسائل الدعم',
+              subtitle: `تسجيل الطلاب الجدد (${scopedOverviewRegistrations.length}) · الدعم`,
+              icon: <UserPlus className="w-5 h-5" />,
+              badgeCount: pendingRegistrationsCount + unreadSupportCount,
+            },
+          ],
+        },
+        {
+          groupId: 'portal',
+          groupTitle: '3. البوابة ومحتوى الطلاب',
+          items: [
+            {
+              id: 'content',
+              label: 'محتوى البوابة والأوائل والفورم',
+              subtitle: `المواعيد · الأوائل (${scopedHonors.length}) · التابات · الفورم`,
+              icon: <BookOpen className="w-5 h-5" />,
+            },
+          ],
+        },
+        {
+          groupId: 'settings',
+          groupTitle: '4. الإعدادات والحسابات',
+          items: [
+            {
+              id: 'teachers',
+              label: 'ملفي وكلمة المرور',
+              subtitle: 'بيانات المعلم وكلمة مرور الصفحة',
+              icon: <GraduationCap className="w-5 h-5" />,
+            },
+          ],
+        },
+      ];
 
   const isEmptyCenter =
     isCenterAdmin &&
@@ -1632,10 +1771,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </div>
       )}
 
-      <div className="flex flex-col lg:flex-row gap-8 items-start">
-        {/* Sidebar Navigation */}
-        <aside className="w-full lg:w-64 shrink-0 bg-white border border-[#E5E0D5] rounded-xl p-4 space-y-2">
-          <div className="px-3 pb-3 mb-2 border-b border-[#E5E0D5] space-y-2">
+      <div className="flex flex-col lg:flex-row gap-7 items-start">
+        {/* Anti-Distraction Consolidated Category + Big-Tab Sidebar */}
+        <aside className="w-full lg:w-80 shrink-0 bg-white border border-[#E5E0D5] rounded-2xl p-4 space-y-3">
+          <div className="px-2 pb-3 border-b border-[#E5E0D5] space-y-2">
             <div>
               <p className="text-xs text-[#8A641E] font-medium">
                 {isCenterAdmin ? 'إدارة المنصة العامة (إحصائيات وتصميم)' : 'حساب المعلم الخاص (معزول)'}
@@ -1646,62 +1785,118 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </div>
 
             {scopedTeacher ? (
-              <div className="p-2.5 bg-[#FAF5EB] border border-[#9E7221]/40 rounded-lg space-y-1">
+              <div className="p-3 bg-[#FAF5EB] border border-[#9E7221]/40 rounded-xl space-y-0.5">
                 <p className="text-[11px] text-[#8A641E] font-semibold">صفحتي وشيتي</p>
                 <p className="text-xs font-bold text-[#0F1E2E]">{scopedTeacher.name}</p>
                 <p className="text-[11px] text-[#4A5568]">مادة: {scopedTeacher.subject}</p>
               </div>
             ) : (
-              <div className="p-2.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg space-y-1">
+              <div className="p-3 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl space-y-0.5">
                 <p className="text-[11px] font-semibold text-[#0B3B32]">صلاحيات الإدارة العليا</p>
                 <p className="text-[11px] text-[#64748B] leading-relaxed">
-                  الإجماليات والتصميم وحاجات تهمك وصلاحيات المعلمين (بيانات الطلاب والدعم خاصة بكل معلم).
+                  أقسام رئيسية مرتبة حسب الأولوية لسهولة الوصول بدون تشتيت.
                 </p>
               </div>
             )}
           </div>
 
-          <nav className="flex lg:flex-col gap-1 overflow-x-auto pb-1 lg:pb-0">
-            {navItems.map((item) => {
-              const active = section === item.id;
-              const hasBadge = (item.badgeCount ?? 0) > 0;
+          <nav className="space-y-3">
+            {navGroups.map((group) => {
+              const isCollapsed = Boolean(collapsedCategories[group.groupId]);
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSection(item.id)}
-                  className={`flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-[#0B3B32] text-white'
-                      : 'text-[#334155] hover:bg-[#FAF8F5] hover:text-[#0F1E2E]'
-                  }`}
+                <div
+                  key={group.groupId}
+                  className="bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl p-2 space-y-2"
                 >
-                  <span className="flex items-center gap-2.5">
-                    {item.icon}
-                    <span>{item.label}</span>
-                  </span>
-                  {hasBadge && (
-                    <span
-                      className={`inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full font-mono text-[11px] font-bold tabular-nums ${
-                        active
-                          ? 'bg-[#F5D08A] text-[#0B3B32]'
-                          : 'bg-[#B91C1C] text-white'
-                      }`}
-                      title={`${item.badgeCount} تنبيه بانتظار الإرسال`}
-                    >
-                      {item.badgeCount}
-                    </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedCategories((prev) => ({
+                        ...prev,
+                        [group.groupId]: !prev[group.groupId],
+                      }))
+                    }
+                    className="w-full flex items-center justify-between px-2 py-1 text-[11px] font-bold text-[#8A641E] tracking-wide cursor-pointer"
+                  >
+                    <span>{group.groupTitle}</span>
+                    {isCollapsed ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+
+                  {!isCollapsed && (
+                    <div className="flex lg:flex-col gap-2 overflow-x-auto pb-1 lg:pb-0">
+                      {group.items.map((item) => {
+                        const active = section === item.id;
+                        const hasBadge = (item.badgeCount ?? 0) > 0;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => {
+                              if (item.id === 'parent_alerts') {
+                                setAlertsInitialFilter('all');
+                              }
+                              setSection(item.id);
+                            }}
+                            className={`w-full min-w-[235px] lg:min-w-0 flex items-center justify-between gap-3 p-3 rounded-xl border text-right transition-all cursor-pointer shrink-0 ${
+                              active
+                                ? 'bg-[#0B3B32] border-[#0B3B32] text-white shadow-sm'
+                                : 'bg-white border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]/60'
+                            }`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div
+                                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                                  active
+                                    ? 'bg-[#F5D08A] text-[#0B3B32]'
+                                    : 'bg-[#FAF8F5] border border-[#E5E0D5] text-[#0B3B32]'
+                                }`}
+                              >
+                                {item.icon}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-[13px] font-bold leading-snug truncate">
+                                  {item.label}
+                                </p>
+                                <p
+                                  className={`text-[11px] truncate mt-0.5 ${
+                                    active ? 'text-[#E2E8F0]' : 'text-[#64748B]'
+                                  }`}
+                                >
+                                  {item.subtitle}
+                                </p>
+                              </div>
+                            </div>
+
+                            {hasBadge && (
+                              <span
+                                className={`inline-flex items-center justify-center min-w-[24px] h-6 px-2 rounded-full font-mono text-xs font-bold tabular-nums shrink-0 ${
+                                  active
+                                    ? 'bg-[#F5D08A] text-[#0B3B32]'
+                                    : 'bg-[#B91C1C] text-white'
+                                }`}
+                              >
+                                {item.badgeCount}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
-                </button>
+                </div>
               );
             })}
           </nav>
 
-          <div className="pt-3 mt-2 border-t border-[#E5E0D5]">
+          <div className="pt-2 border-t border-[#E5E0D5]">
             <button
               type="button"
               onClick={handleLogout}
-              className="w-full flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#B91C1C] hover:bg-[#FEF2F2] rounded-lg transition-colors cursor-pointer"
+              className="w-full flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] rounded-xl transition-colors cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
               <span>تسجيل الخروج</span>
@@ -1710,39 +1905,38 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </aside>
 
         {/* Main Workspace Content */}
-        <main className="flex-1 min-w-0 w-full space-y-4">
-          {isCenterAdmin && mergedTeacherProfiles.length > 0 && (
+        <main className="flex-1 min-w-0 w-full space-y-5">
+          {isCenterAdmin && (
             <div className="bg-[#0B3B32] text-white rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-xs">
-                <GraduationCap className="w-4 h-4 text-[#F5D08A] shrink-0" />
+                <ShieldCheck className="w-4 h-4 text-[#F5D08A] shrink-0" />
                 <span>
-                  الشيت النشط:{' '}
-                  <strong className="text-[#F5D08A]">
-                    {scopedTeacher ? `${scopedTeacher.name} (${scopedTeacher.subject})` : 'الإدارة العامة'}
-                  </strong>
+                  <strong className="text-[#F5D08A]">وضع الإدارة العليا:</strong> لإضافة المعلمين والصلاحيات ومتابعة التقارير والرسومات البيانية (إضافة الطلاب تتم من حساب كل معلم)
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {mergedTeacherProfiles.map((tp) => {
-                  const activeSheet = effectiveTeacherId === tp.id;
-                  return (
-                    <button
-                      key={tp.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveTeacherId(tp.id);
-                        setSelectedSheetTeacherId(tp.id);
-                      }}
-                      className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
-                        activeSheet
-                          ? 'bg-[#F5D08A] text-[#0B3B32]'
-                          : 'bg-white/10 text-white hover:bg-white/20'
-                      }`}
-                    >
-                      {tp.name}
-                    </button>
-                  );
-                })}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => navigateToSection('overview')}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                    section === 'overview'
+                      ? 'bg-[#F5D08A] text-[#0B3B32]'
+                      : 'bg-white/10 text-white hover:bg-white/20'
+                  }`}
+                >
+                  التقارير والرسومات البيانية
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateToSection('teachers')}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                    section === 'teachers'
+                      ? 'bg-[#F5D08A] text-[#0B3B32]'
+                      : 'bg-white/10 text-white hover:bg-white/20'
+                  }`}
+                >
+                  إضافة معلم والصلاحيات
+                </button>
               </div>
             </div>
           )}
@@ -1759,80 +1953,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </div>
           )}
 
-          {section === 'overview' && (
-            <TeacherOverview
-              teacherDisplayName={scopedTeacher?.name || user.displayName || user.email || 'المعلم'}
-              scopedTeacher={isCenterAdmin ? null : scopedTeacher}
-              isCenterAdmin={isCenterAdmin}
-              isPrimaryOwner={isPrimaryOwner}
-              groupsCount={isCenterAdmin ? groups.length : scopedGroups.length}
-              groups={isCenterAdmin ? groups : scopedGroups}
-              studentLinks={isCenterAdmin ? studentLinks : scopedLinks}
-              students={isCenterAdmin ? students : scopedStudents}
-              records={isCenterAdmin ? records : scopedRecords}
-              sessions={isCenterAdmin ? sessions : scopedOverviewSessions}
-              schedules={isCenterAdmin ? schedules : scopedOverviewSchedules}
-              parentAlerts={isCenterAdmin ? parentAlerts : scopedAlerts}
-              teacherProfiles={mergedTeacherProfiles}
-              isEmptyCenter={isEmptyCenter}
-              seeding={seeding}
-              onSeedData={seedInitialData}
-              onNavigate={(target, tab) => {
-                if (tab) setContentTab(tab);
-                setSection(target);
-              }}
-              onStartSessionFromSchedule={(sch) => {
-                setPrefillSchedule(sch);
-                setSection('sessions');
-              }}
-              onOpenStudentById={(studentId) => {
-                setPrefillStudentId(studentId);
-                setSection('students');
-              }}
-              onOpenTeacherSheet={(tid) => handleSelectTeacherProfile(tid, 'students')}
-              ownerId={user.uid}
-              auditActor={auditActor}
-            />
-          )}
-
-          {section === 'groups' && (
-            <GroupsAndRosterManager
-              groups={scopedGroups}
-              links={scopedLinks}
-              students={scopedStudents}
-              teacherProfiles={mergedTeacherProfiles}
-              auditLogs={scopedAuditLogs}
-              scopedTeacher={scopedTeacher}
-              isCenterAdmin={isCenterAdmin}
-              ownerId={user.uid}
-              auditActor={auditActor}
-            />
-          )}
-
-          {section === 'sessions' && (
-            <SessionTrackerManager
-              sessions={scopedOverviewSessions}
-              students={scopedStudents}
-              records={scopedRecords}
-              schedules={scopedOverviewSchedules}
-              groups={scopedGroups}
-              studentLinks={scopedLinks}
-              registrations={scopedOverviewRegistrations}
-              teacherProfiles={mergedTeacherProfiles}
-              teacherTasks={scopedTasks}
-              parentAlerts={scopedAlerts}
-              whatsAppConfig={whatsAppConfig}
-              scopedTeacher={scopedTeacher}
-              prefillSchedule={prefillSchedule}
-              onClearPrefill={() => setPrefillSchedule(null)}
-              prefillSheet={prefillSheet}
-              onClearPrefillSheet={() => setPrefillSheet(null)}
-              onNavigateToAlerts={() => setSection('parent_alerts')}
-              auditActor={auditActor}
-              ownerId={user.uid}
-            />
-          )}
-
+          {/* CONSOLIDATED TAB 1: MONTH + GRADES + STUDENTS */}
           {section === 'students' && (
             <StudentManager
               students={isCenterAdmin ? students : scopedStudents}
@@ -1843,65 +1964,63 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               registrations={isCenterAdmin ? registrations : scopedOverviewRegistrations}
               parentAlerts={isCenterAdmin ? parentAlerts : scopedAlerts}
               teacherProfiles={mergedTeacherProfiles}
+              teacherPageTabs={teacherPageTabs}
               scopedTeacher={isCenterAdmin ? null : scopedTeacher}
               isCenterAdmin={isCenterAdmin}
-              selectedSheetTeacherId={selectedSheetTeacherId || effectiveTeacherId}
+              allowAddStudent={!isCenterAdmin}
+              selectedSheetTeacherId={selectedSheetTeacherId}
               onSelectSheetTeacherId={(teacherId) => {
                 setSelectedSheetTeacherId(teacherId);
-                if (teacherId && teacherId !== 'all') {
-                  setActiveTeacherId(teacherId);
-                }
               }}
               prefillStudentId={prefillStudentId}
               onClearPrefillStudent={() => setPrefillStudentId(null)}
-              onOpenAttendanceSheet={(teacherId, gradeLevel) => {
-                setPrefillSheet({ teacherId, gradeLevel });
+              onOpenAttendanceSheet={(teacherId, gradeLevel, monthPrefix) => {
+                setPrefillSheet({ teacherId, gradeLevel, monthPrefix });
                 setSection('sessions');
               }}
-              onOpenHonorsTab={() => setSection('honors')}
+              onOpenAbsenceAlerts={() => {
+                setAlertsInitialFilter('absence');
+                setSection('parent_alerts');
+              }}
+              onOpenHonorsTab={() => navigateToSection('honors')}
+              onOpenVisualAnalytics={() => navigateToSection('overview')}
               auditActor={auditActor}
               ownerId={user.uid}
             />
           )}
 
-          {section === 'registrations' && (
-            <RegistrationsManager
-              registrations={scopedOverviewRegistrations}
-              students={scopedStudents}
-              studentLinks={scopedLinks}
-              teacherProfiles={mergedTeacherProfiles}
-              scopedTeacher={scopedTeacher}
-              isCenterAdmin={isCenterAdmin}
-              auditActor={auditActor}
-              ownerId={user.uid}
-            />
-          )}
-
-          {section === 'manual' && (
-            <ManualLedger
+          {/* CONSOLIDATED TAB 2: SESSIONS + EXAMS + OPEN CRITERIA */}
+          {section === 'sessions' && (
+            <SessionTrackerManager
+              sessions={scopedOverviewSessions}
               students={scopedStudents}
               records={scopedRecords}
+              schedules={scopedOverviewSchedules}
+              groups={scopedGroups}
+              studentLinks={scopedLinks}
+              registrations={scopedOverviewRegistrations}
+              teacherProfiles={mergedTeacherProfiles}
+              teacherPageTabs={teacherPageTabs}
+              teacherTasks={scopedTasks}
+              parentAlerts={scopedAlerts}
+              whatsAppConfig={whatsAppConfig}
               scopedTeacher={scopedTeacher}
+              prefillSchedule={prefillSchedule}
+              onClearPrefill={() => setPrefillSchedule(null)}
+              prefillSheet={prefillSheet}
+              onClearPrefillSheet={() => setPrefillSheet(null)}
+              prefillSessionId={prefillSessionId}
+              onClearPrefillSession={() => setPrefillSessionId(null)}
+              onNavigateToAlerts={(filter) => {
+                setAlertsInitialFilter(filter || 'absence');
+                setSection('parent_alerts');
+              }}
               auditActor={auditActor}
               ownerId={user.uid}
             />
           )}
 
-          {section === 'honors' && (
-            <PortalContentManager
-              activeTab="honors"
-              onChangeTab={setContentTab}
-              lockTabTo="honors"
-              schedules={scopedOverviewSchedules}
-              accomplishments={scopedAccomplishments}
-              announcements={scopedAnnouncements}
-              summaries={scopedSummaries}
-              honors={scopedHonors}
-              scopedTeacher={scopedTeacher}
-              ownerId={user.uid}
-            />
-          )}
-
+          {/* CONSOLIDATED TAB 3: PARENT ALERTS <-> LIVE ABSENCE LINK */}
           {section === 'parent_alerts' && (
             <ParentAlertsManager
               alerts={scopedAlerts}
@@ -1911,108 +2030,434 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               registrations={scopedOverviewRegistrations}
               whatsAppConfig={whatsAppConfig}
               scopedTeacher={scopedTeacher}
+              teacherProfiles={mergedTeacherProfiles}
+              teacherPageTabs={teacherPageTabs}
               isCenterAdmin={isCenterAdmin}
+              initialFilter={alertsInitialFilter}
+              onOpenSession={(sessionId) => {
+                setPrefillSessionId(sessionId || null);
+                setSection('sessions');
+              }}
+              onOpenStudent={(studentId) => {
+                setPrefillStudentId(studentId);
+                setSection('students');
+              }}
               auditActor={auditActor}
               ownerId={user.uid}
             />
           )}
 
-          {section === 'teachers' && (
-            <TeachersRosterManager
-              profiles={teacherProfiles}
-              ownerId={user.uid}
-              isPrimaryOwner={isCenterAdmin}
-              scopedTeacherId={isCenterAdmin ? null : effectiveTeacherId}
-              configuredPasscodeIds={configuredPasscodeIds}
-              onRefreshPasscodes={() => void refreshPasscodeStatus()}
-            />
+          {/* CONSOLIDATED TAB 4: OVERVIEW + GROUPS + MANUAL LEDGER */}
+          {section === 'overview' && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white border border-[#E5E0D5] rounded-2xl p-2.5">
+                {[
+                  {
+                    id: 'summary' as const,
+                    title: isCenterAdmin ? 'التقارير العامة والبحث بالكود' : 'نظرة عامة والبحث بالكود',
+                    subtitle: 'ملخص الأداء والمستوى الشهري',
+                  },
+                  {
+                    id: 'groups' as const,
+                    title: `المجموعات والربط (${scopedGroups.length})`,
+                    subtitle: 'تنظيم المواعيد والقاعات والطلاب',
+                  },
+                  {
+                    id: 'manual' as const,
+                    title: `المصاريف والدرجات اليدوية (${scopedRecords.length})`,
+                    subtitle: 'قيود يدوية إضافية للمدفوعات',
+                  },
+                ].map((sub) => {
+                  const active = overviewSubTab === sub.id;
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => setOverviewSubTab(sub.id)}
+                      className={`p-3.5 rounded-xl border text-right transition-all cursor-pointer ${
+                        active
+                          ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                          : 'bg-[#FAF8F5] border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]'
+                      }`}
+                    >
+                      <p className="text-sm font-bold">{sub.title}</p>
+                      <p
+                        className={`text-[11px] mt-0.5 ${
+                          active ? 'text-[#E2E8F0]' : 'text-[#64748B]'
+                        }`}
+                      >
+                        {sub.subtitle}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {overviewSubTab === 'summary' && (
+                <TeacherOverview
+                  teacherDisplayName={scopedTeacher?.name || user.displayName || user.email || 'المعلم'}
+                  scopedTeacher={isCenterAdmin ? null : scopedTeacher}
+                  isCenterAdmin={isCenterAdmin}
+                  isPrimaryOwner={isPrimaryOwner}
+                  groupsCount={isCenterAdmin ? groups.length : scopedGroups.length}
+                  groups={isCenterAdmin ? groups : scopedGroups}
+                  studentLinks={isCenterAdmin ? studentLinks : scopedLinks}
+                  students={isCenterAdmin ? students : scopedStudents}
+                  records={isCenterAdmin ? records : scopedRecords}
+                  sessions={isCenterAdmin ? sessions : scopedOverviewSessions}
+                  schedules={isCenterAdmin ? schedules : scopedOverviewSchedules}
+                  parentAlerts={isCenterAdmin ? parentAlerts : scopedAlerts}
+                  teacherProfiles={mergedTeacherProfiles}
+                  teacherPageTabs={teacherPageTabs}
+                  registrations={isCenterAdmin ? registrations : scopedOverviewRegistrations}
+                  honors={isCenterAdmin ? honors : scopedHonors}
+                  summaries={isCenterAdmin ? summaries : scopedSummaries}
+                  announcements={isCenterAdmin ? announcements : scopedAnnouncements}
+                  accomplishments={isCenterAdmin ? accomplishments : scopedAccomplishments}
+                  teacherTasks={isCenterAdmin ? teacherTasks : scopedTasks}
+                  supportMessages={isCenterAdmin ? supportMessages : scopedSupportMessages}
+                  forms={isCenterAdmin ? forms : sheetForms}
+                  formResponses={isCenterAdmin ? responses : sheetResponses}
+                  auditLogs={isCenterAdmin ? auditLogs : scopedAuditLogs}
+                  isEmptyCenter={isEmptyCenter}
+                  seeding={seeding}
+                  onSeedData={seedInitialData}
+                  onNavigate={(target, tab) => navigateToSection(target, tab)}
+                  onStartSessionFromSchedule={(sch) => {
+                    setPrefillSchedule(sch);
+                    setSection('sessions');
+                  }}
+                  onOpenStudentById={(studentId) => {
+                    setPrefillStudentId(studentId);
+                    setSection('students');
+                  }}
+                  onOpenTeacherSheet={(tid) => handleSelectTeacherProfile(tid, 'students')}
+                  ownerId={user.uid}
+                  auditActor={auditActor}
+                />
+              )}
+
+              {overviewSubTab === 'groups' && (
+                <GroupsAndRosterManager
+                  groups={scopedGroups}
+                  links={scopedLinks}
+                  students={scopedStudents}
+                  teacherProfiles={mergedTeacherProfiles}
+                  auditLogs={scopedAuditLogs}
+                  scopedTeacher={scopedTeacher}
+                  isCenterAdmin={isCenterAdmin}
+                  ownerId={user.uid}
+                  auditActor={auditActor}
+                />
+              )}
+
+              {overviewSubTab === 'manual' && (
+                <ManualLedger
+                  students={scopedStudents}
+                  records={scopedRecords}
+                  scopedTeacher={scopedTeacher}
+                  auditActor={auditActor}
+                  ownerId={user.uid}
+                />
+              )}
+            </div>
           )}
 
+          {/* CONSOLIDATED TAB 5: REGISTRATIONS + SUPPORT INBOX */}
+          {section === 'registrations' && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white border border-[#E5E0D5] rounded-2xl p-2.5">
+                <button
+                  type="button"
+                  onClick={() => setInboxSubTab('registrations')}
+                  className={`p-3.5 rounded-xl border text-right flex items-center justify-between transition-all cursor-pointer ${
+                    inboxSubTab === 'registrations'
+                      ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                      : 'bg-[#FAF8F5] border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]'
+                  }`}
+                >
+                  <div>
+                    <p className="text-sm font-bold">
+                      طلبات تسجيل الطلاب الجدد ({scopedOverviewRegistrations.length})
+                    </p>
+                    <p
+                      className={`text-[11px] mt-0.5 ${
+                        inboxSubTab === 'registrations' ? 'text-[#E2E8F0]' : 'text-[#64748B]'
+                      }`}
+                    >
+                      اعتماد الطلاب القادمين من البوابة وإضافتهم لشيتك
+                    </p>
+                  </div>
+                  {pendingRegistrationsCount > 0 && (
+                    <span className="px-2.5 py-1 rounded-full bg-[#B91C1C] text-white text-xs font-bold font-mono">
+                      {pendingRegistrationsCount} جديد
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setInboxSubTab('support')}
+                  className={`p-3.5 rounded-xl border text-right flex items-center justify-between transition-all cursor-pointer ${
+                    inboxSubTab === 'support'
+                      ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                      : 'bg-[#FAF8F5] border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]'
+                  }`}
+                >
+                  <div>
+                    <p className="text-sm font-bold">رسائل الدعم والاستفسارات الواردة</p>
+                    <p
+                      className={`text-[11px] mt-0.5 ${
+                        inboxSubTab === 'support' ? 'text-[#E2E8F0]' : 'text-[#64748B]'
+                      }`}
+                    >
+                      الرد على استفسارات الطلاب وأولياء الأمور
+                    </p>
+                  </div>
+                  {unreadSupportCount > 0 && (
+                    <span className="px-2.5 py-1 rounded-full bg-[#B91C1C] text-white text-xs font-bold font-mono">
+                      {unreadSupportCount} جديد
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {inboxSubTab === 'registrations' ? (
+                <RegistrationsManager
+                  registrations={scopedOverviewRegistrations}
+                  students={scopedStudents}
+                  studentLinks={scopedLinks}
+                  teacherProfiles={mergedTeacherProfiles}
+                  scopedTeacher={scopedTeacher}
+                  isCenterAdmin={isCenterAdmin}
+                  allowConvertToStudent={!isCenterAdmin}
+                  auditActor={auditActor}
+                  ownerId={user.uid}
+                />
+              ) : (
+                <SupportInboxManager
+                  messages={isCenterAdmin ? supportMessages : scopedSupportMessages}
+                  whatsAppConfig={whatsAppConfig}
+                />
+              )}
+            </div>
+          )}
+
+          {/* CONSOLIDATED TAB 6: PORTAL CONTENT + HONORS + PAGE TABS + SUBJECT TABS + SURVEYS */}
           {section === 'content' && (
-            <PortalContentManager
-              activeTab={
-                contentTab === 'honors'
-                  ? isCenterAdmin
-                    ? 'announcements'
-                    : 'schedules'
-                  : contentTab
-              }
-              onChangeTab={setContentTab}
-              hideHonorsTab
-              schedules={scopedOverviewSchedules}
-              accomplishments={scopedAccomplishments}
-              announcements={isCenterAdmin ? announcements : scopedAnnouncements}
-              summaries={scopedSummaries}
-              honors={scopedHonors}
-              scopedTeacher={scopedTeacher}
-              ownerId={user.uid}
-            />
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-white border border-[#E5E0D5] rounded-2xl p-2.5">
+                {[
+                  {
+                    id: 'portal' as const,
+                    title: 'المواعيد والملخصات والأوائل',
+                    subtitle: `الجداول · الدروس · التكريمات (${scopedHonors.length})`,
+                  },
+                  {
+                    id: 'page_tabs' as const,
+                    title: 'تابات وشهور صفحتي',
+                    subtitle: 'محتوى كل شهر يظهر لطلابك',
+                  },
+                  {
+                    id: 'subject_tabs' as const,
+                    title: 'تبويبات المادة والصور',
+                    subtitle: 'بطاقات التعريف والخطط',
+                  },
+                  {
+                    id: 'surveys' as const,
+                    title: `الفورم والاستطلاعات (${sheetForms.length})`,
+                    subtitle: 'استمارات إلكترونية واختبارات قصيرة',
+                  },
+                ].map((sub) => {
+                  const active = contentHubTab === sub.id;
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => setContentHubTab(sub.id)}
+                      className={`p-3.5 rounded-xl border text-right transition-all cursor-pointer ${
+                        active
+                          ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                          : 'bg-[#FAF8F5] border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]'
+                      }`}
+                    >
+                      <p className="text-sm font-bold">{sub.title}</p>
+                      <p
+                        className={`text-[11px] mt-0.5 ${
+                          active ? 'text-[#E2E8F0]' : 'text-[#64748B]'
+                        }`}
+                      >
+                        {sub.subtitle}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {contentHubTab === 'portal' && (
+                <PortalContentManager
+                  activeTab={contentTab}
+                  onChangeTab={setContentTab}
+                  schedules={scopedOverviewSchedules}
+                  accomplishments={scopedAccomplishments}
+                  announcements={isCenterAdmin ? announcements : scopedAnnouncements}
+                  summaries={scopedSummaries}
+                  honors={scopedHonors}
+                  scopedTeacher={scopedTeacher}
+                  ownerId={user.uid}
+                />
+              )}
+
+              {contentHubTab === 'page_tabs' && (
+                <TeacherPageTabsManager
+                  pageTabs={teacherPageTabs.filter((t) => !isSystemConfigTab(t))}
+                  teacherProfiles={mergedTeacherProfiles}
+                  savedTeacherDocIds={new Set(teacherProfiles.map((p) => p.id))}
+                  scopedTeacher={scopedTeacher}
+                  isCenterAdmin={isCenterAdmin}
+                  ownerId={user.uid}
+                />
+              )}
+
+              {contentHubTab === 'subject_tabs' && (
+                <SubjectTabsManager
+                  tabs={subjectTabs}
+                  summaries={scopedSummaries}
+                  teacherProfiles={mergedTeacherProfiles}
+                  scopedTeacher={scopedTeacher}
+                  isCenterAdmin={isCenterAdmin}
+                  ownerId={user.uid}
+                  onOpenContentTab={(subTab) => {
+                    setContentTab(subTab);
+                    setContentHubTab('portal');
+                  }}
+                />
+              )}
+
+              {contentHubTab === 'surveys' && (
+                <SurveyBuilderManager
+                  forms={sheetForms}
+                  responses={sheetResponses}
+                  scopedTeacher={scopedTeacher}
+                  ownerId={user.uid}
+                  onPreviewForm={onPreviewForm}
+                />
+              )}
+            </div>
           )}
 
-          {section === 'teacher_page_tabs' && (
-            <TeacherPageTabsManager
-              pageTabs={teacherPageTabs}
-              teacherProfiles={mergedTeacherProfiles}
-              savedTeacherDocIds={new Set(teacherProfiles.map((p) => p.id))}
-              scopedTeacher={scopedTeacher}
-              isCenterAdmin={isCenterAdmin}
-              ownerId={user.uid}
-            />
-          )}
+          {/* CONSOLIDATED TAB 7: TEACHERS + APPEARANCE + ACCESS */}
+          {section === 'teachers' && (
+            <div className="space-y-5">
+              {(isCenterAdmin || isPrimaryOwner) && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white border border-[#E5E0D5] rounded-2xl p-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setSettingsSubTab('teachers')}
+                    className={`p-3.5 rounded-xl border text-right transition-all cursor-pointer ${
+                      settingsSubTab === 'teachers'
+                        ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                        : 'bg-[#FAF8F5] border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]'
+                    }`}
+                  >
+                    <p className="text-sm font-bold flex items-center gap-2">
+                      <GraduationCap className="w-4 h-4" />
+                      <span>المعلمون وكلمات المرور</span>
+                    </p>
+                    <p
+                      className={`text-[11px] mt-0.5 ${
+                        settingsSubTab === 'teachers' ? 'text-[#E2E8F0]' : 'text-[#64748B]'
+                      }`}
+                    >
+                      تعديل بيانات المعلمين وأكواد الدخول
+                    </p>
+                  </button>
 
-          {section === 'subject_tabs' && (
-            <SubjectTabsManager
-              tabs={subjectTabs}
-              summaries={scopedSummaries}
-              teacherProfiles={mergedTeacherProfiles}
-              scopedTeacher={scopedTeacher}
-              isCenterAdmin={isCenterAdmin}
-              ownerId={user.uid}
-              onOpenContentTab={(subTab) => {
-                setContentTab(subTab);
-                setSection(subTab === 'honors' ? 'honors' : 'content');
-              }}
-            />
-          )}
+                  {isCenterAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setSettingsSubTab('appearance')}
+                      className={`p-3.5 rounded-xl border text-right transition-all cursor-pointer ${
+                        settingsSubTab === 'appearance'
+                          ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                          : 'bg-[#FAF8F5] border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]'
+                      }`}
+                    >
+                      <p className="text-sm font-bold flex items-center gap-2">
+                        <Palette className="w-4 h-4" />
+                        <span>تصميم وإظهار البوابة</span>
+                      </p>
+                      <p
+                        className={`text-[11px] mt-0.5 ${
+                          settingsSubTab === 'appearance' ? 'text-[#E2E8F0]' : 'text-[#64748B]'
+                        }`}
+                      >
+                        الألوان والنصوص وإظهار/إخفاء الأقسام
+                      </p>
+                    </button>
+                  )}
 
-          {section === 'support_inbox' && (
-            <SupportInboxManager
-              messages={isCenterAdmin ? supportMessages : scopedSupportMessages}
-              whatsAppConfig={whatsAppConfig}
-            />
-          )}
+                  {isPrimaryOwner && (
+                    <button
+                      type="button"
+                      onClick={() => setSettingsSubTab('access')}
+                      className={`p-3.5 rounded-xl border text-right transition-all cursor-pointer ${
+                        settingsSubTab === 'access'
+                          ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                          : 'bg-[#FAF8F5] border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]'
+                      }`}
+                    >
+                      <p className="text-sm font-bold flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>الصلاحيات والإدارة العليا</span>
+                      </p>
+                      <p
+                        className={`text-[11px] mt-0.5 ${
+                          settingsSubTab === 'access' ? 'text-[#E2E8F0]' : 'text-[#64748B]'
+                        }`}
+                      >
+                        إضافة وتقييد حسابات المعلمين بالبريد
+                      </p>
+                    </button>
+                  )}
+                </div>
+              )}
 
-          {section === 'surveys' && (
-            <SurveyBuilderManager
-              forms={sheetForms}
-              responses={sheetResponses}
-              scopedTeacher={scopedTeacher}
-              ownerId={user.uid}
-              onPreviewForm={onPreviewForm}
-            />
-          )}
+              {(settingsSubTab === 'teachers' || (!isCenterAdmin && !isPrimaryOwner)) && (
+                <TeachersRosterManager
+                  profiles={teacherProfiles}
+                  ownerId={user.uid}
+                  isPrimaryOwner={isCenterAdmin}
+                  scopedTeacherId={isCenterAdmin ? null : effectiveTeacherId}
+                  configuredPasscodeIds={configuredPasscodeIds}
+                  onRefreshPasscodes={() => void refreshPasscodeStatus()}
+                />
+              )}
 
-          {section === 'appearance' && isCenterAdmin && (
-            <AppearanceCustomizer appearance={appearance} ownerId={user.uid} />
-          )}
+              {settingsSubTab === 'appearance' && isCenterAdmin && (
+                <AppearanceCustomizer appearance={appearance} ownerId={user.uid} />
+              )}
 
-          {section === 'access' && isPrimaryOwner && (
-            <AuthorizedTeachersManager
-              teachers={authorizedTeachers}
-              teacherProfiles={mergedTeacherProfiles}
-              ownerUid={user.uid}
-              currentTopAdminEmail={resolvedTopAdminEmail}
-              onTopAdminTransferred={(newEmail) => {
-                setResolvedTopAdminEmail(newEmail);
-                const matchesNow =
-                  Boolean(user?.email) && user!.email!.trim().toLowerCase() === newEmail.toLowerCase();
-                setIsTopOwner(matchesNow);
-                if (!matchesNow) {
-                  setIsAllowlistedTeacher(false);
-                }
-              }}
-              auditActor={auditActor}
-            />
+              {settingsSubTab === 'access' && isPrimaryOwner && (
+                <AuthorizedTeachersManager
+                  teachers={authorizedTeachers}
+                  teacherProfiles={mergedTeacherProfiles}
+                  ownerUid={user.uid}
+                  currentTopAdminEmail={resolvedTopAdminEmail}
+                  onTopAdminTransferred={(newEmail) => {
+                    setResolvedTopAdminEmail(newEmail);
+                    const matchesNow =
+                      Boolean(user?.email) &&
+                      user!.email!.trim().toLowerCase() === newEmail.toLowerCase();
+                    setIsTopOwner(matchesNow);
+                    if (!matchesNow) {
+                      setIsAllowlistedTeacher(false);
+                    }
+                  }}
+                  auditActor={auditActor}
+                />
+              )}
+            </div>
           )}
         </main>
       </div>

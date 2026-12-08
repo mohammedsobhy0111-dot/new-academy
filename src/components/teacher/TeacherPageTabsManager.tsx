@@ -25,6 +25,7 @@ import {
   type TeacherProfile,
 } from '../../types';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
+import { isSystemConfigTab } from '../../utils/methodologyConfig';
 
 interface TeacherPageTabsManagerProps {
   pageTabs: TeacherPageTab[];
@@ -61,7 +62,7 @@ export const TeacherPageTabsManager: React.FC<TeacherPageTabsManagerProps> = ({
   const teacherCustomTabs = useMemo(
     () =>
       pageTabs
-        .filter((t) => t.teacherId === activeTeacherId)
+        .filter((t) => t.teacherId === activeTeacherId && !isSystemConfigTab(t))
         .sort((a, b) => (a.displayOrder ?? 1) - (b.displayOrder ?? 1)),
     [pageTabs, activeTeacherId]
   );

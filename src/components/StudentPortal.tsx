@@ -3055,7 +3055,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         belongsToTeacher(ann.teacherId, ann.title, ann.body)
     );
     const teacherAllCustomTabs = teacherPageTabs.filter(
-      (pt) => pt.isVisible && pt.teacherId === selectedTeacher.id
+      (pt) =>
+        pt.isVisible &&
+        pt.teacherId === selectedTeacher.id &&
+        pt.title !== '__METHODOLOGY_CONFIG__' &&
+        pt.gradeLevel !== '__SYSTEM__'
     );
 
     const gradeStats = GRADE_LEVELS.map((grade) => {

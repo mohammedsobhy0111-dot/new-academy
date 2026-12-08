@@ -23,6 +23,7 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Users,
@@ -78,11 +79,20 @@ import {
   type StudentRecord,
   type StudentTeacherLink,
   type TeacherAlertRules,
+  type TeacherPageTab,
   type TeacherProfile,
   type TeacherTask,
   type TuitionStatus,
 } from '../../types';
 import { attachAuditToBatch, type AuditActorContext } from '../../utils/auditLog';
+import {
+  extractCustomRatingsFromNotes,
+  extractMethodologyFromPageTabs,
+  getCriterionLabel,
+  mergeCustomRatingsIntoNotes,
+  stripCustomRatingsFromNotes,
+  type TeacherMethodologyConfig,
+} from '../../utils/methodologyConfig';
 import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
 import {
   attachTaskToBatch,
@@ -90,6 +100,7 @@ import {
   evaluateEntryAlertReasons,
   getSessionPrepConditionInfo,
 } from '../../utils/teacherAutomation';
+import { MethodologySettingsPanel } from './MethodologySettingsPanel';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
 import { TableExportActions } from '../center/TableExportActions';
 
@@ -112,20 +123,49 @@ interface SessionTrackerManagerProps {
   studentLinks?: StudentTeacherLink[];
   registrations?: PortalRegistration[];
   teacherProfiles?: TeacherProfile[];
+  teacherPageTabs?: TeacherPageTab[];
   teacherTasks?: TeacherTask[];
   parentAlerts?: ParentAlert[];
   whatsAppConfig?: CenterWhatsAppConfig;
   scopedTeacher?: ScopedTeacherContext | null;
   prefillSchedule?: ScheduleItem | null;
   onClearPrefill?: () => void;
-  prefillSheet?: { teacherId?: string; gradeLevel?: string } | null;
+  prefillSheet?: { teacherId?: string; gradeLevel?: string; monthPrefix?: string } | null;
   onClearPrefillSheet?: () => void;
-  onNavigateToAlerts?: () => void;
+  prefillSessionId?: string | null;
+  onClearPrefillSession?: () => void;
+  onNavigateToAlerts?: (filter?: 'all' | 'pending' | 'sent' | 'absence' | 'reports') => void;
   auditActor?: AuditActorContext;
   ownerId: string;
 }
 
 const EXAM_MAX_PRESETS = [10, 20, 30, 50, 100];
+
+const CUSTOM_RATING_SCORE_OPTIONS = [
+  { label: 'ممتاز', score: 100 },
+  { label: 'جيد', score: 75 },
+  { label: 'متوسط', score: 50 },
+  { label: 'متابعة', score: 25 },
+] as const;
+
+function updateHumanNotesPreservingTags(existingNotes: string | undefined, nextHumanText: string): string {
+  const tags = extractCustomRatingsFromNotes(existingNotes);
+  return mergeCustomRatingsIntoNotes(nextHumanText, tags);
+}
+
+function updateCustomRatingInNotes(
+  existingNotes: string | undefined,
+  key: string,
+  score: number | null
+): string {
+  const tags = extractCustomRatingsFromNotes(existingNotes);
+  if (score === null) {
+    delete tags[key];
+  } else {
+    tags[key] = score;
+  }
+  return mergeCustomRatingsIntoNotes(stripCustomRatingsFromNotes(existingNotes), tags);
+}
 
 export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   sessions,
@@ -136,6 +176,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   studentLinks = [],
   registrations = [],
   teacherProfiles = DEFAULT_TEACHER_PROFILES,
+  teacherPageTabs = [],
   teacherTasks = [],
   parentAlerts = [],
   whatsAppConfig = DEFAULT_WHATSAPP_CONFIG,
@@ -144,6 +185,8 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   onClearPrefill,
   prefillSheet,
   onClearPrefillSheet,
+  prefillSessionId,
+  onClearPrefillSession,
   onNavigateToAlerts,
   auditActor,
   ownerId,
@@ -153,6 +196,8 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   const [activeSheetTeacherId, setActiveSheetTeacherId] = useState<string>(
     scopedTeacher?.id || 'all'
   );
+  const [showMethodologyModal, setShowMethodologyModal] = useState(false);
+  const [methodologyOverride, setMethodologyOverride] = useState<TeacherMethodologyConfig | null>(null);
 
   // Session header & configurable evaluation criteria
   const [assessmentType, setAssessmentType] = useState<SessionAssessmentType>('حصة متابعة');
@@ -180,6 +225,27 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
     const tp = teacherProfiles.find((t) => t.id === tId);
     return resolveTeacherAlertRules(tp?.alertRules);
   }, [scopedTeacher?.id, teacherProfiles]);
+
+  const targetMethodTeacherId = useMemo(() => {
+    if (scopedTeacher?.id) return scopedTeacher.id;
+    if (showEditor && editorTeacherId && editorTeacherId !== 'all') return editorTeacherId;
+    if (activeSheetTeacherId && activeSheetTeacherId !== 'all') return activeSheetTeacherId;
+    return teacherProfiles[0]?.id || 'default';
+  }, [scopedTeacher?.id, showEditor, editorTeacherId, activeSheetTeacherId, teacherProfiles]);
+
+  React.useEffect(() => {
+    setMethodologyOverride(null);
+  }, [targetMethodTeacherId]);
+
+  const resolvedMethodology = useMemo<TeacherMethodologyConfig>(() => {
+    if (methodologyOverride) return methodologyOverride;
+    return extractMethodologyFromPageTabs(teacherPageTabs, targetMethodTeacherId);
+  }, [methodologyOverride, teacherPageTabs, targetMethodTeacherId]);
+
+  const customCriteria = useMemo(
+    () => resolvedMethodology.criteria.filter((c) => c.isCustom && c.enabled),
+    [resolvedMethodology]
+  );
 
   const [alertRules, setAlertRules] = useState<TeacherAlertRules>(initialTeacherRules);
   const [savingDefaultRules, setSavingDefaultRules] = useState(false);
@@ -258,7 +324,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   const openNewSession = (
     preset?: ScheduleItem | null,
     forcedType?: SessionAssessmentType,
-    sheetOverride?: { teacherId?: string; gradeLevel?: string }
+    sheetOverride?: { teacherId?: string; gradeLevel?: string; monthPrefix?: string }
   ) => {
     setFormError(null);
     setEditingSession(null);
@@ -304,7 +370,12 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
     setGroupId(preset?.groupId || '');
     setGroupName(preset?.groupName || '');
     setInstructorName(resolvedName);
-    setSessionDate(todayIsoDate());
+    const todayDate = todayIsoDate();
+    const initialDate =
+      sheetOverride?.monthPrefix && sheetOverride.monthPrefix !== todayDate.slice(0, 7)
+        ? `${sheetOverride.monthPrefix}-01`
+        : todayDate;
+    setSessionDate(initialDate);
     setSessionNotes('');
     setSyncTuitionToStudent(true);
     setPrepConfirmed(false);
@@ -348,6 +419,18 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefillSheet]);
+
+  React.useEffect(() => {
+    if (prefillSessionId) {
+      const target = sessions.find((s) => s.id === prefillSessionId);
+      if (target) {
+        openEditSession(target);
+        setExpandedSessionId(target.id);
+      }
+      onClearPrefillSession?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefillSessionId, sessions]);
 
   const openEditSession = (sess: ClassSession) => {
     setFormError(null);
@@ -875,6 +958,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
           enabledCriteria,
           examMaxScore: effectiveMaxScore,
           rules: alertRules,
+          methodology: resolvedMethodology,
         });
 
         if (!evaluation.shouldNotify) return;
@@ -894,6 +978,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
           examMaxScore: effectiveMaxScore,
           rules: alertRules,
           evaluation,
+          methodology: resolvedMethodology,
           teacherId: resolvedTeacherId,
           ownerId,
         });
@@ -1341,8 +1426,45 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
             <Plus className="w-4 h-4" />
             <span>حصة متابعة جديدة</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setShowMethodologyModal((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border cursor-pointer whitespace-nowrap ${
+              showMethodologyModal
+                ? 'bg-[#FAF5EB] border-[#9E7221] text-[#8A641E]'
+                : 'bg-white border-[#D8D1C4] text-[#0F1E2E] hover:bg-[#FAF8F5]'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4 text-[#9E7221]" />
+            <span>البنود والنسب المفتوحة</span>
+          </button>
+          {onNavigateToAlerts && (
+            <button
+              type="button"
+              onClick={() => onNavigateToAlerts('absence')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-semibold rounded-lg hover:bg-[#FEE2E2] cursor-pointer whitespace-nowrap"
+            >
+              <BellRing className="w-4 h-4" />
+              <span>تنبيهات الغياب</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {showMethodologyModal && (
+        <MethodologySettingsPanel
+          teacherId={targetMethodTeacherId}
+          teacherName={
+            scopedTeacher?.name ||
+            teacherProfiles.find((t) => t.id === targetMethodTeacherId)?.name ||
+            'المعلم'
+          }
+          methodology={resolvedMethodology}
+          ownerId={ownerId}
+          onClose={() => setShowMethodologyModal(false)}
+          onSaved={(savedCfg) => setMethodologyOverride(savedCfg)}
+        />
+      )}
 
       {!scopedTeacher && (
         <div className="bg-white border border-[#E5E0D5] rounded-xl p-3.5 flex flex-wrap items-center gap-2">
@@ -1412,10 +1534,10 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
               {onNavigateToAlerts && (
                 <button
                   type="button"
-                  onClick={onNavigateToAlerts}
+                  onClick={() => onNavigateToAlerts('absence')}
                   className="px-3.5 py-2 bg-[#0F1E2E] text-white text-xs font-semibold rounded-lg hover:bg-[#1A2F45] cursor-pointer whitespace-nowrap"
                 >
-                  عرض قسم تنبيهات أولياء الأمور
+                  عرض قسم تنبيهات الغياب وأولياء الأمور
                 </button>
               )}
               <button
@@ -1540,12 +1662,23 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-[#0F1E2E] mb-2">
-                2. حدد البنود التي ستقيّم عليها الطلاب في هذا اليوم (اختيارات متعددة)
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <label className="block text-xs font-bold text-[#0F1E2E]">
+                  2. حدد البنود التي ستقيّم عليها الطلاب في هذا اليوم (قابلة للتعديل وإضافة بنود جديدة)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowMethodologyModal(true)}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#8A641E] hover:underline cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>تعديل أسماء البنود / إضافة بند جديد ({customCriteria.length} مخصص)</span>
+                </button>
+              </div>
               <div className="flex flex-wrap gap-2">
                 {SESSION_CRITERIA_META.map((crit) => {
                   const active = hasCriterion(crit.key);
+                  const customLabel = getCriterionLabel(resolvedMethodology, crit.key, crit.label);
                   return (
                     <button
                       key={crit.key}
@@ -1562,10 +1695,19 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                           active ? 'bg-[#F5D08A]' : 'bg-[#CBD5E1]'
                         }`}
                       />
-                      <span>{crit.label}</span>
+                      <span>{customLabel}</span>
                     </button>
                   );
                 })}
+                {customCriteria.map((cc) => (
+                  <span
+                    key={cc.key}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#0D6E52]/40 bg-[#ECFDF5] text-[#0D6E52] text-xs font-bold"
+                  >
+                    <span>+ {cc.label}</span>
+                    <span className="font-mono text-[10px] opacity-80">({cc.weight}%)</span>
+                  </span>
+                ))}
               </div>
             </div>
 
@@ -2157,8 +2299,15 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                         <th className="py-3 px-3 font-bold min-w-[125px]">النشاط</th>
                       )}
                       {hasCriterion('fees') && (
-                        <th className="py-3 px-3 font-bold min-w-[165px]">المصاريف</th>
+                        <th className="py-3 px-3 font-bold min-w-[165px]">
+                          {getCriterionLabel(resolvedMethodology, 'fees', 'المصاريف')}
+                        </th>
                       )}
+                      {customCriteria.map((cc) => (
+                        <th key={cc.key} className="py-3 px-3 font-bold min-w-[155px] text-[#0D6E52]">
+                          {cc.label}
+                        </th>
+                      ))}
                       <th className="py-3 px-3 font-bold min-w-[180px]">
                         سبب الغياب / ملاحظة
                       </th>
@@ -2168,7 +2317,10 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                     {visibleStudents.map((student, idx) => {
                       const entry = entriesMap[student.id] || buildDefaultEntry(student);
                       const livePct = calcExamPercentage(entry.examScore, effectiveMaxScore);
-                      const tier = livePct !== null ? getPercentageTierLabel(livePct) : null;
+                      const tier =
+                        livePct !== null
+                          ? getPercentageTierLabel(livePct, resolvedMethodology.thresholds)
+                          : null;
                       const isAbsent = hasCriterion('attendance') && entry.attendance === 'غاب';
                       const isExcused = hasCriterion('attendance') && entry.attendance === 'اعتذر';
 
@@ -2537,6 +2689,48 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                             </td>
                           )}
 
+                          {customCriteria.map((cc) => {
+                            const ratings = extractCustomRatingsFromNotes(entry.notes);
+                            const currentVal = ratings[cc.key];
+                            return (
+                              <td key={cc.key} className="py-3 px-2.5">
+                                <div className="flex flex-wrap items-center gap-1 min-w-[150px]">
+                                  {CUSTOM_RATING_SCORE_OPTIONS.map((opt) => {
+                                    const active = currentVal === opt.score;
+                                    const activeCls =
+                                      opt.score >= 75
+                                        ? 'bg-[#0D6E52] text-white border-[#0D6E52]'
+                                        : opt.score >= 50
+                                        ? 'bg-[#B45309] text-white border-[#B45309]'
+                                        : 'bg-[#B91C1C] text-white border-[#B91C1C]';
+                                    return (
+                                      <button
+                                        key={opt.label}
+                                        type="button"
+                                        onClick={() =>
+                                          updateStudentEntry(student, {
+                                            notes: updateCustomRatingInNotes(
+                                              entry.notes,
+                                              cc.key,
+                                              active ? null : opt.score
+                                            ),
+                                          })
+                                        }
+                                        className={`px-2 py-1 rounded-md border text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                                          active
+                                            ? activeCls
+                                            : 'bg-white text-[#4A5568] border-[#D8D1C4] hover:border-[#0B3B32]'
+                                        }`}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </td>
+                            );
+                          })}
+
                           <td className="py-3 px-3">
                             {(isAbsent || isExcused) ? (
                               <input
@@ -2553,9 +2747,11 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                               <input
                                 type="text"
                                 maxLength={300}
-                                value={entry.notes || ''}
+                                value={stripCustomRatingsFromNotes(entry.notes)}
                                 onChange={(e) =>
-                                  updateStudentEntry(student, { notes: e.target.value })
+                                  updateStudentEntry(student, {
+                                    notes: updateHumanNotesPreservingTags(entry.notes, e.target.value),
+                                  })
                                 }
                                 placeholder="ملاحظة..."
                                 className="w-full px-2.5 py-1.5 bg-white border border-[#D8D1C4] rounded-lg text-[11px]"
@@ -2575,7 +2771,10 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                 const entry = entriesMap[student.id] || buildDefaultEntry(student);
                 const needsReason = hasCriterion('attendance') && entry.attendance !== 'حضر';
                 const livePct = calcExamPercentage(entry.examScore, effectiveMaxScore);
-                const tier = livePct !== null ? getPercentageTierLabel(livePct) : null;
+                const tier =
+                  livePct !== null
+                    ? getPercentageTierLabel(livePct, resolvedMethodology.thresholds)
+                    : null;
 
                 return (
                   <div
@@ -2922,6 +3121,51 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                           </div>
                         </div>
                       )}
+                      {/* 8. Teacher Custom Open Criteria */}
+                      {customCriteria.map((cc) => {
+                        const ratings = extractCustomRatingsFromNotes(entry.notes);
+                        const currentVal = ratings[cc.key];
+                        return (
+                          <div key={cc.key}>
+                            <label className="block text-[11px] font-bold text-[#0D6E52] mb-1.5">
+                              {cc.label} (بند مفتوح)
+                            </label>
+                            <div className="grid grid-cols-4 gap-1.5">
+                              {CUSTOM_RATING_SCORE_OPTIONS.map((opt) => {
+                                const active = currentVal === opt.score;
+                                const activeStyle =
+                                  opt.score >= 75
+                                    ? 'bg-[#0D6E52] text-white border-[#0D6E52]'
+                                    : opt.score >= 50
+                                    ? 'bg-[#B45309] text-white border-[#B45309]'
+                                    : 'bg-[#B91C1C] text-white border-[#B91C1C]';
+                                return (
+                                  <button
+                                    key={opt.label}
+                                    type="button"
+                                    onClick={() =>
+                                      updateStudentEntry(student, {
+                                        notes: updateCustomRatingInNotes(
+                                          entry.notes,
+                                          cc.key,
+                                          active ? null : opt.score
+                                        ),
+                                      })
+                                    }
+                                    className={`py-1.5 px-1.5 text-[11px] font-semibold rounded-lg border cursor-pointer ${
+                                      active
+                                        ? activeStyle
+                                        : 'bg-white border-[#D8D1C4] text-[#334155]'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
 
                     {/* Absence/Excuse Reason */}
@@ -2968,8 +3212,12 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                       <input
                         type="text"
                         maxLength={300}
-                        value={entry.notes || ''}
-                        onChange={(e) => updateStudentEntry(student, { notes: e.target.value })}
+                        value={stripCustomRatingsFromNotes(entry.notes)}
+                        onChange={(e) =>
+                          updateStudentEntry(student, {
+                            notes: updateHumanNotesPreservingTags(entry.notes, e.target.value),
+                          })
+                        }
                         placeholder="ملاحظات المعلم على الطالب اليوم (نقاط قوة، توصية لولي الأمر...)"
                         className="w-full px-3 py-1.5 bg-white border border-[#D8D1C4] rounded-lg text-xs"
                       />
@@ -3439,6 +3687,17 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onNavigateToAlerts && absentCount + excusedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateToAlerts('absence')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-semibold rounded-lg hover:bg-[#FEE2E2] cursor-pointer"
+                      >
+                        <BellRing className="w-3.5 h-3.5" />
+                        <span>تنبيهات غياب الحصة ({absentCount + excusedCount})</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => setExpandedSessionId(isOpen ? null : sess.id)}
@@ -3575,7 +3834,13 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                               ? entry.examPercentage ??
                                 calcExamPercentage(entry.examScore, maxS)
                               : null;
-                          const tier = pct !== null ? getPercentageTierLabel(pct) : null;
+                          const tier =
+                            pct !== null
+                              ? getPercentageTierLabel(pct, resolvedMethodology.thresholds)
+                              : null;
+
+                          const entryCustomTags = extractCustomRatingsFromNotes(entry.notes);
+                          const cleanHumanNotes = stripCustomRatingsFromNotes(entry.notes);
 
                           return (
                             <tr key={entry.studentId} className="hover:bg-[#FAF8F5]">
@@ -3629,7 +3894,21 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                                   ? `${entry.tuitionPaidAmount} ج.م`
                                   : entry.feeStatus || 'لم يدفع'}
                               </td>
-                              <td className="py-3 px-4 text-[#4A5568]">{entry.notes || '—'}</td>
+                              <td className="py-3 px-4 text-[#4A5568]">
+                                {Object.keys(entryCustomTags).length > 0 && (
+                                  <div className="flex flex-wrap gap-1 mb-1">
+                                    {Object.entries(entryCustomTags).map(([k, v]) => (
+                                      <span
+                                        key={k}
+                                        className="px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#0D6E52] text-[10px] font-bold"
+                                      >
+                                        {getCriterionLabel(resolvedMethodology, k, k)}: {v}%
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                <span>{cleanHumanNotes || (Object.keys(entryCustomTags).length === 0 ? '—' : '')}</span>
+                              </td>
                             </tr>
                           );
                         })}

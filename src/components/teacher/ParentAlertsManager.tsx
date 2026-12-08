@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   BellRing,
+  BookOpen,
   Check,
+  ClipboardCheck,
   Copy,
   Edit3,
   ExternalLink,
@@ -14,9 +16,11 @@ import {
   RefreshCw,
   Send,
   Settings2,
+  SlidersHorizontal,
   Smartphone,
   Trash2,
   Unplug,
+  UserCheck,
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
@@ -24,6 +28,7 @@ import { auth, db, handleFirestoreError, OperationType } from '../../firebase';
 import {
   buildWhatsAppUrl,
   createDocId,
+  DEFAULT_TEACHER_PROFILES,
   DEFAULT_WHATSAPP_CONFIG,
   FIELD_LIMITS,
   normalizePhoneForWhatsApp,
@@ -35,10 +40,17 @@ import {
   type PortalRegistration,
   type Student,
   type StudentRecord,
+  type TeacherPageTab,
+  type TeacherProfile,
   type WhatsAppLaunchMode,
 } from '../../types';
 import { recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
+import {
+  extractMethodologyFromPageTabs,
+  type TeacherMethodologyConfig,
+} from '../../utils/methodologyConfig';
 import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
+import { MethodologySettingsPanel } from './MethodologySettingsPanel';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
 
 interface ParentAlertsManagerProps {
@@ -49,7 +61,12 @@ interface ParentAlertsManagerProps {
   registrations?: PortalRegistration[];
   whatsAppConfig?: CenterWhatsAppConfig;
   scopedTeacher?: ScopedTeacherContext | null;
+  teacherProfiles?: TeacherProfile[];
+  teacherPageTabs?: TeacherPageTab[];
   isCenterAdmin?: boolean;
+  initialFilter?: 'all' | 'pending' | 'sent' | 'absence' | 'reports';
+  onOpenSession?: (sessionId: string) => void;
+  onOpenStudent?: (studentId: string) => void;
   auditActor?: AuditActorContext;
   ownerId: string;
 }
@@ -92,7 +109,12 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   registrations = [],
   whatsAppConfig = DEFAULT_WHATSAPP_CONFIG,
   scopedTeacher = null,
+  teacherProfiles = DEFAULT_TEACHER_PROFILES,
+  teacherPageTabs = [],
   isCenterAdmin = true,
+  initialFilter = 'all',
+  onOpenSession,
+  onOpenStudent,
   auditActor,
   ownerId,
 }) => {
@@ -142,9 +164,26 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   const [status, setStatus] = useState<AlertStatus>('جديد');
   const [saving, setSaving] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [alertFilter, setAlertFilter] = useState<'all' | 'pending' | 'sent' | 'absence' | 'reports'>('all');
-  const [showReportGuide, setShowReportGuide] = useState(true);
+  const [alertFilter, setAlertFilter] = useState<'all' | 'pending' | 'sent' | 'absence' | 'reports'>(
+    initialFilter
+  );
+  const [showReportGuide, setShowReportGuide] = useState(false);
+  const [showMethodologySettings, setShowMethodologySettings] = useState(false);
+  const [methodologyOverride, setMethodologyOverride] = useState<TeacherMethodologyConfig | null>(null);
+  const [showAbsenceLinkPanel, setShowAbsenceLinkPanel] = useState(true);
+  const [creatingAbsenceKey, setCreatingAbsenceKey] = useState<string | null>(null);
   const [batchUpdating, setBatchUpdating] = useState(false);
+
+  useEffect(() => {
+    setAlertFilter(initialFilter);
+  }, [initialFilter]);
+
+  const targetMethodTeacherId = scopedTeacher?.id || teacherProfiles[0]?.id || 'default';
+
+  const resolvedMethodology = useMemo<TeacherMethodologyConfig>(() => {
+    if (methodologyOverride) return methodologyOverride;
+    return extractMethodologyFromPageTabs(teacherPageTabs, targetMethodTeacherId);
+  }, [methodologyOverride, teacherPageTabs, targetMethodTeacherId]);
 
   useEffect(() => {
     setCenterPhone(whatsAppConfig.centerPhone || '');
@@ -567,6 +606,150 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
       ? reportAlerts
       : alerts;
 
+  const linkedAbsenceRecords = useMemo(() => {
+    const sortedSessions = [...sessions].sort((a, b) =>
+      b.sessionDate.localeCompare(a.sessionDate)
+    );
+    const items: Array<{
+      key: string;
+      alertId: string;
+      sessionId: string;
+      sessionTitle: string;
+      sessionDate: string;
+      gradeLevel: string;
+      studentId: string;
+      studentName: string;
+      parentPhone: string;
+      attendance: 'غاب' | 'اعتذر';
+      absenceReason: string;
+      teacherId: string;
+      matchedAlert: ParentAlert | null;
+      suggestedTitle: string;
+      suggestedMessage: string;
+    }> = [];
+
+    sortedSessions.forEach((sess) => {
+      sess.entries.forEach((en) => {
+        if (en.attendance !== 'غاب' && en.attendance !== 'اعتذر') return;
+        const st = students.find((s) => s.id === en.studentId);
+        const expectedAlertId = `palert_abs_${sess.id}_${en.studentId}`.slice(0, 128);
+        const matchedAlert =
+          alerts.find((a) => a.id === expectedAlertId) ||
+          alerts.find(
+            (a) =>
+              a.studentId === en.studentId &&
+              (a.title.includes('غياب') || a.message.includes('بتغيب')) &&
+              a.message.includes(sess.sessionDate)
+          ) ||
+          null;
+
+        const isExcused = en.attendance === 'اعتذر';
+        const reasonTxt = en.absenceReason ? ` — السبب: ${en.absenceReason}` : '';
+        const introLine = resolvedMethodology.reportOptions.customIntroText
+          ? `${resolvedMethodology.reportOptions.customIntroText}\n`
+          : '';
+        const footerLine = resolvedMethodology.reportOptions.customFooterText
+          ? `\n${resolvedMethodology.reportOptions.customFooterText}`
+          : '';
+        const suggestedTitle = `${isExcused ? 'اعتذار عن' : 'تنبيه غياب'} ${sess.title}`.slice(
+          0,
+          FIELD_LIMITS.titleMax
+        );
+        const suggestedMessage = `${introLine}نحيطكم علماً ${
+          isExcused ? 'باعتذار' : 'بتغيب'
+        } الطالب (${en.studentName}) عن ${sess.title} (${sess.gradeLevel}) بتاريخ ${sess.sessionDate}${reasonTxt}. يرجى المتابعة ومراجعة ما فاته.${footerLine}`.slice(
+          0,
+          FIELD_LIMITS.alertMessageMax
+        );
+
+        items.push({
+          key: `${sess.id}_${en.studentId}`,
+          alertId: expectedAlertId,
+          sessionId: sess.id,
+          sessionTitle: sess.title,
+          sessionDate: sess.sessionDate,
+          gradeLevel: sess.gradeLevel,
+          studentId: en.studentId,
+          studentName: en.studentName,
+          parentPhone: st?.parentPhone || '',
+          attendance: en.attendance,
+          absenceReason: en.absenceReason || '',
+          teacherId: sess.teacherId || scopedTeacher?.id || '',
+          matchedAlert,
+          suggestedTitle,
+          suggestedMessage,
+        });
+      });
+    });
+
+    return items.slice(0, 40);
+  }, [sessions, students, alerts, resolvedMethodology, scopedTeacher?.id]);
+
+  const missingAbsenceItems = useMemo(
+    () => linkedAbsenceRecords.filter((item) => !item.matchedAlert),
+    [linkedAbsenceRecords]
+  );
+
+  const ensureAbsenceAlertCreated = async (
+    item: (typeof linkedAbsenceRecords)[number],
+    initialStatus: AlertStatus
+  ) => {
+    if (item.matchedAlert) {
+      if (initialStatus !== item.matchedAlert.status) {
+        await handleQuickStatus(item.matchedAlert, initialStatus);
+      }
+      return;
+    }
+    setCreatingAbsenceKey(item.key);
+    try {
+      await setDoc(doc(db, 'parent_alerts', item.alertId), {
+        studentId: item.studentId,
+        studentName: item.studentName,
+        parentPhone: item.parentPhone,
+        title: item.suggestedTitle,
+        message: item.suggestedMessage,
+        priority: item.attendance === 'غاب' ? 'عاجل' : 'مهم',
+        status: initialStatus,
+        teacherId: item.teacherId,
+        ownerId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `parent_alerts/${item.alertId}`);
+    } finally {
+      setCreatingAbsenceKey(null);
+    }
+  };
+
+  const handleBatchCreateMissingAbsenceAlerts = async () => {
+    if (missingAbsenceItems.length === 0) return;
+    setBatchUpdating(true);
+    try {
+      const batch = writeBatch(db);
+      missingAbsenceItems.slice(0, 25).forEach((item) => {
+        batch.set(doc(db, 'parent_alerts', item.alertId), {
+          studentId: item.studentId,
+          studentName: item.studentName,
+          parentPhone: item.parentPhone,
+          title: item.suggestedTitle,
+          message: item.suggestedMessage,
+          priority: item.attendance === 'غاب' ? 'عاجل' : 'مهم',
+          status: 'جديد',
+          teacherId: item.teacherId,
+          ownerId,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'parent_alerts');
+    } finally {
+      setBatchUpdating(false);
+    }
+  };
+
   const handleMarkAllPendingSent = async () => {
     if (pendingAlerts.length === 0) return;
     setBatchUpdating(true);
@@ -615,14 +798,27 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
-            تنبيهات أولياء الأمور (واتساب المنصة وواتساب بيزنس)
+            تنبيهات أولياء الأمور وربط الغياب
           </h2>
           <p className="text-sm text-[#4A5568]">
-            اربط واتساب السنتر عبر QR كود مباشرة داخل المنصة أو أرسل عبر واتساب ويب / QR كود الرسالة بضغطة واحدة.
+            ربط مباشر بين سجل غياب الحصص وتنبيهات الواتساب، مع تحكم مفتوح في بنود تقرير ولي الأمر.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowMethodologySettings((v) => !v)}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg border cursor-pointer ${
+              showMethodologySettings
+                ? 'bg-[#FAF5EB] border-[#9E7221] text-[#8A641E]'
+                : 'bg-white border-[#D8D1C4] text-[#0F1E2E] hover:bg-[#FAF8F5]'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4 text-[#9E7221]" />
+            <span>تخصيص بنود التقرير</span>
+          </button>
+
           {isCenterAdmin && (
             <button
               type="button"
@@ -654,6 +850,21 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
           </button>
         </div>
       </div>
+
+      {showMethodologySettings && (
+        <MethodologySettingsPanel
+          teacherId={targetMethodTeacherId}
+          teacherName={
+            scopedTeacher?.name ||
+            teacherProfiles.find((t) => t.id === targetMethodTeacherId)?.name ||
+            'المعلم'
+          }
+          methodology={resolvedMethodology}
+          ownerId={ownerId}
+          onClose={() => setShowMethodologySettings(false)}
+          onSaved={(savedCfg) => setMethodologyOverride(savedCfg)}
+        />
+      )}
 
       {directSendError && (
         <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] px-4 py-3 rounded-xl text-sm flex items-center justify-between gap-3">
@@ -764,46 +975,192 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
         </div>
       </div>
 
+      {/* Bidirectional Live Absence <-> Alerts Panel */}
+      <div className="bg-white border border-[#E5E0D5] rounded-2xl overflow-hidden">
+        <div className="p-4 bg-[#FAF8F5] border-b border-[#E5E0D5] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] flex items-center justify-center shrink-0">
+              <UserCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-display text-base font-bold text-[#0F1E2E]">
+                ربط الغياب بالتنبيهات تلقائياً ({linkedAbsenceRecords.length} حالة غياب مسجلة في الحصص)
+              </h3>
+              <p className="text-xs text-[#64748B]">
+                أي طالب غائب أو معتذر في كشف الحصة يظهر هنا مع حالة التنبيه الخاص به وروابط فتح الحصة وملف الطالب.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {missingAbsenceItems.length > 0 && (
+              <button
+                type="button"
+                disabled={batchUpdating}
+                onClick={() => void handleBatchCreateMissingAbsenceAlerts()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                <BellRing className="w-3.5 h-3.5" />
+                <span>إنشاء تنبيهات لكل الغياب غير المنبَّه ({missingAbsenceItems.length})</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowAbsenceLinkPanel((v) => !v)}
+              className="px-3 py-2 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-xs font-semibold rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+            >
+              {showAbsenceLinkPanel ? 'طي جدول الغياب' : 'عرض جدول ربط الغياب'}
+            </button>
+          </div>
+        </div>
+
+        {showAbsenceLinkPanel && (
+          <div className="p-4">
+            {linkedAbsenceRecords.length === 0 ? (
+              <p className="text-xs text-[#64748B] text-center py-4">
+                لا توجد حالات غياب أو اعتذار مسجلة في كشوف الحصص الحالية.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-[340px] overflow-y-auto pl-1">
+                {linkedAbsenceRecords.map((item) => {
+                  const statusLabel = !item.matchedAlert
+                    ? 'بدون تنبيه بعد'
+                    : item.matchedAlert.status === 'جديد'
+                    ? 'تنبيه جاهز (بانتظار الإرسال)'
+                    : item.matchedAlert.status;
+                  const statusCls = !item.matchedAlert
+                    ? 'bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]'
+                    : item.matchedAlert.status === 'جديد'
+                    ? 'bg-[#FEF3C7] text-[#9E7221] border-[#FDE68A]'
+                    : 'bg-[#ECFDF5] text-[#0D6E52] border-[#A7F3D0]';
+                  const waHref = buildWhatsAppUrl(
+                    item.parentPhone,
+                    formatAlertMessage(item.studentName, item.suggestedTitle, item.suggestedMessage),
+                    activeConfig
+                  );
+
+                  return (
+                    <div
+                      key={item.key}
+                      className="p-3 rounded-xl border border-[#E5E0D5] bg-[#FAF8F5] flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-bold text-[#0F1E2E]">{item.studentName}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                              item.attendance === 'غاب'
+                                ? 'bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]'
+                                : 'bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]'
+                            }`}
+                          >
+                            {item.attendance === 'غاب' ? 'لم يحضر' : 'اعتذر'}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${statusCls}`}>
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#4A5568]">
+                          الحصة: <strong className="text-[#0F1E2E]">{item.sessionTitle}</strong> ·{' '}
+                          <span>{item.gradeLevel}</span> ·{' '}
+                          <span className="font-mono">{item.sessionDate}</span>
+                          {item.absenceReason ? ` · العذر: ${item.absenceReason}` : ''}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {!item.matchedAlert && (
+                          <button
+                            type="button"
+                            disabled={creatingAbsenceKey === item.key}
+                            onClick={() => void ensureAbsenceAlertCreated(item, 'جديد')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-semibold rounded-lg hover:border-[#0B3B32] cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>إضافة للقائمة</span>
+                          </button>
+                        )}
+                        <a
+                          href={waHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => void ensureAbsenceAlertCreated(item, 'تم الإرسال')}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-semibold rounded-lg hover:opacity-90 cursor-pointer"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>
+                            {item.matchedAlert ? 'إرسال واتساب' : 'إنشاء وإرسال واتساب'}
+                          </span>
+                        </a>
+                        {onOpenSession && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenSession(item.sessionId)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0B3B32] text-[11px] font-semibold rounded-lg hover:bg-[#ECFDF5] cursor-pointer"
+                          >
+                            <ClipboardCheck className="w-3 h-3" />
+                            <span>فتح الحصة</span>
+                          </button>
+                        )}
+                        {onOpenStudent && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenStudent(item.studentId)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#8A641E] text-[11px] font-semibold rounded-lg hover:bg-[#FAF5EB] cursor-pointer"
+                          >
+                            <BookOpen className="w-3 h-3" />
+                            <span>ملف الطالب</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Recommended WhatsApp Parent Report Blueprint Box */}
       {showReportGuide && (
         <div className="bg-[#FAF5EB] border border-[#9E7221]/35 rounded-xl p-4 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <h3 className="font-display text-sm font-bold text-[#0F1E2E]">
-              البنود الأساسية لتقرير ولي الأمر على الواتساب (مرتبطة تلقائياً بسجل الحصة)
+              بنود تقرير ولي الأمر المفعّلة حالياً (قابلة للتعديل الكامل)
             </h3>
-            <button
-              type="button"
-              onClick={() => setShowReportGuide(false)}
-              className="text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowMethodologySettings(true)}
+                className="text-xs font-bold text-[#0B3B32] hover:underline cursor-pointer"
+              >
+                تعديل البنود الآن
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowReportGuide(false)}
+                className="text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
-            <div className="bg-white border border-[#E5E0D5] rounded-lg p-3">
-              <p className="font-bold text-[#B91C1C]">1. الحضور والغياب</p>
-              <p className="text-[#4A5568] mt-1">
-                تحديد «حضر / لم يحضر / اعتذر» مع العذر، ويُرسل تلقائياً عند الغياب حتى لا ينسى المعلم.
-              </p>
-            </div>
-            <div className="bg-white border border-[#E5E0D5] rounded-lg p-3">
-              <p className="font-bold text-[#0B3B32]">2. درجة الامتحان والنسبة %</p>
-              <p className="text-[#4A5568] mt-1">
-                الدرجة / النهاية العظمى والنسبة %، مع خيار الإرسال لجميع المختبرين أو لأقل من 60%.
-              </p>
-            </div>
-            <div className="bg-white border border-[#E5E0D5] rounded-lg p-3">
-              <p className="font-bold text-[#8A641E]">3. الواجب والمذاكرة والتسميع</p>
-              <p className="text-[#4A5568] mt-1">
-                حالة الواجب المنزلي والمذاكرة والتسميع والنشاط التفاعلي داخل الحصة في تقرير واحد.
-              </p>
-            </div>
-            <div className="bg-white border border-[#E5E0D5] rounded-lg p-3">
-              <p className="font-bold text-[#0F1E2E]">4. المصاريف وملاحظة المعلم</p>
-              <p className="text-[#4A5568] mt-1">
-                تأكيد السداد أو المتبقي مع توصية المعلم السريعة لولي الأمر للمتابعة بالمنزل.
-              </p>
-            </div>
+          <div className="flex flex-wrap gap-2 text-xs">
+            {resolvedMethodology.criteria
+              .filter((c) => c.enabled)
+              .map((c) => (
+                <span
+                  key={c.key}
+                  className={`px-3 py-1.5 rounded-lg border font-semibold ${
+                    c.includeInReport
+                      ? 'bg-white border-[#0D6E52]/40 text-[#0B3B32]'
+                      : 'bg-[#F3F0EA] border-[#D8D1C4] text-[#64748B]'
+                  }`}
+                >
+                  {c.label} ({c.weight}%) {c.includeInReport ? '✓ يظهر بالتقرير' : '— مخفي بالتقرير'}
+                </span>
+              ))}
           </div>
         </div>
       )}
@@ -1427,6 +1784,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
 
             const waText = formatAlertMessage(alert.studentName, alert.title, alert.message);
             const waHref = buildWhatsAppUrl(alert.parentPhone, waText, activeConfig);
+            const linkedSession = sessions.find((s) => alert.id.includes(s.id));
 
             return (
               <div
@@ -1450,16 +1808,43 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                   </p>
                 </div>
 
-                <div className="pt-3 border-t border-[#E5E0D5] flex flex-wrap items-center justify-between gap-2">
-                  <select
-                    value={alert.status}
-                    onChange={(e) => handleQuickStatus(alert, e.target.value as AlertStatus)}
-                    className="px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded text-xs font-medium"
-                  >
-                    <option value="جديد">جديد</option>
-                    <option value="تم الإرسال">تم الإرسال</option>
-                    <option value="تمت المتابعة">تمت المتابعة</option>
-                  </select>
+                <div className="pt-3 border-t border-[#E5E0D5] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <select
+                      value={alert.status}
+                      onChange={(e) => handleQuickStatus(alert, e.target.value as AlertStatus)}
+                      className="px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded text-xs font-medium"
+                    >
+                      <option value="جديد">جديد</option>
+                      <option value="تم الإرسال">تم الإرسال</option>
+                      <option value="تمت المتابعة">تمت المتابعة</option>
+                    </select>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {linkedSession && onOpenSession && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenSession(linkedSession.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0B3B32] text-[11px] font-semibold rounded hover:bg-[#ECFDF5] cursor-pointer"
+                          title="فتح سجل الحصة المرتبطة"
+                        >
+                          <ClipboardCheck className="w-3.5 h-3.5" />
+                          <span>فتح الحصة</span>
+                        </button>
+                      )}
+                      {alert.studentId && onOpenStudent && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenStudent(alert.studentId || '')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#8A641E] text-[11px] font-semibold rounded hover:bg-[#FAF5EB] cursor-pointer"
+                          title="فتح ملف الطالب"
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                          <span>ملف الطالب</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
                     {isBridgeConnected && alert.parentPhone && (
@@ -1503,7 +1888,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                         void handleOpenMessageQr(
                           alert.title,
                           alert.studentName,
-                          alert.parentPhone,
+                          alert.parentPhone || '',
                           waText
                         )
                       }

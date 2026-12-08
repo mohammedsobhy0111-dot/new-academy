@@ -1022,21 +1022,46 @@ export function calcExamPercentage(score?: number, maxScore?: number): number | 
   return Math.min(100, Math.max(0, Math.round((score / maxScore) * 100)));
 }
 
-export function getPercentageTierLabel(pct: number): {
+export interface MethodologyThresholdsInput {
+  excellentMin: number;
+  veryGoodMin: number;
+  goodMin: number;
+  followupMin: number;
+}
+
+export interface MethodologyConfigInput {
+  criteria: {
+    key: string;
+    enabled: boolean;
+    weight: number;
+    isCustom?: boolean;
+  }[];
+  thresholds?: MethodologyThresholdsInput;
+}
+
+export function getPercentageTierLabel(
+  pct: number,
+  thresholds?: MethodologyThresholdsInput
+): {
   label: AcademicStatus;
   colorClass: string;
   barClass: string;
 } {
-  if (pct >= 85) {
+  const ex = thresholds?.excellentMin ?? 85;
+  const vg = thresholds?.veryGoodMin ?? 75;
+  const gd = thresholds?.goodMin ?? 60;
+  const fu = thresholds?.followupMin ?? 45;
+
+  if (pct >= ex) {
     return { label: 'ممتاز', colorClass: 'text-[#0D6E52]', barClass: 'bg-[#0D6E52]' };
   }
-  if (pct >= 75) {
+  if (pct >= vg) {
     return { label: 'جيد جدا', colorClass: 'text-[#0B3B32]', barClass: 'bg-[#10B981]' };
   }
-  if (pct >= 60) {
+  if (pct >= gd) {
     return { label: 'جيد', colorClass: 'text-[#8A641E]', barClass: 'bg-[#D97706]' };
   }
-  if (pct >= 45) {
+  if (pct >= fu) {
     return { label: 'يحتاج متابعة', colorClass: 'text-[#B45309]', barClass: 'bg-[#F59E0B]' };
   }
   return { label: 'متعثر', colorClass: 'text-[#B91C1C]', barClass: 'bg-[#DC2626]' };
@@ -1060,6 +1085,10 @@ export interface StudentPerformanceMetrics {
   attendancePercent: number | null;
   homeworkPercent: number | null;
   engagementPercent: number | null;
+  studiedPercent?: number | null;
+  recitationPercent?: number | null;
+  activityPercent?: number | null;
+  customCriteriaPercents?: Record<string, number>;
   examCount: number;
   examAvgPercent: number | null;
   comprehensiveExamCount: number;
@@ -1069,10 +1098,25 @@ export interface StudentPerformanceMetrics {
   recentExams: StudentPerformanceExamItem[];
 }
 
+function parseCustomRatingsFromNoteText(notes?: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!notes) return out;
+  const re = /\[بند:([a-zA-Z0-9_-]+)=(\d{1,3})\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(notes)) !== null) {
+    const val = Number(m[2]);
+    if (Number.isFinite(val)) {
+      out[m[1]] = Math.min(100, Math.max(0, Math.round(val)));
+    }
+  }
+  return out;
+}
+
 export function computeStudentMetrics(
   studentId: string,
   sessions: ClassSession[],
-  records: StudentRecord[]
+  records: StudentRecord[],
+  methodology?: MethodologyConfigInput
 ): StudentPerformanceMetrics {
   let totalSessions = 0;
   let attendedCount = 0;
@@ -1084,6 +1128,15 @@ export function computeStudentMetrics(
 
   let engEvaluated = 0;
   let engScoreSum = 0;
+
+  let studiedEvaluated = 0;
+  let studiedSum = 0;
+  let recitationEvaluated = 0;
+  let recitationSum = 0;
+  let activityEvaluated = 0;
+  let activitySum = 0;
+
+  const customSums: Record<string, { sum: number; count: number }> = {};
 
   const examItems: StudentPerformanceExamItem[] = [];
   const comprehensivePercents: number[] = [];
@@ -1109,20 +1162,52 @@ export function computeStudentMetrics(
 
     if (criteria.includes('studied')) {
       engEvaluated += 1;
-      if (entry.studiedStatus === 'كان مذاكر') engScoreSum += 100;
-      else if (entry.studiedStatus === 'نصف مذاكرة') engScoreSum += 50;
+      studiedEvaluated += 1;
+      const stVal = entry.studiedStatus === 'كان مذاكر' ? 100 : entry.studiedStatus === 'نصف مذاكرة' ? 50 : 0;
+      engScoreSum += stVal;
+      studiedSum += stVal;
     }
-    if (criteria.includes('recitation') && entry.recitationStatus) {
-      engEvaluated += 1;
-      if (entry.recitationStatus === 'أتقن التسميع') engScoreSum += 100;
-      else if (entry.recitationStatus === 'تسميع متوسط') engScoreSum += 60;
+    if ((criteria.includes('recitation') || entry.recitationStatus) && entry.recitationStatus) {
+      if (criteria.includes('recitation')) {
+        engEvaluated += 1;
+      }
+      recitationEvaluated += 1;
+      const recVal =
+        entry.recitationStatus === 'أتقن التسميع'
+          ? 100
+          : entry.recitationStatus === 'تسميع متوسط'
+          ? 60
+          : 0;
+      if (criteria.includes('recitation')) {
+        engScoreSum += recVal;
+      }
+      recitationSum += recVal;
     }
-    if (criteria.includes('activity') && entry.activityStatus) {
-      engEvaluated += 1;
-      if (entry.activityStatus === 'تفاعل ممتاز') engScoreSum += 100;
-      else if (entry.activityStatus === 'متفاعل') engScoreSum += 80;
-      else if (entry.activityStatus === 'مشاركة محدودة') engScoreSum += 45;
+    if ((criteria.includes('activity') || entry.activityStatus) && entry.activityStatus) {
+      if (criteria.includes('activity')) {
+        engEvaluated += 1;
+      }
+      activityEvaluated += 1;
+      const actVal =
+        entry.activityStatus === 'تفاعل ممتاز'
+          ? 100
+          : entry.activityStatus === 'متفاعل'
+          ? 80
+          : entry.activityStatus === 'مشاركة محدودة'
+          ? 45
+          : 0;
+      if (criteria.includes('activity')) {
+        engScoreSum += actVal;
+      }
+      activitySum += actVal;
     }
+
+    const customRatings = parseCustomRatingsFromNoteText(entry.notes);
+    Object.entries(customRatings).forEach(([cKey, cVal]) => {
+      if (!customSums[cKey]) customSums[cKey] = { sum: 0, count: 0 };
+      customSums[cKey].sum += cVal;
+      customSums[cKey].count += 1;
+    });
 
     const maxS = entry.examMaxScore ?? sess.examMaxScore;
     if (entry.examScore !== undefined && maxS && maxS > 0) {
@@ -1169,6 +1254,12 @@ export function computeStudentMetrics(
     hwEvaluated > 0 ? Math.round(hwScoreSum / hwEvaluated) : null;
   const engagementPercent =
     engEvaluated > 0 ? Math.round(engScoreSum / engEvaluated) : null;
+  const studiedPercent =
+    studiedEvaluated > 0 ? Math.round(studiedSum / studiedEvaluated) : null;
+  const recitationPercent =
+    recitationEvaluated > 0 ? Math.round(recitationSum / recitationEvaluated) : null;
+  const activityPercent =
+    activityEvaluated > 0 ? Math.round(activitySum / activityEvaluated) : null;
   const examAvgPercent =
     examItems.length > 0
       ? Math.round(examItems.reduce((sum, x) => sum + x.percent, 0) / examItems.length)
@@ -1180,30 +1271,70 @@ export function computeStudentMetrics(
         )
       : null;
 
-  // Dynamic weighted average across available student signals
+  const customCriteriaPercents: Record<string, number> = {};
+  Object.entries(customSums).forEach(([k, agg]) => {
+    if (agg.count > 0) {
+      customCriteriaPercents[k] = Math.round(agg.sum / agg.count);
+    }
+  });
+
+  // Dynamic weighted average across available student signals (respecting open methodology weights!)
   let weightedSum = 0;
   let weightTotal = 0;
-  if (examAvgPercent !== null) {
-    weightedSum += examAvgPercent * 0.5;
-    weightTotal += 0.5;
-  }
-  if (attendancePercent !== null) {
-    weightedSum += attendancePercent * 0.2;
-    weightTotal += 0.2;
-  }
-  if (homeworkPercent !== null) {
-    weightedSum += homeworkPercent * 0.15;
-    weightTotal += 0.15;
-  }
-  if (engagementPercent !== null) {
-    weightedSum += engagementPercent * 0.15;
-    weightTotal += 0.15;
+
+  if (methodology && methodology.criteria.length > 0) {
+    const getCrit = (key: string) => methodology.criteria.find((c) => c.key === key);
+    const addSignal = (key: string, val: number | null | undefined) => {
+      if (val === null || val === undefined) return;
+      const c = getCrit(key);
+      if (c && (!c.enabled || c.weight <= 0)) return;
+      const w = c ? c.weight : 0;
+      if (w > 0) {
+        weightedSum += val * w;
+        weightTotal += w;
+      }
+    };
+    addSignal('exam', examAvgPercent);
+    addSignal('attendance', attendancePercent);
+    addSignal('homework', homeworkPercent);
+    addSignal('studied', studiedPercent);
+    addSignal('recitation', recitationPercent);
+    addSignal('activity', activityPercent);
+
+    methodology.criteria
+      .filter((c) => c.isCustom && c.enabled && c.weight > 0)
+      .forEach((c) => {
+        const val = customCriteriaPercents[c.key];
+        if (val !== undefined) {
+          weightedSum += val * c.weight;
+          weightTotal += c.weight;
+        }
+      });
+  } else {
+    if (examAvgPercent !== null) {
+      weightedSum += examAvgPercent * 0.5;
+      weightTotal += 0.5;
+    }
+    if (attendancePercent !== null) {
+      weightedSum += attendancePercent * 0.2;
+      weightTotal += 0.2;
+    }
+    if (homeworkPercent !== null) {
+      weightedSum += homeworkPercent * 0.15;
+      weightTotal += 0.15;
+    }
+    if (engagementPercent !== null) {
+      weightedSum += engagementPercent * 0.15;
+      weightTotal += 0.15;
+    }
   }
 
   const overallLevelPercent =
     weightTotal > 0 ? Math.round(weightedSum / weightTotal) : null;
   const levelLabel =
-    overallLevelPercent !== null ? getPercentageTierLabel(overallLevelPercent).label : null;
+    overallLevelPercent !== null
+      ? getPercentageTierLabel(overallLevelPercent, methodology?.thresholds).label
+      : null;
 
   return {
     totalSessions,
@@ -1213,6 +1344,10 @@ export function computeStudentMetrics(
     attendancePercent,
     homeworkPercent,
     engagementPercent,
+    studiedPercent,
+    recitationPercent,
+    activityPercent,
+    customCriteriaPercents,
     examCount: examItems.length,
     examAvgPercent,
     comprehensiveExamCount: comprehensivePercents.length,
@@ -1253,6 +1388,7 @@ export interface StudentMonthlyMetrics {
   activityPercent: number | null;
   studiedPercent: number | null;
   engagementPercent: number | null;
+  customCriteriaPercents?: Record<string, number>;
   examCount: number;
   examAvgPercent: number | null;
   comprehensiveExamCount: number;
@@ -1273,7 +1409,8 @@ export function computeStudentMonthlyMetrics(
   sessions: ClassSession[],
   records: StudentRecord[],
   year: number,
-  monthNumber: number
+  monthNumber: number,
+  methodology?: MethodologyConfigInput
 ): StudentMonthlyMetrics {
   const monthPrefix = getMonthPrefix(year, monthNumber);
   const monthName = CALENDAR_MONTH_NAMES[monthNumber] || 'غير محدد';
@@ -1283,44 +1420,12 @@ export function computeStudentMonthlyMetrics(
     (r) => r.studentId === studentId && (r.dateLabel || '').startsWith(monthPrefix)
   );
 
-  const base = computeStudentMetrics(studentId, monthSessions, monthRecords);
+  const base = computeStudentMetrics(studentId, monthSessions, monthRecords, methodology);
 
-  let recitationEvaluated = 0;
-  let recitationSum = 0;
-  let activityEvaluated = 0;
-  let activitySum = 0;
-  let studiedEvaluated = 0;
-  let studiedSum = 0;
   let sessionPaidSum = 0;
-
   monthSessions.forEach((sess) => {
     const entry = sess.entries.find((e) => e.studentId === studentId);
     if (!entry) return;
-    const criteria = sess.enabledCriteria || ['attendance', 'homework', 'studied'];
-
-    if (criteria.includes('studied')) {
-      studiedEvaluated += 1;
-      if (entry.studiedStatus === 'كان مذاكر') studiedSum += 100;
-      else if (entry.studiedStatus === 'نصف مذاكرة') studiedSum += 50;
-    }
-
-    if (criteria.includes('recitation') || entry.recitationStatus) {
-      if (entry.recitationStatus) {
-        recitationEvaluated += 1;
-        if (entry.recitationStatus === 'أتقن التسميع') recitationSum += 100;
-        else if (entry.recitationStatus === 'تسميع متوسط') recitationSum += 60;
-      }
-    }
-
-    if (criteria.includes('activity') || entry.activityStatus) {
-      if (entry.activityStatus) {
-        activityEvaluated += 1;
-        if (entry.activityStatus === 'تفاعل ممتاز') activitySum += 100;
-        else if (entry.activityStatus === 'متفاعل') activitySum += 80;
-        else if (entry.activityStatus === 'مشاركة محدودة') activitySum += 45;
-      }
-    }
-
     if (Number(entry.tuitionPaidAmount) > 0) {
       sessionPaidSum += Number(entry.tuitionPaidAmount) || 0;
     }
@@ -1341,11 +1446,11 @@ export function computeStudentMonthlyMetrics(
     absentCount: base.absentCount,
     attendancePercent: base.attendancePercent,
     homeworkPercent: base.homeworkPercent,
-    recitationPercent:
-      recitationEvaluated > 0 ? Math.round(recitationSum / recitationEvaluated) : null,
-    activityPercent: activityEvaluated > 0 ? Math.round(activitySum / activityEvaluated) : null,
-    studiedPercent: studiedEvaluated > 0 ? Math.round(studiedSum / studiedEvaluated) : null,
+    recitationPercent: base.recitationPercent ?? null,
+    activityPercent: base.activityPercent ?? null,
+    studiedPercent: base.studiedPercent ?? null,
     engagementPercent: base.engagementPercent,
+    customCriteriaPercents: base.customCriteriaPercents,
     examCount: base.examCount,
     examAvgPercent: base.examAvgPercent,
     comprehensiveExamCount: base.comprehensiveExamCount,

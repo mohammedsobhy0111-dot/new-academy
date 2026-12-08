@@ -12,6 +12,12 @@ import {
   type TaskCategory,
   type TeacherAlertRules,
 } from '../types';
+import {
+  extractCustomRatingsFromNotes,
+  getCriterionLabel,
+  stripCustomRatingsFromNotes,
+  type TeacherMethodologyConfig,
+} from './methodologyConfig';
 
 export interface PrepPlanDescriptor {
   title: string;
@@ -306,9 +312,15 @@ export function evaluateEntryAlertReasons(params: {
   enabledCriteria: SessionCriteriaKey[];
   examMaxScore: number;
   rules: TeacherAlertRules;
+  methodology?: TeacherMethodologyConfig;
 }): EntryAlertEvaluation {
-  const { entry, enabledCriteria, examMaxScore, rules } = params;
-  const has = (k: SessionCriteriaKey) => enabledCriteria.includes(k);
+  const { entry, enabledCriteria, examMaxScore, rules, methodology } = params;
+  const effectiveThreshold = methodology?.thresholds?.examPassPercent ?? rules.examThresholdPercent;
+  const has = (k: SessionCriteriaKey) => {
+    if (!enabledCriteria.includes(k)) return false;
+    const crit = methodology?.criteria.find((c) => c.key === k);
+    return !crit || crit.enabled;
+  };
   const reasons: string[] = [];
   let hasAbsenceIssue = false;
   let hasLowScoreIssue = false;
@@ -340,10 +352,10 @@ export function evaluateEntryAlertReasons(params: {
       : null;
 
   if (has('exam') && rules.examRule !== 'off' && examPct !== null) {
-    if (examPct < rules.examThresholdPercent) {
+    if (examPct < effectiveThreshold) {
       hasLowScoreIssue = true;
       reasons.push(
-        `درجة أقل من ${rules.examThresholdPercent}% (${entry.examScore}/${entry.examMaxScore || examMaxScore} = ${examPct}%)`
+        `درجة أقل من ${effectiveThreshold}% (${entry.examScore}/${entry.examMaxScore || examMaxScore} = ${examPct}%)`
       );
     } else if (rules.examRule === 'all_scored') {
       reasons.push(
@@ -432,11 +444,17 @@ export function buildRuleTriggeredAlertFields(params: {
   examMaxScore: number;
   rules: TeacherAlertRules;
   evaluation: EntryAlertEvaluation;
+  methodology?: TeacherMethodologyConfig;
   teacherId: string;
   ownerId: string;
 }) {
-  const { entry, evaluation, enabledCriteria, examMaxScore, rules } = params;
+  const { entry, evaluation, enabledCriteria, examMaxScore, rules, methodology } = params;
   const has = (k: SessionCriteriaKey) => enabledCriteria.includes(k);
+  const canReportCrit = (key: string, reportOpt = true) => {
+    if (!methodology) return true;
+    const crit = methodology.criteria.find((c) => c.key === key);
+    return reportOpt && (!crit || (crit.enabled && crit.includeInReport));
+  };
 
   const examPct =
     entry.examScore !== undefined
@@ -454,9 +472,14 @@ export function buildRuleTriggeredAlertFields(params: {
     title = `تقرير الحصة اليومي: ${entry.studentName} — ${params.sessionTitle}`;
   }
 
-  const lines: string[] = [
-    `تحية طيبة لولي أمر الطالب ${entry.studentName} (${params.gradeLevel})، بخصوص ${params.assessmentType} «${params.sessionTitle}» بتاريخ ${params.sessionDate}:`,
-  ];
+  const lines: string[] = [];
+  if (methodology?.reportOptions?.customIntroText?.trim()) {
+    lines.push(methodology.reportOptions.customIntroText.trim());
+  }
+
+  lines.push(
+    `تحية طيبة لولي أمر الطالب ${entry.studentName} (${params.gradeLevel})، بخصوص ${params.assessmentType} «${params.sessionTitle}» بتاريخ ${params.sessionDate}:`
+  );
 
   if (evaluation.reasons.length > 0) {
     evaluation.reasons.forEach((reason) => {
@@ -465,33 +488,85 @@ export function buildRuleTriggeredAlertFields(params: {
   }
 
   if (rules.includeFullDailyReport) {
-    if (has('attendance') && !evaluation.hasAbsenceIssue) {
-      lines.push(`• الحضور: ${entry.attendance}`);
+    const rOpts = methodology?.reportOptions;
+    if (
+      has('attendance') &&
+      !evaluation.hasAbsenceIssue &&
+      canReportCrit('attendance', rOpts?.includeAttendanceSummary ?? true)
+    ) {
+      const lbl = methodology ? getCriterionLabel(methodology, 'attendance', 'الحضور') : 'الحضور';
+      lines.push(`• ${lbl}: ${entry.attendance}`);
     }
-    if (has('exam') && examPct !== null && !evaluation.reasons.some((r) => r.includes('الاختبار') || r.includes('درجة'))) {
-      lines.push(`• الدرجة: ${entry.examScore}/${entry.examMaxScore || examMaxScore} (${examPct}%)`);
+    if (
+      has('exam') &&
+      examPct !== null &&
+      !evaluation.reasons.some((r) => r.includes('الاختبار') || r.includes('درجة')) &&
+      canReportCrit('exam', rOpts?.includeExamScores ?? true)
+    ) {
+      const lbl = methodology ? getCriterionLabel(methodology, 'exam', 'الدرجة') : 'الدرجة';
+      lines.push(`• ${lbl}: ${entry.examScore}/${entry.examMaxScore || examMaxScore} (${examPct}%)`);
     }
-    if (has('homework') && !evaluation.reasons.some((r) => r.includes('الواجب'))) {
-      lines.push(`• الواجب: ${entry.homeworkStatus}`);
+    if (
+      has('homework') &&
+      !evaluation.reasons.some((r) => r.includes('الواجب')) &&
+      canReportCrit('homework', rOpts?.includeHomework ?? true)
+    ) {
+      const lbl = methodology ? getCriterionLabel(methodology, 'homework', 'الواجب') : 'الواجب';
+      lines.push(`• ${lbl}: ${entry.homeworkStatus}`);
     }
-    if (has('studied')) {
-      lines.push(`• المذاكرة: ${entry.studiedStatus}`);
+    if (has('studied') && canReportCrit('studied', rOpts?.includeStudied ?? true)) {
+      const lbl = methodology ? getCriterionLabel(methodology, 'studied', 'المذاكرة') : 'المذاكرة';
+      lines.push(`• ${lbl}: ${entry.studiedStatus}`);
     }
-    if (has('recitation') && entry.recitationStatus && !evaluation.reasons.some((r) => r.includes('التسميع') || r.includes('يُسمّع'))) {
-      lines.push(`• التسميع: ${entry.recitationStatus}`);
+    if (
+      has('recitation') &&
+      entry.recitationStatus &&
+      !evaluation.reasons.some((r) => r.includes('التسميع') || r.includes('يُسمّع')) &&
+      canReportCrit('recitation', rOpts?.includeRecitation ?? true)
+    ) {
+      const lbl = methodology ? getCriterionLabel(methodology, 'recitation', 'التسميع') : 'التسميع';
+      lines.push(`• ${lbl}: ${entry.recitationStatus}`);
     }
-    if (has('activity') && entry.activityStatus && !evaluation.reasons.some((r) => r.includes('تفاعل') || r.includes('مشاركة'))) {
-      lines.push(`• النشاط: ${entry.activityStatus}`);
+    if (
+      has('activity') &&
+      entry.activityStatus &&
+      !evaluation.reasons.some((r) => r.includes('تفاعل') || r.includes('مشاركة')) &&
+      canReportCrit('activity', rOpts?.includeActivity ?? true)
+    ) {
+      const lbl = methodology ? getCriterionLabel(methodology, 'activity', 'النشاط') : 'النشاط';
+      lines.push(`• ${lbl}: ${entry.activityStatus}`);
     }
-    if (has('fees') && !evaluation.reasons.some((r) => r.includes('مصاريف') || r.includes('دفع'))) {
+    if (
+      has('fees') &&
+      !evaluation.reasons.some((r) => r.includes('مصاريف') || r.includes('دفع')) &&
+      canReportCrit('fees', rOpts?.includeFees ?? true)
+    ) {
+      const lbl = methodology ? getCriterionLabel(methodology, 'fees', 'المصاريف') : 'المصاريف';
       lines.push(
-        `• المصاريف: ${entry.feeStatus || 'لم يدفع'}${entry.tuitionPaidAmount > 0 ? ` (${entry.tuitionPaidAmount} ج.م)` : ''}`
+        `• ${lbl}: ${entry.feeStatus || 'لم يدفع'}${entry.tuitionPaidAmount > 0 ? ` (${entry.tuitionPaidAmount} ج.م)` : ''}`
       );
+    }
+
+    if (methodology && (rOpts?.includeCustomCriteria ?? true)) {
+      const customRatings = extractCustomRatingsFromNotes(entry.notes);
+      methodology.criteria
+        .filter((c) => c.isCustom && c.enabled && c.includeInReport)
+        .forEach((c) => {
+          const val = customRatings[c.key];
+          if (val !== undefined) {
+            lines.push(`• ${c.label}: ${val}%`);
+          }
+        });
     }
   }
 
-  if (entry.notes?.trim()) {
-    lines.push(`• ملاحظة المعلم: ${entry.notes.trim()}`);
+  const cleanHumanNote = stripCustomRatingsFromNotes(entry.notes);
+  if (cleanHumanNote && (methodology?.reportOptions?.includeTeacherNotes ?? true)) {
+    lines.push(`• ملاحظة المعلم: ${cleanHumanNote}`);
+  }
+
+  if (methodology?.reportOptions?.customFooterText?.trim()) {
+    lines.push(methodology.reportOptions.customFooterText.trim());
   }
 
   return {
