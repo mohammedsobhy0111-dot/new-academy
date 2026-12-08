@@ -995,8 +995,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       setSupMessage('');
       setSupSuccess(true);
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'support_messages');
-      setSupError('تعذر إرسال الرسالة حالياً. يرجى المحاولة مرة أخرى.');
+      try {
+        handleFirestoreError(err, OperationType.CREATE, 'support_messages');
+      } catch {
+        setSupError('تعذر إرسال الرسالة إلى قاعدة البيانات حالياً. يرجى المحاولة مرة أخرى.');
+      }
     } finally {
       setSupSubmitting(false);
     }
@@ -1131,7 +1134,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         document.querySelector('#grade-portal')?.scrollIntoView({ behavior: 'smooth' });
       }, 80);
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, lastPath);
+      try {
+        handleFirestoreError(err, OperationType.CREATE, lastPath);
+      } catch {
+        setRegError('تعذر حفظ بيانات التسجيل في قاعدة البيانات حالياً. يرجى المحاولة مرة أخرى.');
+      }
     } finally {
       setRegSubmitting(false);
     }

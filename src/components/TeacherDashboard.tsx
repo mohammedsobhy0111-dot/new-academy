@@ -183,6 +183,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [isTopOwner, setIsTopOwner] = useState(false);
   const [resolvedTopAdminEmail, setResolvedTopAdminEmail] = useState(ADMIN_EMAIL.toLowerCase());
   const [checkingAccess, setCheckingAccess] = useState(false);
+  const [accessError, setAccessError] = useState<string | null>(null);
+  const [dbSyncError, setDbSyncError] = useState<string | null>(null);
+  const [accessCheckNonce, setAccessCheckNonce] = useState(0);
 
   // Per-teacher profile selection + memory-only passcode unlock
   const [configuredPasscodeIds, setConfiguredPasscodeIds] = useState<string[]>([]);
@@ -232,6 +235,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     }
   }, [isAuthorizedTeacher]);
 
+  const reportListenerError = useCallback(
+    (err: unknown, op: OperationType, path: string) => {
+      try {
+        handleFirestoreError(err, op, path);
+      } catch (formatted) {
+        const message =
+          formatted instanceof Error ? formatted.message : String(err || 'Firestore error');
+        setDbSyncError(
+          `تعذر مزامنة البيانات (${path}). تأكد من نشر قواعد Firestore وصلاحيات الحساب. التفاصيل: ${message}`
+        );
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     if (!authReady) return;
     if (!user || !user.emailVerified || !user.email) {
@@ -243,6 +261,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       setUnlockedTeacherIds({});
       setConfiguredPasscodeIds([]);
       setPasscodeStatusLoaded(false);
+      setAccessError(null);
+      setDbSyncError(null);
       setCheckingAccess(false);
       return;
     }
@@ -250,11 +270,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     let cancelled = false;
     setCheckingAccess(true);
     setPasscodeStatusLoaded(false);
+    setAccessError(null);
+    setDbSyncError(null);
 
     const resolveAccess = async () => {
       const normalizedUserEmail = user.email!.trim().toLowerCase();
       let matchedTop = false;
       let activeTopEmail = ADMIN_EMAIL.toLowerCase();
+      let topCheckFailure: string | null = null;
 
       try {
         const topSnap = await getDoc(doc(db, 'center_settings', 'top_admin'));
@@ -263,15 +286,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           if (stored) {
             activeTopEmail = stored;
             matchedTop = normalizedUserEmail === stored;
-          } else {
-            matchedTop = isBootstrapAdminEmail(normalizedUserEmail);
+          } else if (isBootstrapAdminEmail(normalizedUserEmail)) {
+            activeTopEmail = normalizedUserEmail;
+            matchedTop = true;
           }
-        } else {
-          matchedTop = isBootstrapAdminEmail(normalizedUserEmail);
+        } else if (isBootstrapAdminEmail(normalizedUserEmail)) {
+          activeTopEmail = normalizedUserEmail;
+          matchedTop = true;
         }
-      } catch {
-        // Permission denied means user is not the designated Top Admin
+      } catch (err) {
+        const code = (err as { code?: string })?.code || '';
+        // Permission denied is expected when a non-top-admin checks center_settings/top_admin
         matchedTop = false;
+        if (code && code !== 'permission-denied') {
+          topCheckFailure = `تعذر الاتصال بقاعدة البيانات للتحقق من الصلاحيات (${code}).`;
+        }
       }
 
       if (cancelled) return;
@@ -282,6 +311,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setAuthRecord(null);
         setActiveTeacherId(null);
         setSelectedSheetTeacherId(null);
+        setAccessError(null);
         setSection('overview');
         setOverviewSubTab('summary');
         setCheckingAccess(false);
@@ -312,11 +342,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         } else {
           setAuthRecord(null);
           setIsAllowlistedTeacher(false);
+          if (topCheckFailure) setAccessError(topCheckFailure);
         }
-      } catch {
+      } catch (err) {
         if (!cancelled) {
+          const code = (err as { code?: string })?.code || '';
+          try {
+            handleFirestoreError(err, OperationType.GET, `authorized_teachers/${teacherDocId}`);
+          } catch {
+            // Structured error logged to console by handleFirestoreError
+          }
           setAuthRecord(null);
           setIsAllowlistedTeacher(false);
+          setAccessError(
+            topCheckFailure ||
+              (code === 'permission-denied'
+                ? 'تم رفض قراءة سجل الصلاحيات من قاعدة البيانات (تأكد من نشر قواعد Firestore وصلاحية الحساب).'
+                : `تعذر التحقق من سجل الصلاحيات في قاعدة البيانات${code ? ` (${code})` : ''}.`)
+          );
         }
       } finally {
         if (!cancelled) setCheckingAccess(false);
@@ -328,7 +371,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [authReady, user]);
+  }, [authReady, user, accessCheckNonce]);
 
   useEffect(() => {
     if (authReady && !checkingAccess && isAuthorizedTeacher) {
@@ -359,7 +402,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           );
           setStudentsLoaded(true);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'students')
+        (err) => reportListenerError(err, OperationType.LIST, 'students')
       ),
       onSnapshot(
         byTeacherQuery('student_records'),
@@ -371,7 +414,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           list.sort((a, b) => b.dateLabel.localeCompare(a.dateLabel));
           setRecords(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'student_records')
+        (err) => reportListenerError(err, OperationType.LIST, 'student_records')
       ),
       onSnapshot(
         byTeacherQuery('parent_alerts'),
@@ -380,7 +423,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ParentAlert, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'parent_alerts')
+        (err) => reportListenerError(err, OperationType.LIST, 'parent_alerts')
       ),
       onSnapshot(
         byTeacherQuery('schedules'),
@@ -389,7 +432,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ScheduleItem, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'schedules')
+        (err) => reportListenerError(err, OperationType.LIST, 'schedules')
       ),
       onSnapshot(
         byTeacherQuery('accomplishments'),
@@ -398,7 +441,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Accomplishment, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'accomplishments')
+        (err) => reportListenerError(err, OperationType.LIST, 'accomplishments')
       ),
       onSnapshot(
         byTeacherQuery('announcements'),
@@ -407,7 +450,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Announcement, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'announcements')
+        (err) => reportListenerError(err, OperationType.LIST, 'announcements')
       ),
       onSnapshot(
         byTeacherQuery('summaries'),
@@ -416,7 +459,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<LessonSummary, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'summaries')
+        (err) => reportListenerError(err, OperationType.LIST, 'summaries')
       ),
       onSnapshot(
         byTeacherQuery('honors'),
@@ -425,7 +468,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           list.sort((a, b) => b.dateLabel.localeCompare(a.dateLabel));
           setHonors(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'honors')
+        (err) => reportListenerError(err, OperationType.LIST, 'honors')
       ),
       onSnapshot(
         byTeacherQuery('portal_registrations'),
@@ -441,7 +484,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           });
           setRegistrations(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'portal_registrations')
+        (err) => reportListenerError(err, OperationType.LIST, 'portal_registrations')
       ),
       onSnapshot(
         byTeacherQuery('class_sessions'),
@@ -453,7 +496,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           list.sort((a, b) => b.sessionDate.localeCompare(a.sessionDate));
           setSessions(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'class_sessions')
+        (err) => reportListenerError(err, OperationType.LIST, 'class_sessions')
       ),
       onSnapshot(
         byTeacherQuery('groups_or_classes'),
@@ -462,7 +505,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ClassGroup, 'id'>) }))
           );
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'groups_or_classes')
+        (err) => reportListenerError(err, OperationType.LIST, 'groups_or_classes')
       ),
       onSnapshot(
         byTeacherQuery('student_teacher'),
@@ -475,7 +518,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           );
           setLinksLoaded(true);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'student_teacher')
+        (err) => reportListenerError(err, OperationType.LIST, 'student_teacher')
       ),
       onSnapshot(
         byTeacherQuery('teacher_tasks'),
@@ -487,7 +530,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           list.sort((a, b) => Number(a.isDone) - Number(b.isDone));
           setTeacherTasks(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'teacher_tasks')
+        (err) => reportListenerError(err, OperationType.LIST, 'teacher_tasks')
       ),
       onSnapshot(
         byTeacherQuery('audit_logs'),
@@ -503,7 +546,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           });
           setAuditLogs(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'audit_logs')
+        (err) => reportListenerError(err, OperationType.LIST, 'audit_logs')
       ),
       onSnapshot(
         isCenterAdmin
@@ -517,7 +560,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           list.sort((a, b) => (a.displayOrder ?? 1) - (b.displayOrder ?? 1));
           setSubjectTabs(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'subject_tabs')
+        (err) => reportListenerError(err, OperationType.LIST, 'subject_tabs')
       ),
       onSnapshot(
         isCenterAdmin
@@ -535,7 +578,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           list.sort((a, b) => (a.displayOrder ?? 1) - (b.displayOrder ?? 1));
           setTeacherPageTabs(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'teacher_page_tabs')
+        (err) => reportListenerError(err, OperationType.LIST, 'teacher_page_tabs')
       ),
       onSnapshot(
         doc(db, 'site_settings', 'portal_appearance'),
@@ -548,7 +591,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             setAppearance(DEFAULT_SITE_APPEARANCE);
           }
         },
-        (err) => handleFirestoreError(err, OperationType.GET, 'site_settings/portal_appearance')
+        (err) => reportListenerError(err, OperationType.GET, 'site_settings/portal_appearance')
       ),
       onSnapshot(
         doc(db, 'center_settings', 'whatsapp'),
@@ -562,7 +605,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             setWhatsAppConfig(DEFAULT_WHATSAPP_CONFIG);
           }
         },
-        (err) => handleFirestoreError(err, OperationType.GET, 'center_settings/whatsapp')
+        (err) => reportListenerError(err, OperationType.GET, 'center_settings/whatsapp')
       ),
       ...(isCenterAdmin
         ? [
@@ -576,7 +619,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 list.sort((a, b) => a.displayOrder - b.displayOrder);
                 setTeacherProfiles(list);
               },
-              (err) => handleFirestoreError(err, OperationType.LIST, 'teacher_profiles')
+              (err) => reportListenerError(err, OperationType.LIST, 'teacher_profiles')
             ),
             onSnapshot(
               query(collection(db, 'support_messages'), limit(200)),
@@ -592,7 +635,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 });
                 setSupportMessages(list);
               },
-              (err) => handleFirestoreError(err, OperationType.LIST, 'support_messages')
+              (err) => reportListenerError(err, OperationType.LIST, 'support_messages')
             ),
             onSnapshot(
               query(collection(db, 'forms'), limit(100)),
@@ -601,7 +644,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SurveyForm, 'id'>) }))
                 );
               },
-              (err) => handleFirestoreError(err, OperationType.LIST, 'forms')
+              (err) => reportListenerError(err, OperationType.LIST, 'forms')
             ),
             onSnapshot(
               query(collection(db, 'form_responses'), limit(200)),
@@ -610,7 +653,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FormResponse, 'id'>) }))
                 );
               },
-              (err) => handleFirestoreError(err, OperationType.LIST, 'form_responses')
+              (err) => reportListenerError(err, OperationType.LIST, 'form_responses')
             ),
           ]
         : [
@@ -626,7 +669,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 }
               },
               (err) =>
-                handleFirestoreError(
+                reportListenerError(
                   err,
                   OperationType.GET,
                   `teacher_profiles/${boundProfileId}`
@@ -650,7 +693,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 });
                 setSupportMessages(list);
               },
-              (err) => handleFirestoreError(err, OperationType.LIST, 'support_messages')
+              (err) => reportListenerError(err, OperationType.LIST, 'support_messages')
             ),
             onSnapshot(
               query(collection(db, 'forms'), where('teacherId', '==', boundProfileId)),
@@ -659,7 +702,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SurveyForm, 'id'>) }))
                 );
               },
-              (err) => handleFirestoreError(err, OperationType.LIST, 'forms')
+              (err) => reportListenerError(err, OperationType.LIST, 'forms')
             ),
             onSnapshot(
               query(collection(db, 'form_responses'), where('teacherId', '==', boundProfileId)),
@@ -668,7 +711,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FormResponse, 'id'>) }))
                 );
               },
-              (err) => handleFirestoreError(err, OperationType.LIST, 'form_responses')
+              (err) => reportListenerError(err, OperationType.LIST, 'form_responses')
             ),
           ]),
     ];
@@ -685,7 +728,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               }))
             );
           },
-          (err) => handleFirestoreError(err, OperationType.LIST, 'authorized_teachers')
+          (err) => reportListenerError(err, OperationType.LIST, 'authorized_teachers')
         )
       );
     }
@@ -695,7 +738,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       setLinksLoaded(false);
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, checkingAccess, isAuthorizedTeacher, isPrimaryOwner, isCenterAdmin, boundProfileId]);
+  }, [authReady, checkingAccess, isAuthorizedTeacher, isPrimaryOwner, isCenterAdmin, boundProfileId, reportListenerError, accessCheckNonce]);
 
   const handleLogin = async () => {
     setAuthError(null);
@@ -1171,7 +1214,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'batch_seed');
+      reportListenerError(err, OperationType.WRITE, 'batch_seed');
     } finally {
       setSeeding(false);
     }
@@ -1246,6 +1289,47 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     );
   }
 
+  if (user && !user.emailVerified) {
+    return (
+      <div className="max-w-xl mx-auto px-6 py-16">
+        <div className="bg-white border border-[#F59E0B]/40 rounded-2xl p-8 text-center space-y-5">
+          <div className="w-12 h-12 mx-auto rounded-full bg-[#FEF3C7] text-[#B45309] flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6" />
+          </div>
+          <div>
+            <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
+              يرجى تأكيد البريد الإلكتروني أولاً
+            </h2>
+            <p className="mt-2 text-sm text-[#4A5568] leading-relaxed">
+              البريد الإلكتروني{' '}
+              <span className="font-mono text-[#0F1E2E]">{user.email}</span> غير مؤكد بعد في Firebase Authentication. يرجى تفعيل البريد أو تسجيل الدخول بحساب Google موثق.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={async () => {
+                await user.reload();
+                setAccessCheckNonce((n) => n + 1);
+              }}
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+            >
+              <span>تحديث الحالة</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#FAF8F5] cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>تسجيل الخروج</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!isAuthorizedTeacher) {
     return (
       <div className="max-w-xl mx-auto px-6 py-16">
@@ -1255,21 +1339,33 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           </div>
           <div>
             <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
-              الحساب غير مصرح له بإدارة السنتر
+              {accessError ? 'تعذر التحقق من صلاحيات الحساب' : 'الحساب غير مصرح له بإدارة السنتر'}
             </h2>
             <p className="mt-2 text-sm text-[#4A5568] leading-relaxed">
               أنت مسجل حالياً بالبريد الإلكتروني{' '}
-              <span className="font-mono text-[#0F1E2E]">{user.email}</span>. إدارة نيو أكاديمي مقصورة على الحسابات المعتمدة لحماية بيانات الطلاب وأولياء الأمور.
+              <span className="font-mono text-[#0F1E2E]">{user.email}</span>.{' '}
+              {accessError
+                ? accessError
+                : 'إدارة نيو أكاديمي مقصورة على الحسابات المعتمدة لحماية بيانات الطلاب وأولياء الأمور.'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-            <span>تسجيل الخروج</span>
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setAccessCheckNonce((n) => n + 1)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#FAF8F5] cursor-pointer"
+            >
+              <span>إعادة التحقق</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>تسجيل الخروج</span>
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -1906,6 +2002,34 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
         {/* Main Workspace Content */}
         <main className="flex-1 min-w-0 w-full space-y-5">
+          {dbSyncError && (
+            <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <ShieldAlert className="w-4 h-4 text-[#B91C1C] shrink-0 mt-0.5" />
+                <p className="leading-relaxed break-words">{dbSyncError}</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDbSyncError(null);
+                    setAccessCheckNonce((n) => n + 1);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#B91C1C] text-white font-semibold cursor-pointer"
+                >
+                  إعادة المزامنة
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDbSyncError(null)}
+                  className="p-1 text-[#991B1B] hover:bg-[#FEE2E2] rounded-lg cursor-pointer"
+                  aria-label="إغلاق التنبيه"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
           {isCenterAdmin && (
             <div className="bg-[#0B3B32] text-white rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-xs">

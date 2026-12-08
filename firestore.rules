@@ -43,7 +43,7 @@ service cloud.firestore {
     function isPrimaryOwner() {
       return isVerifiedUser() && request.auth.token.email is string && (
         (hasTopAdminDoc() && request.auth.token.email.lower() == effectiveTopAdminEmail()) ||
-        (!hasTopAdminDoc() && request.auth.token.email.lower() in ['mohammedsobhy0111@gmail.com', 'mohammedsobhy752@gmail.com'])
+        (!hasTopAdminDoc() && request.auth.token.email.lower() in ['mohammedsobhy9999999@gmail.com', 'mohammedsobhy0111@gmail.com', 'mohammedsobhy752@gmail.com'])
       );
     }
 
@@ -720,7 +720,7 @@ service cloud.firestore {
       && isValidOptionalString(data, 'subject', 120)
       && isValidOptionalString(data, 'groupId', 128)
       && isValidOptionalString(data, 'groupName', 100)
-      && data.status in ['نشط', 'متوقف', 'منقول']
+      && data.status in ['نشط', 'مؤجل', 'منسحب', 'متوقف', 'منقول']
       && data.assignedBy is string
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;

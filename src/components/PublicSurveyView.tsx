@@ -133,7 +133,11 @@ export const PublicSurveyView: React.FC<PublicSurveyViewProps> = ({
       await setDoc(doc(db, 'form_responses', responseId), payload);
       setSubmitted(true);
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, path);
+      try {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      } catch {
+        setSubmitError('تعذر إرسال الإجابات إلى قاعدة البيانات حالياً. يرجى المحاولة مرة أخرى.');
+      }
     } finally {
       setSubmitting(false);
     }

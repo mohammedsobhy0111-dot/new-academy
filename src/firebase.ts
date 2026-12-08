@@ -9,8 +9,9 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export const ADMIN_EMAIL = 'mohammedsobhy0111@gmail.com';
+export const ADMIN_EMAIL = 'mohammedsobhy9999999@gmail.com';
 export const BOOTSTRAP_ADMIN_EMAILS = [
+  'mohammedsobhy9999999@gmail.com',
   'mohammedsobhy0111@gmail.com',
   'mohammedsobhy752@gmail.com',
 ] as const;

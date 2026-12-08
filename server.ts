@@ -30,7 +30,11 @@ interface AuthenticatedRequest extends Request {
   boundTeacherProfileId?: string;
 }
 
-const PRIMARY_ADMIN_EMAILS = ['mohammedsobhy0111@gmail.com', 'mohammedsobhy752@gmail.com'];
+const PRIMARY_ADMIN_EMAILS = [
+  'mohammedsobhy9999999@gmail.com',
+  'mohammedsobhy0111@gmail.com',
+  'mohammedsobhy752@gmail.com',
+];
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
@@ -69,7 +73,12 @@ async function getAuthorizedTeacherMetaViaRest(
     },
   });
 
-  if (!resp.ok) return null;
+  if (!resp.ok) {
+    if (resp.status !== 404 && resp.status !== 403) {
+      console.warn(`Firestore REST authorized_teachers check returned ${resp.status}`);
+    }
+    return null;
+  }
   const docData = (await resp.json()) as {
     fields?: {
       isActive?: { booleanValue?: boolean };
@@ -116,13 +125,20 @@ async function isCallerTopAdminViaRest(
         };
       };
       const configured = (docData?.fields?.topAdminEmail?.stringValue || '').trim().toLowerCase();
-      return configured.length > 0 && configured === email;
+      if (configured.length > 0) {
+        return configured === email;
+      }
+      return PRIMARY_ADMIN_EMAILS.includes(email);
     }
     if (resp.status === 404) {
       return PRIMARY_ADMIN_EMAILS.includes(email);
     }
+    if (resp.status !== 403) {
+      console.warn(`Firestore REST top_admin check returned ${resp.status}`);
+    }
     return false;
-  } catch {
+  } catch (err) {
+    console.warn('Firestore REST top_admin check network error:', err);
     return PRIMARY_ADMIN_EMAILS.includes(email);
   }
 }
@@ -378,6 +394,7 @@ async function bootstrap() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         hmr: false,
       },
       appType: 'spa',
