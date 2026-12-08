@@ -1,0 +1,1614 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import {
+  AlertTriangle,
+  BellRing,
+  Check,
+  Copy,
+  Edit3,
+  ExternalLink,
+  Loader2,
+  MessageCircle,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Send,
+  Settings2,
+  Smartphone,
+  Trash2,
+  Unplug,
+  X,
+} from 'lucide-react';
+import QRCode from 'qrcode';
+import { auth, db, handleFirestoreError, OperationType } from '../../firebase';
+import {
+  buildWhatsAppUrl,
+  createDocId,
+  DEFAULT_WHATSAPP_CONFIG,
+  FIELD_LIMITS,
+  normalizePhoneForWhatsApp,
+  type AlertPriority,
+  type AlertStatus,
+  type CenterWhatsAppConfig,
+  type ClassSession,
+  type ParentAlert,
+  type PortalRegistration,
+  type Student,
+  type StudentRecord,
+  type WhatsAppLaunchMode,
+} from '../../types';
+import { recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
+import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
+import type { ScopedTeacherContext } from './TeachersRosterManager';
+
+interface ParentAlertsManagerProps {
+  alerts: ParentAlert[];
+  students: Student[];
+  sessions?: ClassSession[];
+  records?: StudentRecord[];
+  registrations?: PortalRegistration[];
+  whatsAppConfig?: CenterWhatsAppConfig;
+  scopedTeacher?: ScopedTeacherContext | null;
+  isCenterAdmin?: boolean;
+  auditActor?: AuditActorContext;
+  ownerId: string;
+}
+
+type BridgeStatus = 'disconnected' | 'connecting' | 'qr' | 'connected' | 'error';
+
+interface BridgeSnapshot {
+  status: BridgeStatus;
+  qrDataUrl: string | null;
+  pairingCode: string | null;
+  phoneNumber: string | null;
+  displayName: string | null;
+  errorMessage: string | null;
+  updatedAt?: string;
+}
+
+const DEFAULT_BRIDGE: BridgeSnapshot = {
+  status: 'disconnected',
+  qrDataUrl: null,
+  pairingCode: null,
+  phoneNumber: null,
+  displayName: null,
+  errorMessage: null,
+};
+
+const COUNTRY_CODES = [
+  { code: '20', label: 'مصر (+20)' },
+  { code: '966', label: 'السعودية (+966)' },
+  { code: '971', label: 'الإمارات (+971)' },
+  { code: '965', label: 'الكويت (+965)' },
+  { code: '974', label: 'قطر (+974)' },
+  { code: '962', label: 'الأردن (+962)' },
+];
+
+export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
+  alerts,
+  students,
+  sessions = [],
+  records = [],
+  registrations = [],
+  whatsAppConfig = DEFAULT_WHATSAPP_CONFIG,
+  scopedTeacher = null,
+  isCenterAdmin = true,
+  auditActor,
+  ownerId,
+}) => {
+  // WhatsApp linking config state (Center Admin only)
+  const [showWaSetup, setShowWaSetup] = useState(
+    Boolean(isCenterAdmin && !whatsAppConfig.centerPhone)
+  );
+  const [centerPhone, setCenterPhone] = useState(whatsAppConfig.centerPhone || '');
+  const [countryCode, setCountryCode] = useState(whatsAppConfig.countryCode || '20');
+  const [launchMode, setLaunchMode] = useState<WhatsAppLaunchMode>(
+    whatsAppConfig.launchMode || 'web'
+  );
+  const [signature, setSignature] = useState(
+    whatsAppConfig.signature ?? 'سنتر نيو أكاديمي'
+  );
+  const [savingWaConfig, setSavingWaConfig] = useState(false);
+  const [waConfigSaved, setWaConfigSaved] = useState(false);
+
+  // In-platform Baileys QR Linked-Device bridge state
+  const [bridge, setBridge] = useState<BridgeSnapshot>(DEFAULT_BRIDGE);
+  const [bridgeBusy, setBridgeBusy] = useState(false);
+  const [bridgeFeedback, setBridgeFeedback] = useState<string | null>(null);
+  const [pairingInput, setPairingInput] = useState('');
+  const [showPairingInput, setShowPairingInput] = useState(false);
+  const [sendingDirectId, setSendingDirectId] = useState<string | null>(null);
+  const [directSentId, setDirectSentId] = useState<string | null>(null);
+  const [directSendError, setDirectSendError] = useState<string | null>(null);
+
+  // Per-message camera QR modal (works safely with WhatsApp Business app on phone)
+  const [messageQrModal, setMessageQrModal] = useState<{
+    title: string;
+    studentName: string;
+    phoneLabel: string;
+    qrDataUrl: string;
+    waLink: string;
+  } | null>(null);
+
+  // Alert form state
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [studentId, setStudentId] = useState<string>('');
+  const [studentName, setStudentName] = useState<string>('جميع أولياء الأمور');
+  const [parentPhone, setParentPhone] = useState<string>('');
+  const [title, setTitle] = useState<string>('');
+  const [message, setMessage] = useState<string>('');
+  const [priority, setPriority] = useState<AlertPriority>('مهم');
+  const [status, setStatus] = useState<AlertStatus>('جديد');
+  const [saving, setSaving] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [alertFilter, setAlertFilter] = useState<'all' | 'pending' | 'sent' | 'absence' | 'reports'>('all');
+  const [showReportGuide, setShowReportGuide] = useState(true);
+  const [batchUpdating, setBatchUpdating] = useState(false);
+
+  useEffect(() => {
+    setCenterPhone(whatsAppConfig.centerPhone || '');
+    setCountryCode(whatsAppConfig.countryCode || '20');
+    setLaunchMode(whatsAppConfig.launchMode || 'web');
+    setSignature(whatsAppConfig.signature ?? 'سنتر نيو أكاديمي');
+  }, [whatsAppConfig]);
+
+  const authHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const token = await auth.currentUser?.getIdToken();
+    return {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+  }, []);
+
+  const fetchBridgeStatus = useCallback(async () => {
+    if (!auth.currentUser || !isCenterAdmin) return;
+    try {
+      const headers = await authHeaders();
+      const resp = await fetch('/api/whatsapp/status', { headers });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as BridgeSnapshot;
+      setBridge(data);
+    } catch {
+      // Backend API unavailable in static-only builds; silently keep disconnected
+    }
+  }, [authHeaders, isCenterAdmin]);
+
+  useEffect(() => {
+    if (isCenterAdmin) {
+      void fetchBridgeStatus();
+    }
+  }, [fetchBridgeStatus, isCenterAdmin]);
+
+  useEffect(() => {
+    if (!isCenterAdmin) return;
+    if (bridge.status !== 'connecting' && bridge.status !== 'qr') return;
+    const timer = setInterval(() => {
+      void fetchBridgeStatus();
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [bridge.status, fetchBridgeStatus, isCenterAdmin]);
+
+  const handleConnectBridge = async (usePairing = false) => {
+    setBridgeBusy(true);
+    setBridgeFeedback(null);
+    try {
+      const headers = await authHeaders();
+      const normalizedPairing = usePairing
+        ? normalizePhoneForWhatsApp(pairingInput || centerPhone, countryCode)
+        : '';
+      const resp = await fetch('/api/whatsapp/connect', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(
+          normalizedPairing ? { pairingPhone: normalizedPairing } : {}
+        ),
+      });
+      const data = (await resp.json()) as BridgeSnapshot & { error?: string };
+      if (!resp.ok) {
+        setBridgeFeedback(data.error || 'تعذر بدء ربط الواتساب.');
+      } else {
+        setBridge(data);
+      }
+    } catch {
+      setBridgeFeedback('تعذر الاتصال بخادم المنصة لتوليد QR كود.');
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
+
+  const handleDisconnectBridge = async () => {
+    setBridgeBusy(true);
+    setBridgeFeedback(null);
+    try {
+      const headers = await authHeaders();
+      const resp = await fetch('/api/whatsapp/disconnect', {
+        method: 'POST',
+        headers,
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as BridgeSnapshot;
+        setBridge(data);
+        setBridgeFeedback('تم قطع ربط الجهاز داخل المنصة بنجاح.');
+      }
+    } catch {
+      setBridgeFeedback('تعذر قطع الاتصال حالياً.');
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
+
+  const activeConfig: CenterWhatsAppConfig = {
+    centerPhone,
+    countryCode,
+    launchMode,
+    signature,
+  };
+
+  const formatAlertMessage = (
+    targetStudentName: string,
+    alertTitle: string,
+    alertBody: string
+  ) => {
+    const signLine = signature.trim() ? `\n\nمع تحيات:\n${signature.trim()}` : '';
+    return `السلام عليكم ورحمة الله وبركاته\nتنبيه لولي أمر الطالب: ${targetStudentName}\nالموضوع: ${alertTitle}\n\n${alertBody}${signLine}`;
+  };
+
+  const handleSaveWaConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingWaConfig(true);
+    setWaConfigSaved(false);
+    const path = 'center_settings/whatsapp';
+    try {
+      await setDoc(doc(db, 'center_settings', 'whatsapp'), {
+        centerPhone: centerPhone.trim().slice(0, 32),
+        countryCode: (countryCode || '20').slice(0, 8),
+        launchMode,
+        signature: signature.trim().slice(0, 160),
+        updatedBy: ownerId,
+        updatedAt: serverTimestamp(),
+      });
+      setWaConfigSaved(true);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    } finally {
+      setSavingWaConfig(false);
+    }
+  };
+
+  const openNew = () => {
+    setEditingId(null);
+    setStudentId('');
+    setStudentName('جميع أولياء الأمور');
+    setParentPhone('');
+    setTitle('');
+    setMessage('');
+    setPriority('مهم');
+    setStatus('جديد');
+    setDirectSendError(null);
+    setShowForm(true);
+  };
+
+  const openEdit = (alert: ParentAlert) => {
+    setEditingId(alert.id);
+    setStudentId(alert.studentId || '');
+    setStudentName(alert.studentName);
+    setParentPhone(alert.parentPhone || '');
+    setTitle(alert.title);
+    setMessage(alert.message);
+    setPriority(alert.priority);
+    setStatus(alert.status);
+    setDirectSendError(null);
+    setShowForm(true);
+  };
+
+  const handleStudentSelect = (selectedId: string) => {
+    setStudentId(selectedId);
+    if (!selectedId) {
+      setStudentName('جميع أولياء الأمور');
+      setParentPhone('');
+      return;
+    }
+    const found = students.find((s) => s.id === selectedId);
+    if (found) {
+      setStudentName(found.fullName);
+      setParentPhone(found.parentPhone || '');
+    }
+  };
+
+  const applyAlertTemplate = (tpl: 'absence' | 'tuition' | 'exam' | 'thanks') => {
+    const target = studentName || 'الطالب';
+    if (tpl === 'absence') {
+      setTitle('متابعة غياب حصة اليوم');
+      setMessage(
+        `نحيط سيادتكم علماً بتغيب الطالب ${target} عن حصة اليوم في السنتر. نرجو التكرم بإبلاغنا سبب الغياب والتأكد من مراجعة ما فاته.`
+      );
+      setPriority('مهم');
+    } else if (tpl === 'tuition') {
+      setTitle('تذكير بسداد مصاريف الشهر');
+      setMessage(
+        `نذكّر سيادتكم بلطف بموعد استحقاق المصاريف الدراسية للطالب ${target}. يمكن السداد في السنتر في موعد الحصة القادمة.`
+      );
+      setPriority('عادي');
+    } else if (tpl === 'exam') {
+      setTitle('إشعار نتيجة الامتحان التقييمي');
+      setMessage(
+        `نحيطكم علماً بأداء الطالب ${target} في الاختبار الأخير. نرجو تشجيعه ومراجعة نقاط التحسين المطلوبة قبل الحصة القادمة.`
+      );
+      setPriority('مهم');
+    } else {
+      setTitle('إشادة وتقدير بتفوق الطالب');
+      setMessage(
+        `نتقدم بالشكر والتقدير لولي أمر الطالب ${target} على التزامه المتميز وتفوقه في الحصص والواجبات هذا الأسبوع.`
+      );
+      setPriority('عادي');
+    }
+  };
+
+  const persistAlert = async (overrideStatus?: AlertStatus): Promise<string | null> => {
+    if (!title.trim() || !message.trim() || !studentName.trim()) return null;
+
+    setSaving(true);
+    const id = editingId || createDocId('palert');
+    const path = `parent_alerts/${id}`;
+    try {
+      const resolvedTeacherId = (scopedTeacher?.id || '').slice(0, 128);
+      const payload = {
+        studentId: studentId.trim().slice(0, 128),
+        studentName: studentName.trim().slice(0, FIELD_LIMITS.fullNameMax),
+        parentPhone: parentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
+        title: title.trim().slice(0, FIELD_LIMITS.titleMax),
+        message: message.trim().slice(0, FIELD_LIMITS.alertMessageMax),
+        priority,
+        status: overrideStatus || status,
+        updatedAt: serverTimestamp(),
+      };
+
+      if (editingId) {
+        await updateDoc(doc(db, 'parent_alerts', editingId), payload);
+      } else {
+        await setDoc(doc(db, 'parent_alerts', id), {
+          ...payload,
+          teacherId: resolvedTeacherId,
+          ownerId,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await recordAuditLog(auditActor, {
+        action: 'alert_create',
+        targetType: 'parent_alert',
+        targetId: id,
+        targetName: studentName.trim(),
+        teacherId: resolvedTeacherId,
+        summary: `${editingId ? 'تعديل' : 'إنشاء'} تنبيه لولي أمر «${studentName.trim()}»: ${title.trim()}`,
+      });
+
+      const savedAlertObj: ParentAlert = {
+        id,
+        studentId: payload.studentId,
+        studentName: payload.studentName,
+        parentPhone: payload.parentPhone,
+        title: payload.title,
+        message: payload.message,
+        priority: payload.priority,
+        status: payload.status,
+        teacherId: resolvedTeacherId,
+        ownerId,
+      };
+      void syncStudentsProgressToCards({
+        targetStudentIds: studentId.trim() ? [studentId.trim()] : undefined,
+        students,
+        sessions,
+        records,
+        parentAlerts: [...alerts.filter((a) => a.id !== id), savedAlertObj],
+        registrations,
+      });
+
+      setShowForm(false);
+      setEditingId(null);
+      return id;
+    } catch (err) {
+      handleFirestoreError(err, editingId ? OperationType.UPDATE : OperationType.CREATE, path);
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await persistAlert();
+  };
+
+  const handleDelete = async (alert: ParentAlert) => {
+    const path = `parent_alerts/${alert.id}`;
+    try {
+      await deleteDoc(doc(db, 'parent_alerts', alert.id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleQuickStatus = async (alert: ParentAlert, nextStatus: AlertStatus) => {
+    const path = `parent_alerts/${alert.id}`;
+    try {
+      await updateDoc(doc(db, 'parent_alerts', alert.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleDirectSendFromPlatform = async (
+    rawPhone: string,
+    formattedText: string,
+    targetAlert?: ParentAlert
+  ) => {
+    const normalized = normalizePhoneForWhatsApp(rawPhone, countryCode);
+    if (!normalized) {
+      setDirectSendError('يرجى إدخال رقم ولي أمر صحيح أولاً للإرسال المباشر من المنصة.');
+      return;
+    }
+
+    const busyKey = targetAlert ? targetAlert.id : 'composer';
+    setSendingDirectId(busyKey);
+    setDirectSendError(null);
+    setDirectSentId(null);
+
+    try {
+      const headers = await authHeaders();
+      const resp = await fetch('/api/whatsapp/send', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          phone: normalized,
+          message: formattedText,
+        }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || !data.ok) {
+        setDirectSendError(data.error || 'تعذر الإرسال المباشر عبر جلسة الواتساب.');
+        return;
+      }
+
+      if (targetAlert) {
+        if (targetAlert.status !== 'تم الإرسال') {
+          await handleQuickStatus(targetAlert, 'تم الإرسال');
+        }
+        await recordAuditLog(auditActor, {
+          action: 'alert_send',
+          targetType: 'parent_alert',
+          targetId: targetAlert.id,
+          targetName: targetAlert.studentName,
+          teacherId: scopedTeacher?.id || targetAlert.teacherId || '',
+          summary: `إرسال تنبيه واتساب مباشر إلى ولي أمر «${targetAlert.studentName}»`,
+        });
+        setDirectSentId(targetAlert.id);
+      } else {
+        await persistAlert('تم الإرسال');
+        setDirectSentId('composer');
+      }
+      setTimeout(() => setDirectSentId(null), 3500);
+    } catch {
+      setDirectSendError('حدث خطأ أثناء الإرسال من المنصة. تأكد من استمرار ربط الجهاز.');
+    } finally {
+      setSendingDirectId(null);
+    }
+  };
+
+  const handleOpenMessageQr = async (
+    targetTitle: string,
+    targetStudent: string,
+    rawPhone: string | undefined,
+    formattedText: string
+  ) => {
+    const waLink = buildWhatsAppUrl(rawPhone, formattedText, {
+      ...activeConfig,
+      launchMode: 'app',
+    });
+    try {
+      const qrDataUrl = await QRCode.toDataURL(waLink, {
+        width: 260,
+        margin: 2,
+        color: {
+          dark: '#0f172a',
+          light: '#ffffff',
+        },
+      });
+      setMessageQrModal({
+        title: targetTitle,
+        studentName: targetStudent,
+        phoneLabel: rawPhone ? normalizePhoneForWhatsApp(rawPhone, countryCode) : 'اختيار من واتساب',
+        qrDataUrl,
+        waLink,
+      });
+    } catch {
+      setDirectSendError('تعذر توليد QR كود لهذه الرسالة.');
+    }
+  };
+
+  const handleCopyAlert = async (alert: ParentAlert) => {
+    const text = formatAlertMessage(alert.studentName, alert.title, alert.message);
+    await navigator.clipboard.writeText(text);
+    setCopiedId(alert.id);
+    setTimeout(() => setCopiedId(null), 2000);
+  };
+
+  const canSendFormWhatsApp = Boolean(title.trim() && message.trim() && studentName.trim());
+  const draftWhatsAppText = formatAlertMessage(
+    studentName || 'ولي الأمر',
+    title || 'تنبيه',
+    message || ''
+  );
+  const draftWhatsAppUrl = buildWhatsAppUrl(parentPhone, draftWhatsAppText, activeConfig);
+  const normalizedCenter = normalizePhoneForWhatsApp(centerPhone, countryCode);
+  const isBridgeConnected = bridge.status === 'connected';
+
+  const pendingAlerts = alerts.filter((a) => a.status === 'جديد');
+  const sentAlerts = alerts.filter((a) => a.status !== 'جديد');
+  const absenceAlerts = alerts.filter(
+    (a) => a.title.includes('غياب') || a.message.includes('بتغيب')
+  );
+  const reportAlerts = alerts.filter(
+    (a) => a.title.includes('نتيجة') || a.title.includes('تقرير') || a.message.includes('درجة الامتحان')
+  );
+
+  const visibleAlerts =
+    alertFilter === 'pending'
+      ? pendingAlerts
+      : alertFilter === 'sent'
+      ? sentAlerts
+      : alertFilter === 'absence'
+      ? absenceAlerts
+      : alertFilter === 'reports'
+      ? reportAlerts
+      : alerts;
+
+  const handleMarkAllPendingSent = async () => {
+    if (pendingAlerts.length === 0) return;
+    setBatchUpdating(true);
+    try {
+      await Promise.all(
+        pendingAlerts.slice(0, 30).map((a) =>
+          updateDoc(doc(db, 'parent_alerts', a.id), {
+            status: 'تم الإرسال',
+            updatedAt: serverTimestamp(),
+          })
+        )
+      );
+    } finally {
+      setBatchUpdating(false);
+    }
+  };
+
+  const handleBatchDirectSendPending = async () => {
+    if (!isBridgeConnected || pendingAlerts.length === 0) return;
+    setBatchUpdating(true);
+    setDirectSendError(null);
+    try {
+      const headers = await authHeaders();
+      for (const a of pendingAlerts.slice(0, 20)) {
+        const normalized = normalizePhoneForWhatsApp(a.parentPhone || '', countryCode);
+        if (!normalized) continue;
+        const waText = formatAlertMessage(a.studentName, a.title, a.message);
+        const resp = await fetch('/api/whatsapp/send', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ phone: normalized, message: waText }),
+        });
+        if (resp.ok) {
+          await handleQuickStatus(a, 'تم الإرسال');
+        }
+      }
+    } catch {
+      setDirectSendError('تعذر إكمال الإرسال الجماعي. تأكد من اتصال الواتساب بالمنصة.');
+    } finally {
+      setBatchUpdating(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
+            تنبيهات أولياء الأمور (واتساب المنصة وواتساب بيزنس)
+          </h2>
+          <p className="text-sm text-[#4A5568]">
+            اربط واتساب السنتر عبر QR كود مباشرة داخل المنصة أو أرسل عبر واتساب ويب / QR كود الرسالة بضغطة واحدة.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {isCenterAdmin && (
+            <button
+              type="button"
+              onClick={() => setShowWaSetup((v) => !v)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-xs font-semibold rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isBridgeConnected ? 'bg-[#0D6E52]' : 'bg-[#9E7221]'
+                }`}
+              />
+              <Settings2 className="w-4 h-4 text-[#0D6E52]" />
+              <span>
+                {isBridgeConnected && bridge.phoneNumber
+                  ? `متصل بالمنصة: +${bridge.phoneNumber}`
+                  : centerPhone
+                  ? `واتساب السنتر: ${centerPhone}`
+                  : 'ربط واتساب بالـ QR كود'}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openNew}
+            className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0F1E2E] text-white text-sm font-semibold rounded-lg hover:bg-[#1A2F45] cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>كتابة تنبيه وإرساله</span>
+          </button>
+        </div>
+      </div>
+
+      {directSendError && (
+        <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] px-4 py-3 rounded-xl text-sm flex items-center justify-between gap-3">
+          <span>{directSendError}</span>
+          <button
+            type="button"
+            onClick={() => setDirectSendError(null)}
+            className="p-1 hover:bg-white/60 rounded cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {directSentId === 'composer' && (
+        <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#0D6E52] px-4 py-3 rounded-xl text-sm flex items-center gap-2 font-semibold">
+          <Check className="w-4 h-4" />
+          <span>تم إرسال التنبيه عبر واتساب مباشرة من المنصة وحفظه في السجل.</span>
+        </div>
+      )}
+
+      {/* Pending Queue Indicator Banner & Filter Bar */}
+      <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`inline-flex items-center justify-center min-w-[28px] h-7 px-2 rounded-full font-mono text-xs font-bold tabular-nums ${
+                pendingAlerts.length > 0
+                  ? 'bg-[#B91C1C] text-white'
+                  : 'bg-[#ECFDF5] text-[#0D6E52]'
+              }`}
+            >
+              {pendingAlerts.length}
+            </span>
+            <div>
+              <p className="text-sm font-bold text-[#0F1E2E]">
+                {pendingAlerts.length > 0
+                  ? `يوجد ${pendingAlerts.length} تنبيهات بانتظار الإرسال لولي الأمر`
+                  : 'جميع تنبيهات أولياء الأمور مرسلة ومكتملة'}
+              </p>
+              <p className="text-xs text-[#64748B]">
+                أي غياب أو درجة امتحان تحددها في الحصة تصل هنا فوراً بعلامة «جديد» حتى ترسلها عبر الواتساب.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {pendingAlerts.length > 0 && isBridgeConnected && (
+              <button
+                type="button"
+                disabled={batchUpdating}
+                onClick={() => void handleBatchDirectSendPending()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0D6E52] text-white text-xs font-semibold rounded-lg hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {batchUpdating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                <span>إرسال كل المعلّق الآن ({pendingAlerts.filter((p) => p.parentPhone).length})</span>
+              </button>
+            )}
+            {pendingAlerts.length > 0 && (
+              <button
+                type="button"
+                disabled={batchUpdating}
+                onClick={() => void handleMarkAllPendingSent()}
+                className="px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-xs font-semibold rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+              >
+                تحديد الكل كـ تم الإرسال
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowReportGuide((v) => !v)}
+              className="px-3 py-2 text-xs font-semibold text-[#8A641E] hover:underline cursor-pointer"
+            >
+              {showReportGuide ? 'إخفاء دليل بنود التقرير' : 'ما هي بنود تقرير ولي الأمر؟'}
+            </button>
+          </div>
+        </div>
+
+        {/* Filter Tabs */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#E5E0D5]">
+          {[
+            { id: 'all' as const, label: `الكل (${alerts.length})` },
+            { id: 'pending' as const, label: `بانتظار الإرسال (${pendingAlerts.length})` },
+            { id: 'sent' as const, label: `تم الإرسال (${sentAlerts.length})` },
+            { id: 'absence' as const, label: `الغياب (${absenceAlerts.length})` },
+            { id: 'reports' as const, label: `الدرجات والتقارير (${reportAlerts.length})` },
+          ].map((tab) => {
+            const active = alertFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setAlertFilter(tab.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  active
+                    ? 'bg-[#0B3B32] text-white'
+                    : 'bg-[#FAF8F5] text-[#4A5568] border border-[#E5E0D5] hover:border-[#0B3B32]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Recommended WhatsApp Parent Report Blueprint Box */}
+      {showReportGuide && (
+        <div className="bg-[#FAF5EB] border border-[#9E7221]/35 rounded-xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-display text-sm font-bold text-[#0F1E2E]">
+              البنود الأساسية لتقرير ولي الأمر على الواتساب (مرتبطة تلقائياً بسجل الحصة)
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowReportGuide(false)}
+              className="text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+            <div className="bg-white border border-[#E5E0D5] rounded-lg p-3">
+              <p className="font-bold text-[#B91C1C]">1. الحضور والغياب</p>
+              <p className="text-[#4A5568] mt-1">
+                تحديد «حضر / لم يحضر / اعتذر» مع العذر، ويُرسل تلقائياً عند الغياب حتى لا ينسى المعلم.
+              </p>
+            </div>
+            <div className="bg-white border border-[#E5E0D5] rounded-lg p-3">
+              <p className="font-bold text-[#0B3B32]">2. درجة الامتحان والنسبة %</p>
+              <p className="text-[#4A5568] mt-1">
+                الدرجة / النهاية العظمى والنسبة %، مع خيار الإرسال لجميع المختبرين أو لأقل من 60%.
+              </p>
+            </div>
+            <div className="bg-white border border-[#E5E0D5] rounded-lg p-3">
+              <p className="font-bold text-[#8A641E]">3. الواجب والمذاكرة والتسميع</p>
+              <p className="text-[#4A5568] mt-1">
+                حالة الواجب المنزلي والمذاكرة والتسميع والنشاط التفاعلي داخل الحصة في تقرير واحد.
+              </p>
+            </div>
+            <div className="bg-white border border-[#E5E0D5] rounded-lg p-3">
+              <p className="font-bold text-[#0F1E2E]">4. المصاريف وملاحظة المعلم</p>
+              <p className="text-[#4A5568] mt-1">
+                تأكيد السداد أو المتبقي مع توصية المعلم السريعة لولي الأمر للمتابعة بالمنزل.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Linked Center WhatsApp Configuration & Live QR Bridge (Center Admin only) */}
+      {isCenterAdmin && showWaSetup && (
+        <div className="space-y-4">
+          {/* Direct In-Platform QR Code Linked Device Card */}
+          <div className="bg-white border border-[#0F1E2E]/20 rounded-xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#E5E0D5]">
+              <div className="flex items-start gap-2.5">
+                <QrCode className="w-5 h-5 text-[#0F1E2E] mt-0.5 shrink-0" />
+                <div>
+                  <h3 className="font-display text-base font-bold text-[#0F1E2E]">
+                    ربط الواتساب كجهاز ثانٍ بالـ QR كود داخل المنصة
+                  </h3>
+                  <p className="text-xs text-[#64748B] mt-0.5">
+                    ولّد QR كود هنا وصوّره بكاميرا تطبيق واتساب بيزنس (الأجهزة المرتبطة ← ربط جهاز) ليتم الإرسال المباشر من داخل المنصة.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <span
+                  className={`text-xs font-bold px-2.5 py-1 rounded ${
+                    bridge.status === 'connected'
+                      ? 'bg-[#ECFDF5] text-[#0D6E52]'
+                      : bridge.status === 'qr' || bridge.status === 'connecting'
+                      ? 'bg-[#FEF3C7] text-[#9E7221]'
+                      : bridge.status === 'error'
+                      ? 'bg-[#FEF2F2] text-[#B91C1C]'
+                      : 'bg-[#F3F0EA] text-[#4A5568]'
+                  }`}
+                >
+                  {bridge.status === 'connected'
+                    ? 'متصل الآن'
+                    : bridge.status === 'qr'
+                    ? 'في انتظار التصوير بالهاتف'
+                    : bridge.status === 'connecting'
+                    ? 'جاري الاتصال...'
+                    : bridge.status === 'error'
+                    ? 'متوقف'
+                    : 'غير متصل'}
+                </span>
+              </div>
+            </div>
+
+            <div className="bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] px-3.5 py-2.5 rounded-lg text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#D97706]" />
+              <span>
+                تنبيه مهم: هذا الربط المباشر عبر خادم المنصة غير رسمي وقد ينقطع عند إعادة تشغيل الخادم أو يفرض قيوداً من واتساب؛ يُنصح بالتجربة على رقم ثانوي أولاً أو استخدام أزرار «فتح واتساب ويب» و«QR كود الرسالة» الآمنة بالأسفل للحفاظ على رقم السنتر الأساسي.
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
+              <div className="lg:col-span-7 space-y-3">
+                {bridge.status === 'connected' ? (
+                  <div className="p-4 bg-[#ECFDF5] border border-[#A7F3D0] rounded-xl space-y-2">
+                    <p className="text-sm font-bold text-[#0D6E52]">
+                      الجهاز مرتبط بنجاح داخل المنصة
+                    </p>
+                    <p className="text-xs text-[#065F46]">
+                      الحساب النشط: {bridge.displayName || 'واتساب السنتر'}{' '}
+                      {bridge.phoneNumber ? (
+                        <span className="font-mono font-bold" dir="ltr">
+                          (+{bridge.phoneNumber})
+                        </span>
+                      ) : null}
+                    </p>
+                    <p className="text-xs text-[#065F46]">
+                      يمكنك الآن استخدام زر «إرسال مباشر الآن» داخل التنبيهات للإرسال فوراً بدون مغادرة الصفحة.
+                    </p>
+                  </div>
+                ) : (
+                  <ol className="text-xs text-[#334155] space-y-1.5 list-decimal list-inside leading-relaxed">
+                    <li>اضغط على زر «توليد QR كود للربط» ليظهر الرمز أمامك.</li>
+                    <li>افتح تطبيق واتساب بيزنس أو واتساب على هاتفك.</li>
+                    <li>
+                      اختر القائمة (⋮) أو الإعدادات ← <strong>الأجهزة المرتبطة</strong> ←{' '}
+                      <strong>ربط جهاز</strong>.
+                    </li>
+                    <li>وجّه كاميرا الهاتف نحو الرمز الظاهر على الشاشة ليرتبط فوراً.</li>
+                  </ol>
+                )}
+
+                {bridge.errorMessage && (
+                  <p className="text-xs text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 rounded-lg">
+                    {bridge.errorMessage}
+                  </p>
+                )}
+
+                {bridgeFeedback && (
+                  <p className="text-xs text-[#0F1E2E] bg-[#F3F0EA] px-3 py-2 rounded-lg">
+                    {bridgeFeedback}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {bridge.status !== 'connected' ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={bridgeBusy}
+                        onClick={() => void handleConnectBridge(false)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0F1E2E] text-white text-xs font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+                      >
+                        {bridgeBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <QrCode className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {bridge.status === 'qr'
+                            ? 'تحديث الـ QR كود'
+                            : 'توليد QR كود للربط'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowPairingInput((v) => !v)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-xs font-medium rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+                      >
+                        <Smartphone className="w-3.5 h-3.5" />
+                        <span>ربط بكود رقم الهاتف</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void fetchBridgeStatus()}
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs text-[#4A5568] hover:text-[#0F1E2E] cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>تحديث الحالة</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={bridgeBusy}
+                      onClick={() => void handleDisconnectBridge()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-semibold rounded-lg hover:bg-[#FEE2E2] cursor-pointer"
+                    >
+                      <Unplug className="w-3.5 h-3.5" />
+                      <span>قطع ربط الجهاز</span>
+                    </button>
+                  )}
+                </div>
+
+                {showPairingInput && bridge.status !== 'connected' && (
+                  <div className="flex flex-wrap items-center gap-2 pt-2">
+                    <input
+                      type="tel"
+                      value={pairingInput}
+                      onChange={(e) => setPairingInput(e.target.value)}
+                      placeholder={centerPhone || 'أدخل رقم الهاتف مثل 010xxxxxxxx'}
+                      className="px-3 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs font-mono w-56"
+                    />
+                    <button
+                      type="button"
+                      disabled={bridgeBusy}
+                      onClick={() => void handleConnectBridge(true)}
+                      className="px-3.5 py-1.5 bg-[#0D6E52] text-white text-xs font-semibold rounded-lg hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    >
+                      استخراج كود الإقران
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-5 flex flex-col items-center justify-center p-4 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl min-h-[220px]">
+                {bridge.status === 'qr' && bridge.qrDataUrl ? (
+                  <div className="text-center space-y-2">
+                    <img
+                      src={bridge.qrDataUrl}
+                      alt="QR كود ربط واتساب بالمنصة"
+                      className="w-48 h-48 mx-auto rounded-lg border border-[#D8D1C4] bg-white p-1.5"
+                    />
+                    <p className="text-xs font-semibold text-[#0F1E2E]">
+                      صوّر هذا الكود الآن من واتساب هاتفك
+                    </p>
+                  </div>
+                ) : bridge.status === 'qr' && bridge.pairingCode ? (
+                  <div className="text-center space-y-2">
+                    <p className="text-xs text-[#4A5568]">
+                      أدخل هذا الكود في هاتفك داخل «الربط برقم الهاتف»:
+                    </p>
+                    <p className="font-mono text-2xl font-bold tracking-widest text-[#0F1E2E] bg-white px-4 py-2 rounded-lg border border-[#D8D1C4]">
+                      {bridge.pairingCode}
+                    </p>
+                  </div>
+                ) : bridge.status === 'connecting' ? (
+                  <div className="text-center space-y-2 text-[#4A5568]">
+                    <Loader2 className="w-8 h-8 animate-spin mx-auto text-[#0D6E52]" />
+                    <p className="text-xs font-medium">جاري تجهيز QR كود الربط...</p>
+                  </div>
+                ) : bridge.status === 'connected' ? (
+                  <div className="text-center space-y-2">
+                    <div className="w-12 h-12 rounded-full bg-[#ECFDF5] text-[#0D6E52] flex items-center justify-center mx-auto">
+                      <Check className="w-6 h-6" />
+                    </div>
+                    <p className="text-sm font-bold text-[#0D6E52]">جاهز للإرسال المباشر</p>
+                    <p className="text-xs text-[#64748B] font-mono">
+                      +{bridge.phoneNumber}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="text-center space-y-2 text-[#64748B]">
+                    <QrCode className="w-10 h-10 mx-auto opacity-45" />
+                    <p className="text-xs">
+                      اضغط «توليد QR كود للربط» ليظهر الكود هنا
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Center Official WhatsApp Business / Web Settings */}
+          <form
+            onSubmit={handleSaveWaConfig}
+            className="bg-white border border-[#0D6E52]/35 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#E5E0D5]">
+              <div className="flex items-center gap-2">
+                <MessageCircle className="w-5 h-5 text-[#0D6E52]" />
+                <div>
+                  <h3 className="font-display text-base font-bold text-[#0F1E2E]">
+                    الطريقة الآمنة والمجانية (واتساب بيزنس / واتساب ويب)
+                  </h3>
+                  <p className="text-xs text-[#64748B]">
+                    افتح واتساب ويب الرسمي أو استخدم «QR كود الرسالة» لفتح المحادثة على تطبيق واتساب بيزنس بهاتفك دون أي قيود.
+                  </p>
+                </div>
+              </div>
+              <a
+                href="https://web.whatsapp.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#ECFDF5] text-[#0D6E52] text-xs font-semibold rounded-lg hover:opacity-90 whitespace-nowrap self-start"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>فتح واتساب ويب الرسمي</span>
+              </a>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1">
+                  رقم واتساب بيزنس للسنتر
+                </label>
+                <input
+                  type="tel"
+                  maxLength={32}
+                  value={centerPhone}
+                  onChange={(e) => {
+                    setWaConfigSaved(false);
+                    setCenterPhone(e.target.value);
+                  }}
+                  placeholder="مثال: 010xxxxxxxx"
+                  className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1">
+                  كود الدولة الافتراضي للأرقام
+                </label>
+                <select
+                  value={countryCode}
+                  onChange={(e) => {
+                    setWaConfigSaved(false);
+                    setCountryCode(e.target.value);
+                  }}
+                  className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+                >
+                  {COUNTRY_CODES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1">
+                  طريقة فتح الواتساب الخارجية
+                </label>
+                <select
+                  value={launchMode}
+                  onChange={(e) => {
+                    setWaConfigSaved(false);
+                    setLaunchMode(e.target.value as WhatsAppLaunchMode);
+                  }}
+                  className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+                >
+                  <option value="web">واتساب ويب (جهاز المتصفح المربوط)</option>
+                  <option value="app">تطبيق واتساب بيزنس / wa.me</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1">
+                  توقيع نهاية الرسالة
+                </label>
+                <input
+                  type="text"
+                  maxLength={160}
+                  value={signature}
+                  onChange={(e) => {
+                    setWaConfigSaved(false);
+                    setSignature(e.target.value);
+                  }}
+                  placeholder="سنتر نيو أكاديمي"
+                  className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <div className="text-xs text-[#64748B]">
+                {normalizedCenter ? (
+                  <span className="text-[#0D6E52] font-semibold">
+                    رقم السنتر المحفوظ: <span className="font-mono">+{normalizedCenter}</span>
+                  </span>
+                ) : (
+                  <span>احفظ رقم واتساب بيزنس الخاص بالسنتر وتوقيع الرسائل.</span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowWaSetup(false)}
+                  className="px-3.5 py-2 text-xs text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+                >
+                  إخفاء الإعدادات
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingWaConfig}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0D6E52] text-white text-xs font-semibold rounded-lg hover:opacity-90 cursor-pointer"
+                >
+                  {waConfigSaved && <Check className="w-3.5 h-3.5" />}
+                  <span>
+                    {savingWaConfig
+                      ? 'جاري الحفظ...'
+                      : waConfigSaved
+                      ? 'تم حفظ الإعدادات'
+                      : 'حفظ الإعدادات'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Alert Composer Form */}
+      {showForm && (
+        <form
+          onSubmit={handleSave}
+          className="bg-white border border-[#9E7221]/50 rounded-xl p-6 space-y-4"
+        >
+          <div className="flex items-center justify-between pb-3 border-b border-[#E5E0D5]">
+            <h3 className="font-display text-lg font-bold text-[#0F1E2E]">
+              {editingId ? 'تعديل التنبيه' : 'كتابة تنبيه لولي الأمر وإرساله واتساب'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowForm(false)}
+              className="p-1.5 text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                اختيار الطالب (لجلب رقم ولي الأمر تلقائياً)
+              </label>
+              <select
+                value={studentId}
+                onChange={(e) => handleStudentSelect(e.target.value)}
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              >
+                <option value="">إدخال يدوي / مجموعة أو جروب واتساب</option>
+                {students.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.fullName} ({s.studentCode}) {s.parentPhone ? `— ${s.parentPhone}` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                اسم الطالب / المستهدف *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={FIELD_LIMITS.fullNameMax}
+                value={studentName}
+                onChange={(e) => setStudentName(e.target.value)}
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                رقم واتساب ولي الأمر (المستلم)
+              </label>
+              <input
+                type="tel"
+                maxLength={FIELD_LIMITS.parentPhoneMax}
+                value={parentPhone}
+                onChange={(e) => setParentPhone(e.target.value)}
+                placeholder="010xxxxxxxx (اتركه فارغاً لاختيار جروب في واتساب)"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                عنوان التنبيه *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={FIELD_LIMITS.titleMax}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="مثال: تنبيه بخصوص غياب حصة اليوم أو نتيجة الاختبار"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1.5">الأهمية</label>
+                <select
+                  value={priority}
+                  onChange={(e) => setPriority(e.target.value as AlertPriority)}
+                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+                >
+                  <option value="عادي">عادي</option>
+                  <option value="مهم">مهم</option>
+                  <option value="عاجل">عاجل</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1.5">الحالة</label>
+                <select
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value as AlertStatus)}
+                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+                >
+                  <option value="جديد">جديد</option>
+                  <option value="تم الإرسال">تم الإرسال</option>
+                  <option value="تمت المتابعة">تمت المتابعة</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Quick Alert Message Presets */}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <span className="text-xs font-semibold text-[#64748B]">صيغ جاهزة سريعة:</span>
+            <button
+              type="button"
+              onClick={() => applyAlertTemplate('absence')}
+              className="px-3 py-1 bg-[#FAF8F5] border border-[#D8D1C4] text-xs font-medium rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+            >
+              رسالة غياب حصة
+            </button>
+            <button
+              type="button"
+              onClick={() => applyAlertTemplate('tuition')}
+              className="px-3 py-1 bg-[#FAF8F5] border border-[#D8D1C4] text-xs font-medium rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+            >
+              رسالة مصاريف
+            </button>
+            <button
+              type="button"
+              onClick={() => applyAlertTemplate('exam')}
+              className="px-3 py-1 bg-[#FAF8F5] border border-[#D8D1C4] text-xs font-medium rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+            >
+              رسالة نتيجة امتحان
+            </button>
+            <button
+              type="button"
+              onClick={() => applyAlertTemplate('thanks')}
+              className="px-3 py-1 bg-[#FAF8F5] border border-[#D8D1C4] text-xs font-medium rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+            >
+              شكر وتقدير
+            </button>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+              نص الرسالة الموجهة لولي الأمر *
+            </label>
+            <textarea
+              rows={3}
+              required
+              maxLength={FIELD_LIMITS.alertMessageMax}
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              placeholder="اكتب نص التنبيه ليُرسل فوراً عبر الواتساب..."
+              className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#E5E0D5]">
+            <p className="text-xs text-[#64748B]">
+              {parentPhone.trim()
+                ? `المستلم: ${normalizePhoneForWhatsApp(parentPhone, countryCode)}`
+                : 'بدون رقم محدد، يمكنك فتح واتساب لاختيار الجروب أو المحادثة يدوياً'}
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowForm(false)}
+                className="px-4 py-2 border border-[#D8D1C4] text-sm rounded-lg cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#F3F0EA] disabled:opacity-50 cursor-pointer"
+              >
+                {saving ? 'جاري الحفظ...' : 'حفظ فقط'}
+              </button>
+
+              {canSendFormWhatsApp && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleOpenMessageQr(
+                      title.trim(),
+                      studentName.trim(),
+                      parentPhone,
+                      draftWhatsAppText
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+                >
+                  <QrCode className="w-4 h-4 text-[#9E7221]" />
+                  <span>QR كود للرسالة</span>
+                </button>
+              )}
+
+              {isBridgeConnected && canSendFormWhatsApp && parentPhone.trim() && (
+                <button
+                  type="button"
+                  disabled={sendingDirectId === 'composer'}
+                  onClick={() =>
+                    void handleDirectSendFromPlatform(parentPhone, draftWhatsAppText)
+                  }
+                  className="inline-flex items-center gap-2 px-5 py-2 bg-[#0F1E2E] text-white text-sm font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+                >
+                  {sendingDirectId === 'composer' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Send className="w-4 h-4" />
+                  )}
+                  <span>إرسال مباشر من المنصة</span>
+                </button>
+              )}
+
+              {canSendFormWhatsApp ? (
+                <a
+                  href={draftWhatsAppUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    void persistAlert('تم الإرسال');
+                  }}
+                  className="inline-flex items-center gap-2 px-5 py-2 bg-[#0D6E52] text-white text-sm font-semibold rounded-lg hover:opacity-90 cursor-pointer"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>حفظ وفتح واتساب الآن</span>
+                </a>
+              ) : (
+                <span className="inline-flex items-center gap-2 px-5 py-2 bg-[#0D6E52]/40 text-white text-sm font-semibold rounded-lg cursor-not-allowed">
+                  <Send className="w-4 h-4" />
+                  <span>حفظ وفتح واتساب الآن</span>
+                </span>
+              )}
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Alerts Grid */}
+      {visibleAlerts.length === 0 ? (
+        <div className="bg-white border border-[#E5E0D5] rounded-xl p-12 text-center">
+          <BellRing className="w-9 h-9 text-[#9E7221] mx-auto mb-3" />
+          <h3 className="font-display text-lg font-bold text-[#0F1E2E]">
+            {alerts.length === 0
+              ? 'لا توجد تنبيهات لأولياء الأمور'
+              : 'لا توجد تنبيهات مطابقة للتصنيف المختار'}
+          </h3>
+          <p className="mt-1 text-sm text-[#64748B]">
+            اكتب تنبيهاً لأي طالب أو فعّل التنبيه التلقائي داخل الحصة ليظهر هنا فوراً.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {visibleAlerts.map((alert) => {
+            const priorityColor =
+              alert.priority === 'عاجل'
+                ? 'text-[#B91C1C]'
+                : alert.priority === 'مهم'
+                ? 'text-[#9E7221]'
+                : 'text-[#4A5568]';
+
+            const waText = formatAlertMessage(alert.studentName, alert.title, alert.message);
+            const waHref = buildWhatsAppUrl(alert.parentPhone, waText, activeConfig);
+
+            return (
+              <div
+                key={alert.id}
+                className="bg-white border border-[#E5E0D5] rounded-xl p-5 flex flex-col justify-between gap-4"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2 text-xs mb-2">
+                    <span className={`font-bold ${priorityColor}`}>
+                      أولوية: {alert.priority} · {alert.studentName}
+                    </span>
+                    {alert.parentPhone && (
+                      <span className="font-mono text-[#64748B] tabular-nums">
+                        {alert.parentPhone}
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="font-display text-lg font-bold text-[#0F1E2E]">{alert.title}</h3>
+                  <p className="mt-2 text-sm text-[#334155] leading-relaxed whitespace-pre-line">
+                    {alert.message}
+                  </p>
+                </div>
+
+                <div className="pt-3 border-t border-[#E5E0D5] flex flex-wrap items-center justify-between gap-2">
+                  <select
+                    value={alert.status}
+                    onChange={(e) => handleQuickStatus(alert, e.target.value as AlertStatus)}
+                    className="px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded text-xs font-medium"
+                  >
+                    <option value="جديد">جديد</option>
+                    <option value="تم الإرسال">تم الإرسال</option>
+                    <option value="تمت المتابعة">تمت المتابعة</option>
+                  </select>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isBridgeConnected && alert.parentPhone && (
+                      <button
+                        type="button"
+                        disabled={sendingDirectId === alert.id}
+                        onClick={() =>
+                          void handleDirectSendFromPlatform(alert.parentPhone || '', waText, alert)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0F1E2E] text-white text-xs font-semibold rounded hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+                      >
+                        {sendingDirectId === alert.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : directSentId === alert.id ? (
+                          <Check className="w-3.5 h-3.5 text-[#34D399]" />
+                        ) : (
+                          <Send className="w-3.5 h-3.5" />
+                        )}
+                        <span>{directSentId === alert.id ? 'تم الإرسال!' : 'إرسال مباشر'}</span>
+                      </button>
+                    )}
+
+                    <a
+                      href={waHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => {
+                        if (alert.status === 'جديد') {
+                          void handleQuickStatus(alert, 'تم الإرسال');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0D6E52] text-white text-xs font-semibold rounded hover:opacity-90 cursor-pointer"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>فتح واتساب</span>
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleOpenMessageQr(
+                          alert.title,
+                          alert.studentName,
+                          alert.parentPhone,
+                          waText
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-xs font-medium rounded hover:bg-[#F3F0EA] cursor-pointer"
+                      title="عرض QR كود للتصوير بهاتفك"
+                    >
+                      <QrCode className="w-3.5 h-3.5 text-[#9E7221]" />
+                      <span>QR</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCopyAlert(alert)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-xs font-medium rounded hover:bg-[#F3F0EA] cursor-pointer"
+                    >
+                      {copiedId === alert.id ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-[#0D6E52]" />
+                          <span>تم النسخ</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>نسخ</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openEdit(alert)}
+                      className="p-1.5 text-[#4A5568] hover:text-[#0F1E2E] hover:bg-[#F3F0EA] rounded cursor-pointer"
+                      title="تعديل"
+                    >
+                      <Edit3 className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(alert)}
+                      className="p-1.5 text-[#B91C1C] hover:bg-[#FEF2F2] rounded cursor-pointer"
+                      title="حذف"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Per-Message Phone Camera QR Modal */}
+      {messageQrModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => setMessageQrModal(null)}
+        >
+          <div
+            className="bg-white rounded-2xl border border-[#E5E0D5] max-w-sm w-full p-6 space-y-4 text-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-[#E5E0D5]">
+              <h4 className="font-display font-bold text-base text-[#0F1E2E]">
+                صوّر الكود بكاميرا هاتفك
+              </h4>
+              <button
+                type="button"
+                onClick={() => setMessageQrModal(null)}
+                className="p-1 text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="text-xs text-[#4A5568] space-y-0.5">
+              <p className="font-bold text-[#0F1E2E]">{messageQrModal.title}</p>
+              <p>
+                {messageQrModal.studentName} ·{' '}
+                <span className="font-mono">{messageQrModal.phoneLabel}</span>
+              </p>
+            </div>
+
+            <img
+              src={messageQrModal.qrDataUrl}
+              alt="QR كود لإرسال الرسالة عبر واتساب"
+              className="w-56 h-56 mx-auto rounded-xl border border-[#D8D1C4] p-2 bg-white"
+            />
+
+            <p className="text-xs text-[#64748B] leading-relaxed">
+              وجّه كاميرا هاتفك نحو الرمز ليفتح تطبيق واتساب بيزنس مباشرةً والرسالة مكتوبة وجاهزة للإرسال.
+            </p>
+
+            <a
+              href={messageQrModal.waLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center gap-2 w-full py-2.5 bg-[#0D6E52] text-white text-xs font-semibold rounded-lg hover:opacity-90"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>أو افتح الرابط من هذا الجهاز</span>
+            </a>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

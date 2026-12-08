@@ -1,0 +1,777 @@
+{
+  "entities": {
+    "Student": {
+      "title": "Student",
+      "description": "Student enrolled in New Academy center with academic and tuition status.",
+      "type": "object",
+      "properties": {
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "studentCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "groupName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "studentPhone": { "type": "string", "maxLength": 32 },
+        "parentName": { "type": "string", "maxLength": 120 },
+        "parentPhone": { "type": "string", "maxLength": 32 },
+        "academicStatus": {
+          "type": "string",
+          "enum": ["ممتاز", "جيد جدا", "جيد", "يحتاج متابعة", "متعثر"]
+        },
+        "tuitionStatus": {
+          "type": "string",
+          "enum": ["مدفوع", "جزئي", "غير مدفوع"]
+        },
+        "tuitionAmountDue": { "type": "number" },
+        "tuitionAmountPaid": { "type": "number" },
+        "attendanceNote": { "type": "string", "maxLength": 300 },
+        "generalNote": { "type": "string", "maxLength": 500 },
+        "dayOneAttendance": { "type": "string", "maxLength": 40 },
+        "dayOneEngagement": { "type": "string", "maxLength": 40 },
+        "dayOneFocusTopic": { "type": "string", "maxLength": 200 },
+        "dayOneWelcomeNote": { "type": "string", "maxLength": 400 },
+        "dayOneRecordedDate": { "type": "string", "maxLength": 40 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "assignedTeacherIds": { "type": "array" },
+        "primaryGroupId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "fullName",
+        "studentCode",
+        "gradeLevel",
+        "groupName",
+        "academicStatus",
+        "tuitionStatus",
+        "tuitionAmountDue",
+        "tuitionAmountPaid",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudentRecord": {
+      "title": "StudentRecord",
+      "description": "Manual teacher entry for a student (exam grade, tuition payment, attendance, homework, or custom item).",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "recordType": {
+          "type": "string",
+          "enum": ["exam_grade", "tuition_payment", "attendance", "homework", "custom"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "score": { "type": "number" },
+        "maxScore": { "type": "number" },
+        "amount": { "type": "number" },
+        "statusLabel": { "type": "string", "maxLength": 80 },
+        "dateLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "studentId",
+        "studentName",
+        "recordType",
+        "title",
+        "dateLabel",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ParentAlert": {
+      "title": "ParentAlert",
+      "description": "Alert created by teacher for parents regarding student progress, attendance, or fees.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "parentPhone": { "type": "string", "maxLength": 32 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "priority": { "type": "string", "enum": ["عادي", "مهم", "عاجل"] },
+        "status": { "type": "string", "enum": ["جديد", "تم الإرسال", "تمت المتابعة"] },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "studentName",
+        "title",
+        "message",
+        "priority",
+        "status",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScheduleItem": {
+      "title": "ScheduleItem",
+      "description": "Class session in the New Academy timetable.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "gradeLevel": { "type": "string", "maxLength": 80 },
+        "groupName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "dayOfWeek": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "timeSlot": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "location": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "instructor": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "isActive": { "type": "boolean" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "groupName",
+        "dayOfWeek",
+        "timeSlot",
+        "location",
+        "instructor",
+        "isActive",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Accomplishment": {
+      "title": "Accomplishment",
+      "description": "Curriculum milestone or achievement visible to students.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "gradeLevel": { "type": "string", "maxLength": 80 },
+        "monthLabel": { "type": "string", "maxLength": 40 },
+        "subjectOrTrack": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "progressPercent": { "type": "number" },
+        "dateLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "isPublished": { "type": "boolean" },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "subjectOrTrack",
+        "description",
+        "progressPercent",
+        "dateLabel",
+        "isPublished",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Public information or alert uploaded by the center for students and visitors.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "gradeLevel": { "type": "string", "maxLength": 80 },
+        "monthLabel": { "type": "string", "maxLength": 40 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "نصائح وإرشادات",
+            "فيديو توعوي",
+            "دورة وحملة توعية",
+            "معلومة تهمك",
+            "موعد امتحان",
+            "تنبيه عام",
+            "معلومة مهمة",
+            "تنبيه لأولياء الأمور"
+          ]
+        },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "mediaUrl": { "type": "string", "maxLength": 500 },
+        "isPinned": { "type": "boolean" },
+        "isPublished": { "type": "boolean" },
+        "dateLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "category",
+        "body",
+        "isPinned",
+        "isPublished",
+        "dateLabel",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LessonSummary": {
+      "title": "LessonSummary",
+      "description": "Lesson summary uploaded for students on the New Academy portal.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "monthLabel": { "type": "string", "maxLength": 40 },
+        "summaryText": { "type": "string", "minLength": 1, "maxLength": 5000 },
+        "keyPoints": { "type": "array" },
+        "resourceUrl": { "type": "string", "maxLength": 500 },
+        "dateLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "isPublished": { "type": "boolean" },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "subject",
+        "gradeLevel",
+        "summaryText",
+        "keyPoints",
+        "dateLabel",
+        "isPublished",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SurveyForm": {
+      "title": "SurveyForm",
+      "description": "Shareable form or poll created by the teacher for public responses without registration.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "isActive": { "type": "boolean" },
+        "showInPortal": { "type": "boolean" },
+        "askRespondentName": { "type": "boolean" },
+        "questions": { "type": "array" },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "isActive",
+        "showInPortal",
+        "askRespondentName",
+        "questions",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FormResponse": {
+      "title": "FormResponse",
+      "description": "Public survey submission sent without requiring user login.",
+      "type": "object",
+      "properties": {
+        "formId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "respondentName": { "type": "string", "maxLength": 120 },
+        "answers": { "type": "object" },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["formId", "answers", "submittedAt"]
+    },
+    "AuthorizedTeacher": {
+      "title": "AuthorizedTeacher",
+      "description": "Allowlisted Google account email permitted by the primary teacher to access the Teacher Dashboard.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "roleTitle": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "isActive": { "type": "boolean" },
+        "accessRole": { "type": "string", "enum": ["center_admin", "teacher"] },
+        "teacherProfileId": { "type": "string", "maxLength": 128 },
+        "assignedSubject": { "type": "string", "maxLength": 120 },
+        "assignedTeacherName": { "type": "string", "maxLength": 120 },
+        "addedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "displayName", "roleTitle", "isActive", "addedBy", "createdAt", "updatedAt"]
+    },
+    "Honor": {
+      "title": "Honor",
+      "description": "Public student recognition / honor roll entry visible to all visitors.",
+      "type": "object",
+      "properties": {
+        "honoreeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 600 },
+        "tier": { "type": "string", "enum": ["ماسي", "ذهبي", "فضي"] },
+        "scorePercent": { "type": "number" },
+        "dateLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "isPublished": { "type": "boolean" },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["honoreeName", "gradeLevel", "title", "dateLabel", "isPublished", "ownerId", "createdAt", "updatedAt"]
+    },
+    "PortalRegistration": {
+      "title": "PortalRegistration",
+      "description": "Quick student or parent registration using name, grade level, and phone number.",
+      "type": "object",
+      "properties": {
+        "roleType": { "type": "string", "enum": ["student", "parent"] },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "phone": { "type": "string", "minLength": 6, "maxLength": 32 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "subjectName": { "type": "string", "maxLength": 120 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "enrollmentCardId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["جديد", "تم التواصل", "مسجل بالسنتر"] },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roleType", "fullName", "gradeLevel", "phone", "status", "submittedAt"]
+    },
+    "EnrollmentCard": {
+      "title": "EnrollmentCard",
+      "description": "Non-PII enrollment receipt & live academic progress summary card for students and parents.",
+      "type": "object",
+      "properties": {
+        "roleType": { "type": "string", "enum": ["student", "parent"] },
+        "displayLabel": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "subjectName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["جديد", "تم التواصل", "مسجل بالسنتر"] },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "academicStatus": { "type": "string", "enum": ["ممتاز", "جيد جدا", "جيد", "يحتاج متابعة", "متعثر"] },
+        "overallLevelPercent": { "type": "number" },
+        "attendancePercent": { "type": "number" },
+        "attendedCount": { "type": "number" },
+        "totalSessions": { "type": "number" },
+        "homeworkPercent": { "type": "number" },
+        "examAvgPercent": { "type": "number" },
+        "latestExamTitle": { "type": "string", "maxLength": 160 },
+        "latestExamPercent": { "type": "number" },
+        "latestExamDate": { "type": "string", "maxLength": 40 },
+        "teacherFeedbackNote": { "type": "string", "maxLength": 500 },
+        "recentAlertTitle": { "type": "string", "maxLength": 160 },
+        "recentAlertMessage": { "type": "string", "maxLength": 1200 },
+        "recentAlertPriority": { "type": "string", "enum": ["عادي", "مهم", "عاجل"] },
+        "recentAlertDate": { "type": "string", "maxLength": 40 },
+        "studentCode": { "type": "string", "maxLength": 32 },
+        "monthlyDue": { "type": "number" },
+        "monthlyPaid": { "type": "number" },
+        "tuitionStatus": { "type": "string", "enum": ["مدفوع", "جزئي", "غير مدفوع"] },
+        "dayOneAttendance": { "type": "string", "maxLength": 40 },
+        "dayOneEngagement": { "type": "string", "maxLength": 40 },
+        "dayOneFocusTopic": { "type": "string", "maxLength": 200 },
+        "dayOneWelcomeNote": { "type": "string", "maxLength": 400 },
+        "dayOneRecordedDate": { "type": "string", "maxLength": 40 },
+        "reportUpdatedAt": { "type": "string", "format": "date-time" },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roleType", "displayLabel", "gradeLevel", "subjectName", "teacherName", "status", "submittedAt"]
+    },
+    "SiteAppearance": {
+      "title": "SiteAppearance",
+      "description": "No-code visual appearance, colors, icons, section order/sizing, element visibility toggles, editable copy overrides, and custom teacher/banner images for the New Academy portal.",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "heroTitle": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "heroSubtitle": { "type": "string", "maxLength": 500 },
+        "primaryColor": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "accentColor": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "canvasColor": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "iconStyle": { "type": "string", "enum": ["minimal", "soft_square", "circle", "outlined"] },
+        "cardRadius": { "type": "string", "enum": ["sharp", "rounded", "soft"] },
+        "spacingScale": { "type": "string", "enum": ["compact", "normal", "relaxed"] },
+        "heroTextSize": { "type": "string", "enum": ["medium", "large", "xlarge"] },
+        "showHeroImage": { "type": "boolean" },
+        "heroImageUrl": { "type": "string", "maxLength": 350000 },
+        "showSummaryImage": { "type": "boolean" },
+        "summaryImageUrl": { "type": "string", "maxLength": 350000 },
+        "showAccomplishImage": { "type": "boolean" },
+        "accomplishImageUrl": { "type": "string", "maxLength": 350000 },
+        "showTeacherCard": { "type": "boolean" },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "teacherTitle": { "type": "string", "maxLength": 120 },
+        "teacherPhotoUrl": { "type": "string", "maxLength": 200000 },
+        "sections": { "type": "array" },
+        "visibility": { "type": "object" },
+        "copy": { "type": "object" },
+        "layoutRevision": { "type": "number" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "brandName",
+        "heroTitle",
+        "primaryColor",
+        "accentColor",
+        "canvasColor",
+        "iconStyle",
+        "cardRadius",
+        "spacingScale",
+        "heroTextSize",
+        "showHeroImage",
+        "showSummaryImage",
+        "showAccomplishImage",
+        "showTeacherCard",
+        "sections",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "ClassSession": {
+      "title": "ClassSession",
+      "description": "Teacher-recorded class session or periodic evaluation containing configurable criteria, attendance, tuition, homework, recitation, interactive activity, exam scores with percentage metrics, and notes.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "groupName": { "type": "string", "maxLength": 100 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "instructorName": { "type": "string", "maxLength": 120 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "sessionDate": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "sessionNotes": { "type": "string", "maxLength": 500 },
+        "assessmentType": {
+          "type": "string",
+          "enum": ["حصة متابعة", "امتحان حصة", "تسميع", "امتحان شامل", "نشاط تفاعلي"]
+        },
+        "enabledCriteria": { "type": "array" },
+        "examMaxScore": { "type": "number" },
+        "entries": { "type": "array" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "gradeLevel",
+        "sessionDate",
+        "entries",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TeacherProfile": {
+      "title": "TeacherProfile",
+      "description": "Publicly visible teacher profile card with name, subject, title, biography, highlights, and optional portrait.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "title": { "type": "string", "maxLength": 120 },
+        "bio": { "type": "string", "maxLength": 1500 },
+        "highlights": { "type": "string", "maxLength": 600 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "photoUrl": { "type": "string", "maxLength": 200000 },
+        "displayOrder": { "type": "number" },
+        "isVisible": { "type": "boolean" },
+        "hiddenBuiltInTabs": { "type": "array" },
+        "activeGrades": { "type": "array" },
+        "alertRules": { "type": "object" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "subject",
+        "displayOrder",
+        "isVisible",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TeacherTask": {
+      "title": "TeacherTask",
+      "description": "Organizational to-do task on the teacher overview dashboard.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "category": { "type": "string", "enum": ["تحضير", "متابعة طالب", "مصاريف", "امتحان", "عام"] },
+        "dueDate": { "type": "string", "maxLength": 40 },
+        "isDone": { "type": "boolean" },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "category", "isDone", "ownerId", "createdAt", "updatedAt"]
+    },
+    "CenterWhatsAppConfig": {
+      "title": "CenterWhatsAppConfig",
+      "description": "Linked center WhatsApp sender phone number, country code, launch mode, and message signature.",
+      "type": "object",
+      "properties": {
+        "centerPhone": { "type": "string", "maxLength": 32 },
+        "countryCode": { "type": "string", "minLength": 1, "maxLength": 8 },
+        "launchMode": { "type": "string", "enum": ["web", "app"] },
+        "signature": { "type": "string", "maxLength": 160 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["centerPhone", "countryCode", "launchMode", "updatedBy", "updatedAt"]
+    },
+    "TopAdminConfig": {
+      "title": "TopAdminConfig",
+      "description": "Single Top Admin Gmail identity for center-wide ownership and teacher management.",
+      "type": "object",
+      "properties": {
+        "topAdminEmail": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "previousAdminEmail": { "type": "string", "maxLength": 80 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["topAdminEmail", "updatedBy", "updatedAt"]
+    },
+    "ClassGroup": {
+      "title": "ClassGroup",
+      "description": "Teacher-scoped class group belonging to a single subject teacher.",
+      "type": "object",
+      "properties": {
+        "teacherId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "teacherName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "dayOfWeek": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "timeSlot": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "location": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "isActive": { "type": "boolean" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherId", "teacherName", "subject", "title", "gradeLevel", "dayOfWeek", "timeSlot", "location", "isActive", "ownerId", "createdAt", "updatedAt"]
+    },
+    "StudentTeacherLink": {
+      "title": "StudentTeacherLink",
+      "description": "Junction link binding a student to a specific teacher and class group.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "studentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "teacherId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "teacherName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 100 },
+        "status": { "type": "string", "enum": ["نشط", "متوقف", "منقول"] },
+        "assignedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "teacherId", "teacherName", "status", "assignedBy", "createdAt", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable operational audit log capturing teacher/admin actions.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["student_create", "student_update", "student_delete", "session_create", "session_update", "grade_or_tuition_record", "alert_create", "group_save", "enrollment_link", "registration_convert", "registration_update", "permission_update"] },
+        "targetType": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorRole": { "type": "string", "enum": ["center_admin", "teacher"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "targetType", "targetId", "targetName", "actorUid", "actorEmail", "actorName", "actorRole", "summary", "createdAt"]
+    },
+    "SubjectTab": {
+      "title": "SubjectTab",
+      "description": "Custom subject hub tab shown on the open student/parent portal with cover image, study plans, comprehensive exam details, and homepage visibility toggle.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "subjectName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "subtitle": { "type": "string", "maxLength": 200 },
+        "imageUrl": { "type": "string", "maxLength": 350000 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "studyPlanText": { "type": "string", "maxLength": 3000 },
+        "examNoticeTitle": { "type": "string", "maxLength": 180 },
+        "examNoticeText": { "type": "string", "maxLength": 1500 },
+        "showExamNotice": { "type": "boolean" },
+        "showInHome": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "subjectName", "showExamNotice", "showInHome", "displayOrder", "ownerId", "createdAt", "updatedAt"]
+    },
+    "SupportMessage": {
+      "title": "SupportMessage",
+      "description": "Direct inquiry or support message sent by visitors/students/parents without sign-in.",
+      "type": "object",
+      "properties": {
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "senderRole": { "type": "string", "enum": ["طالب", "ولي أمر", "زائر"] },
+        "phone": { "type": "string", "minLength": 6, "maxLength": 32 },
+        "subjectName": { "type": "string", "maxLength": 120 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["جديد", "تمت القراءة", "تم الرد"] },
+        "adminReplyNote": { "type": "string", "maxLength": 500 },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderName", "senderRole", "phone", "message", "status", "submittedAt"]
+    },
+    "TeacherPageTab": {
+      "title": "TeacherPageTab",
+      "description": "Custom tab or monthly unit module configured by a teacher inside their dedicated portal page.",
+      "type": "object",
+      "properties": {
+        "teacherId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "tabKind": { "type": "string", "enum": ["month", "custom"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "monthLabel": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "completedTopics": { "type": "array" },
+        "upcomingTopics": { "type": "array" },
+        "resourceUrl": { "type": "string", "maxLength": 500 },
+        "resourceLabel": { "type": "string", "maxLength": 120 },
+        "isVisible": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherId", "gradeLevel", "tabKind", "title", "completedTopics", "upcomingTopics", "isVisible", "displayOrder", "ownerId", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/center_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/CenterWhatsAppConfig" },
+      "description": "Private center integration settings such as linked WhatsApp sender number (admin-only)."
+    },
+    "/teacher_profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/TeacherProfile" },
+      "description": "Center teacher roster cards and biographies displayed on the portal and edited by teachers."
+    },
+    "/teacher_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TeacherTask" },
+      "description": "Private teacher organizational tasks and daily checklist (admin-only)."
+    },
+    "/class_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/ClassSession" },
+      "description": "Detailed per-session student attendance, absence reasons, homework, study status, daily tuition, and notes (admin-only)."
+    },
+    "/site_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteAppearance" },
+      "description": "Public visual theme and layout configuration managed by the center teacher."
+    },
+    "/honors/{honorId}": {
+      "schema": { "$ref": "#/entities/Honor" },
+      "description": "Public student honors and recognitions visible to everyone."
+    },
+    "/portal_registrations/{regId}": {
+      "schema": { "$ref": "#/entities/PortalRegistration" },
+      "description": "Student and parent quick registrations with subject & teacher (public create, admin-only read/update/delete)."
+    },
+    "/enrollment_cards/{cardId}": {
+      "schema": { "$ref": "#/entities/EnrollmentCard" },
+      "description": "Immutable non-PII enrollment receipt cards (public create & get by unguessable ID, admin-only list/update/delete)."
+    },
+    "/authorized_teachers/{teacherId}": {
+      "schema": { "$ref": "#/entities/AuthorizedTeacher" },
+      "description": "Allowlisted teacher emails managed exclusively by the primary center owner."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Enrolled center students (admin-only due to PII and tuition records)."
+    },
+    "/student_records/{recordId}": {
+      "schema": { "$ref": "#/entities/StudentRecord" },
+      "description": "Manual teacher-entered student records (exam scores, tuition payments, custom logs)."
+    },
+    "/parent_alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/ParentAlert" },
+      "description": "Teacher-managed alerts directed to parents."
+    },
+    "/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ScheduleItem" },
+      "description": "Center class schedules readable by students."
+    },
+    "/accomplishments/{itemId}": {
+      "schema": { "$ref": "#/entities/Accomplishment" },
+      "description": "Completed curriculum milestones visible to students."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/Announcement" },
+      "description": "Public center announcements and information for students."
+    },
+    "/summaries/{summaryId}": {
+      "schema": { "$ref": "#/entities/LessonSummary" },
+      "description": "Lesson summaries uploaded for students."
+    },
+    "/forms/{formId}": {
+      "schema": { "$ref": "#/entities/SurveyForm" },
+      "description": "Shareable surveys and forms fillable without sign-in."
+    },
+    "/form_responses/{responseId}": {
+      "schema": { "$ref": "#/entities/FormResponse" },
+      "description": "Anonymous/public form submissions; create open for active forms, read admin-only."
+    },
+    "/groups_or_classes/{groupId}": {
+      "schema": { "$ref": "#/entities/ClassGroup" },
+      "description": "Teacher-scoped class groups isolated by teacherId."
+    },
+    "/student_teacher/{linkId}": {
+      "schema": { "$ref": "#/entities/StudentTeacherLink" },
+      "description": "Relational junction links binding students to specific teachers and groups."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Immutable operational audit logs (append-only, no updates or deletes)."
+    },
+    "/subject_tabs/{tabId}": {
+      "schema": { "$ref": "#/entities/SubjectTab" },
+      "description": "Publicly browsable subject hub tabs with custom images, study plans, and exam notices managed by teachers/admins."
+    },
+    "/support_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SupportMessage" },
+      "description": "Direct visitor support & contact messages (public create without login, read/manage strictly by center admin or matching teacher)."
+    },
+    "/teacher_page_tabs/{tabId}": {
+      "schema": { "$ref": "#/entities/TeacherPageTab" },
+      "description": "Teacher-configured custom tabs and monthly curriculum hubs displayed inside each teacher's dedicated grade page."
+    }
+  }
+}

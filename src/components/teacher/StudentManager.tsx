@@ -1,0 +1,2528 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
+import {
+  Award,
+  BarChart3,
+  CheckCircle2,
+  ClipboardCheck,
+  Edit3,
+  FilePlus2,
+  FileSpreadsheet,
+  MessageCircle,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import { db, handleFirestoreError, OperationType } from '../../firebase';
+import {
+  ACADEMIC_STATUSES,
+  calcExamPercentage,
+  computeStudentMetrics,
+  createDocId,
+  DEFAULT_TEACHER_PROFILES,
+  FIELD_LIMITS,
+  getNextSequentialStudentCode,
+  getPercentageTierLabel,
+  GRADE_LEVELS,
+  HONOR_TIERS,
+  matchesSubjectFilter,
+  RECORD_TYPE_LABELS,
+  studentBelongsToTeacher,
+  todayIsoDate,
+  TUITION_STATUSES,
+  type AcademicStatus,
+  type ClassGroup,
+  type ClassSession,
+  type HonorTier,
+  type ParentAlert,
+  type PortalRegistration,
+  type RecordType,
+  type SessionStudentEntry,
+  type Student,
+  type StudentPerformanceMetrics,
+  type StudentRecord,
+  type StudentTeacherLink,
+  type TeacherProfile,
+  type TuitionStatus,
+} from '../../types';
+import { attachAuditToBatch, recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
+import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
+import {
+  resolveTeacherForRegistration,
+  syncRegistrationsToTeacherSheets,
+} from '../../utils/registrationSync';
+import type { ScopedTeacherContext } from './TeachersRosterManager';
+import { TableExportActions } from '../center/TableExportActions';
+import { StudentDigitalScorecard } from '../center/StudentDigitalScorecard';
+import { adaptFirestoreStudentToScorecard } from '../../utils/firestoreScorecardAdapter';
+import {
+  buildCenterWhatsAppLink,
+  buildDayOneWelcomeWhatsAppText,
+  buildScorecardShareUrl,
+} from '../../types/center';
+
+interface StudentManagerProps {
+  students: Student[];
+  records: StudentRecord[];
+  sessions?: ClassSession[];
+  groups?: ClassGroup[];
+  studentLinks?: StudentTeacherLink[];
+  registrations?: PortalRegistration[];
+  parentAlerts?: ParentAlert[];
+  teacherProfiles?: TeacherProfile[];
+  scopedTeacher?: ScopedTeacherContext | null;
+  isCenterAdmin?: boolean;
+  selectedSheetTeacherId?: string | null;
+  onSelectSheetTeacherId?: (teacherId: string) => void;
+  prefillStudentId?: string | null;
+  onClearPrefillStudent?: () => void;
+  onBackToTeacherSheets?: () => void;
+  onOpenAttendanceSheet?: (teacherId: string, gradeLevel: string) => void;
+  onOpenHonorsTab?: () => void;
+  auditActor?: AuditActorContext;
+  ownerId: string;
+}
+
+const FOCUS_SUGGESTIONS_BY_SUBJECT: Record<string, string[]> = {
+  الرياضيات: [
+    'تأسيس العمليات الجبرية والإشارات',
+    'حل المعادلات والمسائل اللفظية',
+    'قوانين الهندسة وخطوات البرهان',
+    'النسب المثلثية وتطبيقات الميل',
+  ],
+  العلوم: [
+    'ربط المفاهيم العلمية بالتطبيقات العملية',
+    'حل مسائل السرعة والكثافة والمعادلات',
+    'التوزيع الإلكتروني وخواص العناصر',
+  ],
+  'اللغة الإنجليزية': [
+    'تأسيس الأزمنة والقواعد الأساسية',
+    'بناء حصيلة المفردات وفهم القطعة',
+  ],
+  'اللغة العربية': [
+    'الإعراب وضبط قواعد النحو الأساسية',
+    'فهم النصوص والتعبير الإبداعي',
+  ],
+};
+
+const emptyStudentForm = {
+  fullName: '',
+  studentCode: '',
+  gradeLevel: GRADE_LEVELS[3] as string,
+  groupName: '',
+  studentPhone: '',
+  parentName: '',
+  parentPhone: '',
+  academicStatus: 'جيد' as AcademicStatus,
+  tuitionStatus: 'غير مدفوع' as TuitionStatus,
+  tuitionAmountDue: 0,
+  tuitionAmountPaid: 0,
+  attendanceNote: '',
+  generalNote: '',
+  sheetTeacherId: '',
+  enableDayOne: true,
+  dayOneAttendance: 'حضر' as 'حضر' | 'اعتذر' | 'غاب',
+  dayOneEngagement: 'تفاعل ممتاز' as 'تفاعل ممتاز' | 'تفاعل جيد' | 'يحتاج تشجيع',
+  dayOneFocusTopic: 'تأسيس الأساسيات وحل التدريبات المتدرجة',
+  dayOneWelcomeNote: 'بداية مبشرة، نبدأ معاً بخطة متابعة أسبوعية لضمان التفوق منذ الحصة الأولى.',
+  dayOneRecordedDate: todayIsoDate(),
+};
+
+export const StudentManager: React.FC<StudentManagerProps> = ({
+  students,
+  records,
+  sessions = [],
+  groups = [],
+  studentLinks = [],
+  registrations = [],
+  parentAlerts = [],
+  teacherProfiles = DEFAULT_TEACHER_PROFILES,
+  scopedTeacher = null,
+  isCenterAdmin = true,
+  selectedSheetTeacherId = null,
+  onSelectSheetTeacherId,
+  prefillStudentId = null,
+  onClearPrefillStudent,
+  onBackToTeacherSheets,
+  onOpenAttendanceSheet,
+  onOpenHonorsTab,
+  auditActor,
+  ownerId,
+}) => {
+  const [search, setSearch] = useState('');
+  const [activeSheetTeacherId, setActiveSheetTeacherId] = useState<string>(
+    scopedTeacher?.id || selectedSheetTeacherId || teacherProfiles[0]?.id || 'all'
+  );
+
+  useEffect(() => {
+    if (!scopedTeacher && selectedSheetTeacherId) {
+      setActiveSheetTeacherId(selectedSheetTeacherId);
+      setSelectedStudentId(null);
+    }
+  }, [selectedSheetTeacherId, scopedTeacher]);
+  const [gradeFilter, setGradeFilter] = useState<string>('الكل');
+  const [statusFilter, setStatusFilter] = useState<string>('الكل');
+  const [tuitionFilter, setTuitionFilter] = useState<string>('الكل');
+  const [showGradeCustomizer, setShowGradeCustomizer] = useState(false);
+  const [savingGrades, setSavingGrades] = useState(false);
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState(emptyStudentForm);
+  const [saving, setSaving] = useState(false);
+  const [syncingSheet, setSyncingSheet] = useState(false);
+  const [sheetNotice, setSheetNotice] = useState<string | null>(null);
+  const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
+  const [scorecardStudentId, setScorecardStudentId] = useState<string | null>(null);
+  const [dayOneCreatedBanner, setDayOneCreatedBanner] = useState<{
+    student: Student;
+    teacher: TeacherProfile | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (prefillStudentId) {
+      setGradeFilter('الكل');
+      setStatusFilter('الكل');
+      setTuitionFilter('الكل');
+      setSelectedStudentId(prefillStudentId);
+      onClearPrefillStudent?.();
+    }
+  }, [prefillStudentId, onClearPrefillStudent]);
+
+  // Quick manual record inside student dossier
+  const [quickRecordType, setQuickRecordType] = useState<RecordType>('exam_grade');
+  const [quickTitle, setQuickTitle] = useState('');
+  const [quickScore, setQuickScore] = useState('');
+  const [quickMaxScore, setQuickMaxScore] = useState('100');
+  const [quickAmount, setQuickAmount] = useState('');
+  const [quickNotes, setQuickNotes] = useState('');
+  const [savingRecord, setSavingRecord] = useState(false);
+
+  // Quick Honor inside student dossier
+  const [showHonorQuick, setShowHonorQuick] = useState(false);
+  const [honorQuickTitle, setHonorQuickTitle] = useState('');
+  const [honorQuickTier, setHonorQuickTier] = useState<HonorTier>('ماسي');
+  const [honorQuickScore, setHonorQuickScore] = useState('');
+  const [honorQuickDesc, setHonorQuickDesc] = useState('');
+  const [savingHonor, setSavingHonor] = useState(false);
+  const [honorSavedNotice, setHonorSavedNotice] = useState<string | null>(null);
+
+  const effectiveSheetTeacherId = scopedTeacher?.id || activeSheetTeacherId;
+
+  const activeSheetTeacher = useMemo(() => {
+    if (effectiveSheetTeacherId === 'all') return null;
+    return teacherProfiles.find((tp) => tp.id === effectiveSheetTeacherId) || null;
+  }, [teacherProfiles, effectiveSheetTeacherId]);
+
+  const sheetStudents = useMemo(() => {
+    if (scopedTeacher || effectiveSheetTeacherId === 'all') return students;
+    return students.filter((s) =>
+      studentBelongsToTeacher(s, effectiveSheetTeacherId, studentLinks)
+    );
+  }, [students, scopedTeacher, effectiveSheetTeacherId, studentLinks]);
+
+  const sheetCountByTeacherId = useMemo(() => {
+    const counts = new Map<string, number>();
+    teacherProfiles.forEach((tp) => {
+      counts.set(
+        tp.id,
+        students.filter((s) => studentBelongsToTeacher(s, tp.id, studentLinks)).length
+      );
+    });
+    return counts;
+  }, [teacherProfiles, students, studentLinks]);
+
+  const gradeCountInSheet = useMemo(() => {
+    const counts = new Map<string, number>();
+    GRADE_LEVELS.forEach((g) => counts.set(g, 0));
+    sheetStudents.forEach((s) => {
+      counts.set(s.gradeLevel, (counts.get(s.gradeLevel) || 0) + 1);
+    });
+    return counts;
+  }, [sheetStudents]);
+
+  const visibleGradeTabs = useMemo(() => {
+    const selectedGrades = activeSheetTeacher?.activeGrades;
+    if (!selectedGrades || selectedGrades.length === 0) {
+      return [...GRADE_LEVELS];
+    }
+    return GRADE_LEVELS.filter(
+      (g) => selectedGrades.includes(g) || (gradeCountInSheet.get(g) || 0) > 0
+    );
+  }, [activeSheetTeacher?.activeGrades, gradeCountInSheet]);
+
+  const handleToggleTeacherGrade = async (grade: string) => {
+    if (!activeSheetTeacher || effectiveSheetTeacherId === 'all') return;
+    const current =
+      activeSheetTeacher.activeGrades && activeSheetTeacher.activeGrades.length > 0
+        ? activeSheetTeacher.activeGrades
+        : [...GRADE_LEVELS];
+    const next = current.includes(grade)
+      ? current.filter((item) => item !== grade)
+      : GRADE_LEVELS.filter((item) => current.includes(item) || item === grade);
+    if (next.length === 0) return;
+
+    setSavingGrades(true);
+    const ref = doc(db, 'teacher_profiles', activeSheetTeacher.id);
+    try {
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        await updateDoc(ref, {
+          activeGrades: next,
+          updatedBy: ownerId,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          name: activeSheetTeacher.name,
+          subject: activeSheetTeacher.subject,
+          title: activeSheetTeacher.title,
+          bio: activeSheetTeacher.bio,
+          highlights: activeSheetTeacher.highlights,
+          phone: activeSheetTeacher.phone,
+          photoUrl: activeSheetTeacher.photoUrl,
+          displayOrder: activeSheetTeacher.displayOrder,
+          isVisible: activeSheetTeacher.isVisible,
+          activeGrades: next,
+          updatedBy: ownerId,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (gradeFilter !== 'الكل' && !next.includes(gradeFilter) && (gradeCountInSheet.get(gradeFilter) || 0) === 0) {
+        setGradeFilter('الكل');
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `teacher_profiles/${activeSheetTeacher.id}`);
+    } finally {
+      setSavingGrades(false);
+    }
+  };
+
+  const pendingRegistrationsForSheet = useMemo(() => {
+    return registrations.filter((reg) => {
+      if (reg.status === 'مسجل بالسنتر') return false;
+      if (scopedTeacher) {
+        return (
+          reg.teacherId === scopedTeacher.id ||
+          matchesSubjectFilter(reg.teacherName, scopedTeacher.name) ||
+          matchesSubjectFilter(reg.subjectName, scopedTeacher.subject)
+        );
+      }
+      if (effectiveSheetTeacherId === 'all') return true;
+      const resolved = resolveTeacherForRegistration(reg, teacherProfiles, null);
+      return (resolved?.id || reg.teacherId || '') === effectiveSheetTeacherId;
+    });
+  }, [registrations, scopedTeacher, effectiveSheetTeacherId, teacherProfiles]);
+
+  const handleSyncSheetRegistrations = async () => {
+    if (pendingRegistrationsForSheet.length === 0) return;
+    setSyncingSheet(true);
+    setSheetNotice(null);
+    try {
+      const res = await syncRegistrationsToTeacherSheets({
+        registrations: pendingRegistrationsForSheet,
+        existingStudents: students,
+        existingLinks: studentLinks,
+        teacherProfiles,
+        scopedTeacher,
+        isCenterAdmin,
+        ownerId,
+        auditActor,
+      });
+      if (res.syncedCount > 0) {
+        setSheetNotice(
+          `تم ترحيل ${res.syncedCount} طالب من البوابة إلى شيت ${activeSheetTeacher?.name || 'المعلم'} تلقائياً.`
+        );
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'students');
+    } finally {
+      setSyncingSheet(false);
+    }
+  };
+
+  const filteredStudents = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return sheetStudents.filter((s) => {
+      const matchGrade = gradeFilter === 'الكل' || s.gradeLevel === gradeFilter;
+      const matchQuery =
+        !q ||
+        s.fullName.toLowerCase().includes(q) ||
+        s.studentCode.toLowerCase().includes(q) ||
+        s.groupName.toLowerCase().includes(q) ||
+        (s.studentPhone || '').toLowerCase().includes(q) ||
+        (s.parentPhone || '').toLowerCase().includes(q);
+      const matchAcademic = statusFilter === 'الكل' || s.academicStatus === statusFilter;
+      const matchTuition = tuitionFilter === 'الكل' || s.tuitionStatus === tuitionFilter;
+      return matchGrade && matchQuery && matchAcademic && matchTuition;
+    });
+  }, [sheetStudents, gradeFilter, search, statusFilter, tuitionFilter]);
+
+  const currentMonthPrefix = new Date().toISOString().slice(0, 7);
+  const currentMonthArabic = new Date().toLocaleDateString('ar-EG', {
+    month: 'long',
+    year: 'numeric',
+  });
+
+  const activeGradeStudents = useMemo(() => {
+    if (gradeFilter === 'الكل') return sheetStudents;
+    return sheetStudents.filter((s) => s.gradeLevel === gradeFilter);
+  }, [sheetStudents, gradeFilter]);
+
+  const selectedStudent = useMemo(
+    () => students.find((s) => s.id === selectedStudentId) || null,
+    [students, selectedStudentId]
+  );
+
+  const selectedStudentRecords = useMemo(
+    () => records.filter((r) => r.studentId === selectedStudentId),
+    [records, selectedStudentId]
+  );
+
+  const selectedStudentSessions = useMemo(() => {
+    if (!selectedStudentId) return [];
+    const list: { session: ClassSession; entry: SessionStudentEntry }[] = [];
+    sessions.forEach((sess) => {
+      const found = sess.entries.find((e) => e.studentId === selectedStudentId);
+      if (found) list.push({ session: sess, entry: found });
+    });
+    return list;
+  }, [sessions, selectedStudentId]);
+
+  const metricsByStudentId = useMemo(() => {
+    const map = new Map<string, StudentPerformanceMetrics>();
+    students.forEach((s) => {
+      map.set(s.id, computeStudentMetrics(s.id, sessions, records));
+    });
+    return map;
+  }, [students, sessions, records]);
+
+  const gradeMonthlyAnalytics = useMemo(() => {
+    const ids = new Set(activeGradeStudents.map((s) => s.id));
+    const totalPaid = activeGradeStudents.reduce(
+      (acc, s) => acc + (Number(s.tuitionAmountPaid) || 0),
+      0
+    );
+    const totalRemaining = activeGradeStudents.reduce(
+      (acc, s) =>
+        acc + Math.max(0, (Number(s.tuitionAmountDue) || 0) - (Number(s.tuitionAmountPaid) || 0)),
+      0
+    );
+    const monthlyCollected = records
+      .filter(
+        (r) =>
+          r.recordType === 'tuition_payment' &&
+          (r.dateLabel || '').startsWith(currentMonthPrefix) &&
+          ids.has(r.studentId)
+      )
+      .reduce((acc, r) => acc + (Number(r.amount) || 0), 0);
+
+    const attList: number[] = [];
+    const examList: number[] = [];
+    activeGradeStudents.forEach((s) => {
+      const m = metricsByStudentId.get(s.id);
+      if (m?.attendancePercent !== null && m?.attendancePercent !== undefined) {
+        attList.push(m.attendancePercent);
+      }
+      if (m?.examAvgPercent !== null && m?.examAvgPercent !== undefined) {
+        examList.push(m.examAvgPercent);
+      }
+    });
+
+    const avgAttendance =
+      attList.length > 0 ? Math.round(attList.reduce((a, b) => a + b, 0) / attList.length) : null;
+    const avgExam =
+      examList.length > 0
+        ? Math.round(examList.reduce((a, b) => a + b, 0) / examList.length)
+        : null;
+
+    return {
+      studentCount: activeGradeStudents.length,
+      monthlyCollected,
+      totalPaid,
+      totalRemaining,
+      avgAttendance,
+      avgExam,
+    };
+  }, [activeGradeStudents, records, currentMonthPrefix, metricsByStudentId]);
+
+  const selectedMetrics = useMemo(() => {
+    if (!selectedStudentId) return null;
+    return metricsByStudentId.get(selectedStudentId) || null;
+  }, [selectedStudentId, metricsByStudentId]);
+
+  const quickLivePct = useMemo(() => {
+    if (quickRecordType !== 'exam_grade' || quickScore === '') return null;
+    return calcExamPercentage(Number(quickScore), Number(quickMaxScore));
+  }, [quickRecordType, quickScore, quickMaxScore]);
+
+  const openAdd = () => {
+    setEditingId(null);
+    setDayOneCreatedBanner(null);
+    const defaultTeacherId =
+      scopedTeacher?.id ||
+      (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : teacherProfiles[0]?.id || '');
+    const defaultTeacher = teacherProfiles.find((t) => t.id === defaultTeacherId);
+    const subjectChips = defaultTeacher?.subject
+      ? FOCUS_SUGGESTIONS_BY_SUBJECT[defaultTeacher.subject] || []
+      : [];
+    setForm({
+      ...emptyStudentForm,
+      studentCode: getNextSequentialStudentCode(students),
+      gradeLevel: gradeFilter !== 'الكل' ? gradeFilter : visibleGradeTabs[0] || GRADE_LEVELS[3],
+      groupName: defaultTeacher ? `مادة ${defaultTeacher.subject}` : '',
+      sheetTeacherId: defaultTeacherId,
+      enableDayOne: true,
+      dayOneAttendance: 'حضر',
+      dayOneEngagement: 'تفاعل ممتاز',
+      dayOneFocusTopic:
+        subjectChips[0] || 'تأسيس الأساسيات وحل التدريبات المتدرجة',
+      dayOneWelcomeNote:
+        'بداية مبشرة، نبدأ معاً بخطة متابعة أسبوعية لضمان التفوق منذ الحصة الأولى.',
+      dayOneRecordedDate: todayIsoDate(),
+    });
+    setShowForm(true);
+  };
+
+  const openEdit = (student: Student) => {
+    setEditingId(student.id);
+    setForm({
+      fullName: student.fullName,
+      studentCode: student.studentCode,
+      gradeLevel: student.gradeLevel,
+      groupName: student.groupName,
+      studentPhone: student.studentPhone || '',
+      parentName: student.parentName || '',
+      parentPhone: student.parentPhone || '',
+      academicStatus: student.academicStatus,
+      tuitionStatus: student.tuitionStatus,
+      tuitionAmountDue: student.tuitionAmountDue,
+      tuitionAmountPaid: student.tuitionAmountPaid,
+      attendanceNote: student.attendanceNote || '',
+      generalNote: student.generalNote || '',
+      sheetTeacherId: student.teacherId || scopedTeacher?.id || teacherProfiles[0]?.id || '',
+      enableDayOne: Boolean(student.dayOneFocusTopic),
+      dayOneAttendance:
+        student.dayOneAttendance === 'اعتذر' || student.dayOneAttendance === 'غاب'
+          ? student.dayOneAttendance
+          : 'حضر',
+      dayOneEngagement:
+        student.dayOneEngagement === 'تفاعل جيد' || student.dayOneEngagement === 'يحتاج تشجيع'
+          ? student.dayOneEngagement
+          : 'تفاعل ممتاز',
+      dayOneFocusTopic:
+        student.dayOneFocusTopic || 'تأسيس الأساسيات وحل التدريبات المتدرجة',
+      dayOneWelcomeNote: student.dayOneWelcomeNote || '',
+      dayOneRecordedDate: student.dayOneRecordedDate || todayIsoDate(),
+    });
+    setShowForm(true);
+  };
+
+  const availableGroups = useMemo(() => {
+    const tid = scopedTeacher?.id || (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : '');
+    if (!tid) return groups;
+    return groups.filter((g) => g.teacherId === tid);
+  }, [groups, scopedTeacher, effectiveSheetTeacherId]);
+
+  const handleSaveStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!form.fullName.trim() || !form.studentCode.trim() || !form.gradeLevel.trim() || !form.groupName.trim()) {
+      return;
+    }
+    setSaving(true);
+    const id = editingId || createDocId('std');
+    const path = `students/${id}`;
+    const resolvedTeacherId = (
+      scopedTeacher?.id ||
+      form.sheetTeacherId ||
+      (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : '') ||
+      teacherProfiles[0]?.id ||
+      ''
+    ).slice(0, 128);
+    const matchedTeacher = teacherProfiles.find((t) => t.id === resolvedTeacherId);
+    const matchedGroup = availableGroups.find((g) => g.title === form.groupName.trim());
+
+    try {
+      const dayOneActive = form.enableDayOne && form.dayOneFocusTopic.trim().length > 0;
+      const dayOneFields = dayOneActive
+        ? {
+            dayOneAttendance: form.dayOneAttendance,
+            dayOneEngagement: form.dayOneEngagement,
+            dayOneFocusTopic: form.dayOneFocusTopic.trim().slice(0, 200),
+            dayOneWelcomeNote: form.dayOneWelcomeNote.trim().slice(0, 400),
+            dayOneRecordedDate: (form.dayOneRecordedDate || todayIsoDate()).slice(0, 40),
+          }
+        : {
+            dayOneAttendance: '',
+            dayOneEngagement: '',
+            dayOneFocusTopic: '',
+            dayOneWelcomeNote: '',
+            dayOneRecordedDate: '',
+          };
+
+      const payload: Record<string, unknown> = {
+        fullName: form.fullName.trim().slice(0, FIELD_LIMITS.fullNameMax),
+        studentCode: form.studentCode.trim().slice(0, FIELD_LIMITS.studentCodeMax),
+        gradeLevel: form.gradeLevel.trim().slice(0, FIELD_LIMITS.gradeLevelMax),
+        groupName: form.groupName.trim().slice(0, FIELD_LIMITS.groupNameMax),
+        studentPhone: form.studentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
+        parentName: form.parentName.trim().slice(0, FIELD_LIMITS.parentNameMax),
+        parentPhone: form.parentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
+        academicStatus: form.academicStatus,
+        tuitionStatus: form.tuitionStatus,
+        tuitionAmountDue: Math.max(0, Number(form.tuitionAmountDue) || 0),
+        tuitionAmountPaid: Math.max(0, Number(form.tuitionAmountPaid) || 0),
+        attendanceNote: form.attendanceNote.trim().slice(0, FIELD_LIMITS.attendanceNoteMax),
+        generalNote: form.generalNote.trim().slice(0, FIELD_LIMITS.generalNoteMax),
+        ...dayOneFields,
+        ...(matchedGroup ? { primaryGroupId: matchedGroup.id } : {}),
+        updatedAt: serverTimestamp(),
+      };
+
+      if (editingId) {
+        const { ...updateFields } = payload;
+        await updateDoc(doc(db, 'students', editingId), updateFields);
+        await recordAuditLog(auditActor, {
+          action: 'student_update',
+          targetType: 'student',
+          targetId: editingId,
+          targetName: form.fullName.trim(),
+          teacherId: resolvedTeacherId,
+          summary: `تحديث بيانات الطالب ${form.fullName.trim()}`,
+        });
+        const existingStudent = students.find((s) => s.id === editingId);
+        if (existingStudent) {
+          const updatedStudent: Student = {
+            ...existingStudent,
+            fullName: String(payload.fullName),
+            studentCode: String(payload.studentCode),
+            gradeLevel: String(payload.gradeLevel),
+            groupName: String(payload.groupName),
+            academicStatus: form.academicStatus,
+            tuitionStatus: form.tuitionStatus,
+            tuitionAmountDue: Number(payload.tuitionAmountDue),
+            tuitionAmountPaid: Number(payload.tuitionAmountPaid),
+            attendanceNote: String(payload.attendanceNote),
+            generalNote: String(payload.generalNote),
+            dayOneAttendance: dayOneActive ? form.dayOneAttendance : undefined,
+            dayOneEngagement: dayOneActive ? form.dayOneEngagement : undefined,
+            dayOneFocusTopic: dayOneActive ? dayOneFields.dayOneFocusTopic : undefined,
+            dayOneWelcomeNote: dayOneActive ? dayOneFields.dayOneWelcomeNote : undefined,
+            dayOneRecordedDate: dayOneActive ? dayOneFields.dayOneRecordedDate : undefined,
+          };
+          void syncStudentsProgressToCards({
+            targetStudentIds: [editingId],
+            students: [...students.filter((s) => s.id !== editingId), updatedStudent],
+            sessions,
+            records,
+            parentAlerts,
+            registrations,
+          });
+        }
+      } else {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'students', id), {
+          ...payload,
+          teacherId: resolvedTeacherId,
+          assignedTeacherIds: resolvedTeacherId ? [resolvedTeacherId] : [],
+          ownerId,
+          createdAt: serverTimestamp(),
+        });
+        if (resolvedTeacherId) {
+          const linkId = `${id}__${resolvedTeacherId}`.slice(0, 128);
+          batch.set(doc(db, 'student_teacher', linkId), {
+            studentId: id,
+            studentName: form.fullName.trim().slice(0, FIELD_LIMITS.fullNameMax),
+            teacherId: resolvedTeacherId,
+            teacherName: (matchedTeacher?.name || scopedTeacher?.name || 'معلم السنتر').slice(0, 120),
+            subject: (matchedTeacher?.subject || scopedTeacher?.subject || '').slice(0, 100),
+            groupId: matchedGroup?.id || '',
+            groupName: form.groupName.trim().slice(0, FIELD_LIMITS.groupNameMax),
+            status: 'نشط',
+            assignedBy: ownerId,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        let createdDayOneAlert: ParentAlert | null = null;
+        if (dayOneActive) {
+          const alertId = `palert_d1_${id}`.slice(0, 128);
+          const alertTitle = `بصمة الحصة الأولى: ${form.fullName.trim()}`.slice(
+            0,
+            FIELD_LIMITS.titleMax
+          );
+          const alertMsg = [
+            `أهلاً بولي أمر الطالب ${form.fullName.trim()} (كود #${form.studentCode.trim()}) مع ${matchedTeacher?.name || scopedTeacher?.name || 'المعلم'}.`,
+            `تفاعل الحصة الأولى: ${dayOneFields.dayOneEngagement} (${dayOneFields.dayOneAttendance}).`,
+            `أول نقطة تركيز وتحسين: ${dayOneFields.dayOneFocusTopic}.`,
+            dayOneFields.dayOneWelcomeNote ? `ملاحظة المعلم: ${dayOneFields.dayOneWelcomeNote}` : '',
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .slice(0, 1200);
+
+          batch.set(doc(db, 'parent_alerts', alertId), {
+            studentId: id,
+            studentName: form.fullName.trim().slice(0, FIELD_LIMITS.fullNameMax),
+            parentPhone: form.parentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
+            title: alertTitle,
+            message: alertMsg,
+            priority: 'عادي',
+            status: 'جديد',
+            teacherId: resolvedTeacherId,
+            ownerId,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          createdDayOneAlert = {
+            id: alertId,
+            studentId: id,
+            studentName: form.fullName.trim(),
+            parentPhone: form.parentPhone.trim(),
+            title: alertTitle,
+            message: alertMsg,
+            priority: 'عادي',
+            status: 'جديد',
+            teacherId: resolvedTeacherId,
+            ownerId,
+          };
+        }
+
+        attachAuditToBatch(batch, auditActor, {
+          action: 'student_create',
+          targetType: 'student',
+          targetId: id,
+          targetName: form.fullName.trim(),
+          teacherId: resolvedTeacherId,
+          summary: `إضافة الطالب ${form.fullName.trim()} (${form.gradeLevel.trim()}) إلى شيت ${matchedTeacher?.name || 'المعلم'}`,
+        });
+        await batch.commit();
+
+        const createdStudentObj: Student = {
+          id,
+          fullName: String(payload.fullName),
+          studentCode: String(payload.studentCode),
+          gradeLevel: String(payload.gradeLevel),
+          groupName: String(payload.groupName),
+          studentPhone: String(payload.studentPhone),
+          parentName: String(payload.parentName),
+          parentPhone: String(payload.parentPhone),
+          academicStatus: form.academicStatus,
+          tuitionStatus: form.tuitionStatus,
+          tuitionAmountDue: Number(payload.tuitionAmountDue),
+          tuitionAmountPaid: Number(payload.tuitionAmountPaid),
+          attendanceNote: String(payload.attendanceNote),
+          generalNote: String(payload.generalNote),
+          dayOneAttendance: dayOneActive ? form.dayOneAttendance : undefined,
+          dayOneEngagement: dayOneActive ? form.dayOneEngagement : undefined,
+          dayOneFocusTopic: dayOneActive ? dayOneFields.dayOneFocusTopic : undefined,
+          dayOneWelcomeNote: dayOneActive ? dayOneFields.dayOneWelcomeNote : undefined,
+          dayOneRecordedDate: dayOneActive ? dayOneFields.dayOneRecordedDate : undefined,
+          teacherId: resolvedTeacherId,
+          assignedTeacherIds: resolvedTeacherId ? [resolvedTeacherId] : [],
+          primaryGroupId: matchedGroup?.id,
+          ownerId,
+        };
+
+        void syncStudentsProgressToCards({
+          targetStudentIds: [id],
+          students: [createdStudentObj, ...students],
+          sessions,
+          records,
+          parentAlerts: createdDayOneAlert ? [createdDayOneAlert, ...parentAlerts] : parentAlerts,
+          registrations,
+        });
+
+        setSelectedStudentId(id);
+        if (dayOneActive) {
+          setDayOneCreatedBanner({
+            student: createdStudentObj,
+            teacher: matchedTeacher || null,
+          });
+        }
+      }
+      setShowForm(false);
+      setEditingId(null);
+    } catch (err) {
+      handleFirestoreError(err, editingId ? OperationType.UPDATE : OperationType.CREATE, path);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteStudent = async (student: Student) => {
+    const path = `students/${student.id}`;
+    try {
+      await deleteDoc(doc(db, 'students', student.id));
+      await recordAuditLog(auditActor, {
+        action: 'student_delete',
+        targetType: 'student',
+        targetId: student.id,
+        targetName: student.fullName,
+        teacherId: scopedTeacher?.id || student.teacherId || '',
+        summary: `حذف ملف الطالب ${student.fullName}`,
+      });
+      if (selectedStudentId === student.id) {
+        setSelectedStudentId(null);
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleAddQuickRecord = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedStudent || !quickTitle.trim()) return;
+    setSavingRecord(true);
+    const recId = createDocId('rec');
+    const path = `student_records/${recId}`;
+    const resolvedTeacherId = (
+      scopedTeacher?.id ||
+      selectedStudent.teacherId ||
+      ''
+    ).slice(0, 128);
+    try {
+      const payload: Record<string, unknown> = {
+        studentId: selectedStudent.id,
+        studentName: selectedStudent.fullName.slice(0, FIELD_LIMITS.fullNameMax),
+        recordType: quickRecordType,
+        title: quickTitle.trim().slice(0, FIELD_LIMITS.recordTitleMax),
+        dateLabel: todayIsoDate(),
+        notes: quickNotes.trim().slice(0, FIELD_LIMITS.notesMax),
+        teacherId: resolvedTeacherId,
+        ownerId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (quickRecordType === 'exam_grade') {
+        payload.score = Math.max(0, Number(quickScore) || 0);
+        payload.maxScore = Math.max(1, Number(quickMaxScore) || 100);
+        payload.statusLabel = `${payload.score} / ${payload.maxScore}`;
+      } else if (quickRecordType === 'tuition_payment') {
+        const paidAmt = Math.max(0, Number(quickAmount) || 0);
+        payload.amount = paidAmt;
+        payload.statusLabel = `${paidAmt} ج.م`;
+      }
+
+      await setDoc(doc(db, 'student_records', recId), payload);
+
+      if (quickRecordType === 'tuition_payment') {
+        const added = Math.max(0, Number(quickAmount) || 0);
+        const newPaid = (selectedStudent.tuitionAmountPaid || 0) + added;
+        const due = selectedStudent.tuitionAmountDue || 0;
+        const nextStatus: TuitionStatus =
+          due > 0 && newPaid >= due ? 'مدفوع' : newPaid > 0 ? 'جزئي' : 'غير مدفوع';
+        await updateDoc(doc(db, 'students', selectedStudent.id), {
+          tuitionAmountPaid: newPaid,
+          tuitionStatus: nextStatus,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await recordAuditLog(auditActor, {
+        action: 'grade_or_tuition_record',
+        targetType: 'student_record',
+        targetId: recId,
+        targetName: selectedStudent.fullName,
+        teacherId: resolvedTeacherId,
+        summary: `${RECORD_TYPE_LABELS[quickRecordType]}: ${quickTitle.trim()} للطالب ${selectedStudent.fullName}`,
+      });
+
+      const savedRecObj: StudentRecord = {
+        id: recId,
+        studentId: selectedStudent.id,
+        studentName: selectedStudent.fullName.slice(0, FIELD_LIMITS.fullNameMax),
+        recordType: quickRecordType,
+        title: quickTitle.trim().slice(0, FIELD_LIMITS.recordTitleMax),
+        score: quickRecordType === 'exam_grade' ? Math.max(0, Number(quickScore) || 0) : undefined,
+        maxScore: quickRecordType === 'exam_grade' ? Math.max(1, Number(quickMaxScore) || 100) : undefined,
+        statusLabel: typeof payload.statusLabel === 'string' ? payload.statusLabel : undefined,
+        dateLabel: todayIsoDate(),
+        notes: quickNotes.trim().slice(0, FIELD_LIMITS.notesMax),
+        teacherId: resolvedTeacherId,
+        ownerId,
+      };
+      void syncStudentsProgressToCards({
+        targetStudentIds: [selectedStudent.id],
+        students,
+        sessions,
+        records: [savedRecObj, ...records],
+        parentAlerts,
+        registrations,
+      });
+
+      void isCenterAdmin;
+
+      setQuickTitle('');
+      setQuickScore('');
+      setQuickAmount('');
+      setQuickNotes('');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    } finally {
+      setSavingRecord(false);
+    }
+  };
+
+  const openQuickHonorForm = () => {
+    if (!selectedStudent) return;
+    setHonorSavedNotice(null);
+    setHonorQuickTitle(
+      scopedTeacher ? `التميز في ${scopedTeacher.subject}` : 'طالب متميز بلوحة الشرف'
+    );
+    setHonorQuickTier('ماسي');
+    setHonorQuickScore(
+      selectedMetrics?.overallLevelPercent !== null &&
+        selectedMetrics?.overallLevelPercent !== undefined
+        ? String(selectedMetrics.overallLevelPercent)
+        : ''
+    );
+    setHonorQuickDesc('');
+    setShowHonorQuick(true);
+  };
+
+  const handleCreateQuickHonor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedStudent || !honorQuickTitle.trim()) return;
+    setSavingHonor(true);
+    setHonorSavedNotice(null);
+    const id = createDocId('hon');
+    const path = `honors/${id}`;
+    const resolvedTeacherId = (
+      scopedTeacher?.id ||
+      selectedStudent.teacherId ||
+      (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : '') ||
+      ''
+    ).slice(0, 128);
+
+    try {
+      const payload: Record<string, unknown> = {
+        honoreeName: selectedStudent.fullName.trim().slice(0, FIELD_LIMITS.fullNameMax),
+        gradeLevel: selectedStudent.gradeLevel.trim().slice(0, FIELD_LIMITS.gradeLevelMax),
+        title: honorQuickTitle.trim().slice(0, FIELD_LIMITS.titleMax),
+        tier: honorQuickTier,
+        description: honorQuickDesc.trim().slice(0, 600),
+        dateLabel: todayIsoDate().slice(0, FIELD_LIMITS.dateLabelMax),
+        isPublished: true,
+        teacherId: resolvedTeacherId,
+        ownerId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (honorQuickScore.trim() !== '') {
+        payload.scorePercent = Math.min(100, Math.max(0, Number(honorQuickScore) || 0));
+      }
+
+      await setDoc(doc(db, 'honors', id), payload);
+      await recordAuditLog(auditActor, {
+        action: 'student_update',
+        targetType: 'honor',
+        targetId: id,
+        targetName: selectedStudent.fullName,
+        teacherId: resolvedTeacherId,
+        summary: `تكريم الطالب ${selectedStudent.fullName} (${honorQuickTitle.trim()})`,
+      });
+      setShowHonorQuick(false);
+      setHonorSavedNotice(`تمت إضافة «${selectedStudent.fullName}» إلى تكريماتك المنشورة.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    } finally {
+      setSavingHonor(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Primary Actions */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          {!scopedTeacher && onBackToTeacherSheets && (
+            <button
+              type="button"
+              onClick={onBackToTeacherSheets}
+              className="text-xs font-semibold text-[#8A641E] hover:underline mb-1.5 inline-block cursor-pointer"
+            >
+              ← العودة إلى شيتات المعلمين
+            </button>
+          )}
+          <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
+            {scopedTeacher
+              ? `شيت طلاب ${scopedTeacher.name} (${scopedTeacher.subject})`
+              : activeSheetTeacher
+              ? `شيت ${activeSheetTeacher.name} (${activeSheetTeacher.subject})`
+              : 'شيتات المعلمين وإدارة الطلاب'}
+          </h2>
+          <p className="text-sm text-[#4A5568]">
+            كل طالب يسجل مع معلم محدد ينزل تلقائياً في شيت المعلم الخاص به، مقسماً حسب الصف الدراسي.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onOpenAttendanceSheet && (
+            <button
+              type="button"
+              onClick={() =>
+                onOpenAttendanceSheet(
+                  scopedTeacher?.id ||
+                    (effectiveSheetTeacherId !== 'all'
+                      ? effectiveSheetTeacherId
+                      : teacherProfiles[0]?.id || ''),
+                  gradeFilter !== 'الكل' ? gradeFilter : visibleGradeTabs[0] || GRADE_LEVELS[3]
+                )
+              }
+              className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:opacity-95 transition-opacity cursor-pointer whitespace-nowrap"
+            >
+              <ClipboardCheck className="w-4 h-4 text-[#F5D08A]" />
+              <span>
+                فتح شيت الغياب ({gradeFilter !== 'الكل' ? gradeFilter : 'حسب الصف'})
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openAdd}
+            className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0F1E2E] text-white text-sm font-semibold rounded-lg hover:bg-[#1A2F45] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <UserPlus className="w-4 h-4" />
+            <span>إضافة طالب للشيت</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Dedicated Teacher Sheets Strip + Grade Filter Tabs */}
+      <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 space-y-3">
+        {!scopedTeacher && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[#8A641E] inline-flex items-center gap-1.5">
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>اختر شيت المعلم ({teacherProfiles.length} شيتات معلمين)</span>
+              </span>
+              <span className="text-[11px] text-[#64748B] tabular-nums">
+                الإجمالي بالسنتر: {students.length} طالب
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {teacherProfiles.map((tp) => {
+                const isSelectedSheet = effectiveSheetTeacherId === tp.id;
+                const sheetTotal = sheetCountByTeacherId.get(tp.id) || 0;
+                return (
+                  <button
+                    key={tp.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveSheetTeacherId(tp.id);
+                      onSelectSheetTeacherId?.(tp.id);
+                      setSelectedStudentId(null);
+                    }}
+                    className={`px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      isSelectedSheet
+                        ? 'bg-[#0B3B32] text-white border-[#0B3B32]'
+                        : 'bg-[#FAF8F5] text-[#0F1E2E] border-[#D8D1C4] hover:border-[#0B3B32]'
+                    }`}
+                  >
+                    <span>شيت {tp.name}</span>
+                    <span
+                      className={`mr-1.5 font-normal ${
+                        isSelectedSheet ? 'text-[#F5D08A]' : 'text-[#8A641E]'
+                      }`}
+                    >
+                      · {tp.subject}
+                    </span>
+                    <span
+                      className={`mr-1.5 font-mono tabular-nums ${
+                        isSelectedSheet ? 'text-white/90' : 'text-[#64748B]'
+                      }`}
+                    >
+                      ({sheetTotal})
+                    </span>
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveSheetTeacherId('all');
+                  setSelectedStudentId(null);
+                }}
+                className={`px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  effectiveSheetTeacherId === 'all'
+                    ? 'bg-[#0F1E2E] text-white border-[#0F1E2E]'
+                    : 'bg-white text-[#4A5568] border-[#D8D1C4] hover:bg-[#FAF8F5]'
+                }`}
+              >
+                كل الشيتات معاً ({students.length})
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Grade Level Filter Tabs inside Active Sheet + Grade Customizer */}
+        <div
+          className={`space-y-3 ${
+            !scopedTeacher ? 'pt-3 border-t border-[#E5E0D5]' : ''
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-[#4A5568] ml-1.5">الصف الدراسي:</span>
+              <button
+                type="button"
+                onClick={() => setGradeFilter('الكل')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                  gradeFilter === 'الكل'
+                    ? 'bg-[#0F1E2E] text-white'
+                    : 'bg-[#FAF8F5] text-[#4A5568] border border-[#E5E0D5] hover:border-[#0F1E2E]'
+                }`}
+              >
+                كل الصفوف ({sheetStudents.length})
+              </button>
+              {visibleGradeTabs.map((g) => {
+                const count = gradeCountInSheet.get(g) || 0;
+                const active = gradeFilter === g;
+                return (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setGradeFilter(g)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-[#9E7221] text-white'
+                        : 'bg-[#FAF8F5] text-[#334155] border border-[#E5E0D5] hover:border-[#9E7221]'
+                    }`}
+                  >
+                    {g} <span className="font-mono tabular-nums opacity-85">({count})</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeSheetTeacher && (
+              <button
+                type="button"
+                onClick={() => setShowGradeCustomizer((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] hover:border-[#0B3B32] text-[#0F1E2E] text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#8A641E]" />
+                <span>تخصيص صفوفي (ابتدائي / إعدادي / ثانوي)</span>
+              </button>
+            )}
+          </div>
+
+          {showGradeCustomizer && activeSheetTeacher && (
+            <div className="p-3.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[#0F1E2E]">
+                  حدد الصفوف الدراسية التي تدرّسها لتظهر كأزرار سريعة في شيتك:
+                </p>
+                {savingGrades && <span className="text-[11px] text-[#8A641E]">جاري الحفظ...</span>}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {GRADE_LEVELS.map((g) => {
+                  const selectedSet =
+                    activeSheetTeacher.activeGrades && activeSheetTeacher.activeGrades.length > 0
+                      ? activeSheetTeacher.activeGrades
+                      : [...GRADE_LEVELS];
+                  const isChecked = selectedSet.includes(g);
+                  return (
+                    <label
+                      key={g}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                        isChecked
+                          ? 'bg-white border-[#0B3B32] text-[#0B3B32]'
+                          : 'bg-[#F3F0EA] border-[#E5E0D5] text-[#64748B]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        disabled={savingGrades}
+                        onChange={() => void handleToggleTeacherGrade(g)}
+                        className="accent-[#0B3B32] w-3.5 h-3.5"
+                      />
+                      <span>{g}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Monthly & Grade Financial + Performance Analytics Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl divide-y lg:divide-y-0 lg:divide-x lg:divide-x-reverse divide-[#E5E0D5]">
+            <div className="p-3.5">
+              <p className="text-[11px] text-[#64748B]">
+                طلاب {gradeFilter === 'الكل' ? 'الشيت الكلي' : gradeFilter}
+              </p>
+              <p className="font-display text-xl font-bold text-[#0F1E2E] tabular-nums mt-0.5">
+                {gradeMonthlyAnalytics.studentCount}
+              </p>
+            </div>
+            <div className="p-3.5">
+              <p className="text-[11px] text-[#64748B]">مصاريف {currentMonthArabic}</p>
+              <p className="font-mono text-lg font-bold text-[#0D6E52] tabular-nums mt-0.5">
+                {gradeMonthlyAnalytics.monthlyCollected.toLocaleString('en-US')} ج.م
+              </p>
+            </div>
+            <div className="p-3.5">
+              <p className="text-[11px] text-[#64748B]">إجمالي المحصل / المتبقي</p>
+              <p className="font-mono text-sm font-bold text-[#0F1E2E] tabular-nums mt-0.5">
+                {gradeMonthlyAnalytics.totalPaid.toLocaleString('en-US')} ج.م
+              </p>
+              <p className="text-[11px] font-mono font-semibold text-[#B91C1C] tabular-nums">
+                متبقي: {gradeMonthlyAnalytics.totalRemaining.toLocaleString('en-US')} ج.م
+              </p>
+            </div>
+            <div className="p-3.5">
+              <p className="text-[11px] text-[#64748B]">نسبة الحضور بالصف</p>
+              <p className="font-mono text-xl font-bold text-[#0B3B32] tabular-nums mt-0.5">
+                {gradeMonthlyAnalytics.avgAttendance !== null
+                  ? `${gradeMonthlyAnalytics.avgAttendance}%`
+                  : '—'}
+              </p>
+            </div>
+            <div className="p-3.5">
+              <p className="text-[11px] text-[#64748B]">متوسط الامتحانات</p>
+              <p className="font-mono text-xl font-bold text-[#8A641E] tabular-nums mt-0.5">
+                {gradeMonthlyAnalytics.avgExam !== null ? `${gradeMonthlyAnalytics.avgExam}%` : '—'}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Pending Portal Registrations Bar for This Sheet */}
+      {pendingRegistrationsForSheet.length > 0 && (
+        <div className="p-3.5 rounded-xl bg-[#FAF5EB] border border-[#9E7221]/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs text-[#0F1E2E]">
+            <strong className="text-[#8A641E]">
+              يوجد {pendingRegistrationsForSheet.length} تسجيل جديد عبر البوابة
+            </strong>{' '}
+            <span>
+              {activeSheetTeacher
+                ? `خاص بشيت ${activeSheetTeacher.name} بانتظار الترحيل.`
+                : 'بانتظار الترحيل لشيتات المعلمين.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={syncingSheet}
+            onClick={handleSyncSheetRegistrations}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0F1E2E] text-white text-xs font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingSheet ? 'animate-spin' : ''}`} />
+            <span>{syncingSheet ? 'جاري الترحيل...' : 'ترحيل إلى الشيت الآن'}</span>
+          </button>
+        </div>
+      )}
+
+      {sheetNotice && (
+        <div className="p-3 rounded-xl bg-[#ECFDF5] border border-[#10B981]/30 flex items-center justify-between gap-3 text-xs text-[#065F46]">
+          <span className="font-semibold">{sheetNotice}</span>
+          <button type="button" onClick={() => setSheetNotice(null)} className="cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Post-Save Day-1 Competitive Edge Ready Banner */}
+      {dayOneCreatedBanner && (
+        <div className="bg-[#ECFDF5] border border-[#0D6E52]/35 rounded-2xl p-5 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#0B3B32] text-[#F5D08A] flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-bold text-[#0F1E2E]">
+                  تم حفظ الطالب وإعداد بطاقة الترحيب وبصمة الحصة الأولى — {dayOneCreatedBanner.student.fullName} (#{dayOneCreatedBanner.student.studentCode})
+                </h3>
+                <p className="text-xs text-[#065F46] mt-0.5">
+                  أول نقطة تركيز: {dayOneCreatedBanner.student.dayOneFocusTopic} · التفاعل المبدئي: {dayOneCreatedBanner.student.dayOneEngagement}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDayOneCreatedBanner(null)}
+              className="p-1 text-[#065F46] hover:opacity-75 cursor-pointer"
+              aria-label="إغلاق"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            {(() => {
+              const adapted = adaptFirestoreStudentToScorecard({
+                student: dayOneCreatedBanner.student,
+                teacher: dayOneCreatedBanner.teacher,
+                teacherProfiles,
+                sessions,
+                records,
+              });
+              const shareUrl = buildScorecardShareUrl(
+                adapted.student.id,
+                adapted.term,
+                adapted.monthLabel
+              );
+              const waText = buildDayOneWelcomeWhatsAppText(
+                adapted.student,
+                adapted.teacher,
+                shareUrl
+              );
+              const waHref = buildCenterWhatsAppLink(
+                dayOneCreatedBanner.student.parentPhone || '',
+                waText
+              );
+              return (
+                <a
+                  href={waHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0D6E52] text-white text-xs font-bold rounded-lg hover:bg-[#0B5942]"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  <span>إرسال رسالة اليوم الأول عبر واتساب</span>
+                </a>
+              );
+            })()}
+            <button
+              type="button"
+              onClick={() => setScorecardStudentId(dayOneCreatedBanner.student.id)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0F1E2E] text-white text-xs font-bold rounded-lg hover:bg-[#1A2F45] cursor-pointer"
+            >
+              <BarChart3 className="w-4 h-4 text-[#F5D08A]" />
+              <span>عرض التقرير الرقمي الشهري</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Student Form Panel */}
+      {showForm && (
+        <form
+          onSubmit={handleSaveStudent}
+          className="bg-white border border-[#9E7221]/50 rounded-xl p-6 space-y-5"
+        >
+          <div className="flex items-center justify-between border-b border-[#E5E0D5] pb-4">
+            <h3 className="font-display text-lg font-bold text-[#0F1E2E]">
+              {editingId ? 'تعديل بيانات الطالب' : 'تسجيل طالب جديد في شيت المعلم'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowForm(false)}
+              className="p-1.5 text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+              aria-label="إغلاق"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {!scopedTeacher && !editingId && (
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                  شيت المعلم المخصص *
+                </label>
+                <select
+                  value={form.sheetTeacherId}
+                  onChange={(e) => {
+                    const tid = e.target.value;
+                    const t = teacherProfiles.find((tp) => tp.id === tid);
+                    setForm({
+                      ...form,
+                      sheetTeacherId: tid,
+                      groupName: form.groupName || (t ? `مادة ${t.subject}` : ''),
+                    });
+                  }}
+                  className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-semibold"
+                >
+                  {teacherProfiles.map((tp) => (
+                    <option key={tp.id} value={tp.id}>
+                      {tp.name} ({tp.subject})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                اسم الطالب رباعي *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={FIELD_LIMITS.fullNameMax}
+                value={form.fullName}
+                onChange={(e) => setForm({ ...form, fullName: e.target.value })}
+                placeholder="مثال: أحمد محمد محمود"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                كود الطالب الرقمي (&gt; 100) *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={FIELD_LIMITS.studentCodeMax}
+                value={form.studentCode}
+                onChange={(e) => setForm({ ...form, studentCode: e.target.value })}
+                placeholder="101"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                الصف الدراسي *
+              </label>
+              <select
+                required
+                value={form.gradeLevel}
+                onChange={(e) => setForm({ ...form, gradeLevel: e.target.value })}
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              >
+                {!GRADE_LEVELS.includes(form.gradeLevel as (typeof GRADE_LEVELS)[number]) &&
+                  form.gradeLevel && (
+                    <option value={form.gradeLevel}>{form.gradeLevel}</option>
+                  )}
+                {GRADE_LEVELS.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                المجموعة *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={FIELD_LIMITS.groupNameMax}
+                value={form.groupName}
+                onChange={(e) => setForm({ ...form, groupName: e.target.value })}
+                placeholder="مجموعة السبت والثلاثاء"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                رقم تليفون الطالب
+              </label>
+              <input
+                type="tel"
+                maxLength={FIELD_LIMITS.parentPhoneMax}
+                value={form.studentPhone}
+                onChange={(e) => setForm({ ...form, studentPhone: e.target.value })}
+                placeholder="010xxxxxxxx"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                اسم ولي الأمر
+              </label>
+              <input
+                type="text"
+                maxLength={FIELD_LIMITS.parentNameMax}
+                value={form.parentName}
+                onChange={(e) => setForm({ ...form, parentName: e.target.value })}
+                placeholder="اسم ولي الأمر"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                هاتف ولي الأمر (للواتساب)
+              </label>
+              <input
+                type="tel"
+                maxLength={FIELD_LIMITS.parentPhoneMax}
+                value={form.parentPhone}
+                onChange={(e) => setForm({ ...form, parentPhone: e.target.value })}
+                placeholder="010xxxxxxxx"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                الحالة الأكاديمية
+              </label>
+              <select
+                value={form.academicStatus}
+                onChange={(e) =>
+                  setForm({ ...form, academicStatus: e.target.value as AcademicStatus })
+                }
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              >
+                {ACADEMIC_STATUSES.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                حالة المصاريف
+              </label>
+              <select
+                value={form.tuitionStatus}
+                onChange={(e) =>
+                  setForm({ ...form, tuitionStatus: e.target.value as TuitionStatus })
+                }
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              >
+                {TUITION_STATUSES.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                  المطلوب (ج.م)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={form.tuitionAmountDue}
+                  onChange={(e) => setForm({ ...form, tuitionAmountDue: Number(e.target.value) })}
+                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                  المدفوع (ج.م)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={form.tuitionAmountPaid}
+                  onChange={(e) => setForm({ ...form, tuitionAmountPaid: Number(e.target.value) })}
+                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                ملاحظة الحضور والالتزام
+              </label>
+              <input
+                type="text"
+                maxLength={FIELD_LIMITS.attendanceNoteMax}
+                value={form.attendanceNote}
+                onChange={(e) => setForm({ ...form, attendanceNote: e.target.value })}
+                placeholder="مثال: منتظم في الحضور، غاب حصة الثلاثاء"
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                ملاحظات المعلم
+              </label>
+              <input
+                type="text"
+                maxLength={FIELD_LIMITS.generalNoteMax}
+                value={form.generalNote}
+                onChange={(e) => setForm({ ...form, generalNote: e.target.value })}
+                placeholder="ملاحظات إضافية عن مستوى الطالب..."
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </div>
+          </div>
+
+          {/* Day-1 Competitive Edge: First Session Fingerprint & Initial Diagnostic */}
+          <div className="bg-[#FAF5EB] border border-[#9E7221]/40 rounded-xl p-4 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[#9E7221]" />
+                <div>
+                  <p className="text-xs font-bold text-[#0F1E2E]">
+                    بصمة الحصة الأولى والتشخيص الأولي (ميزة تنافسية فورية من أول يوم)
+                  </p>
+                  <p className="text-[11px] text-[#4A5568]">
+                    تظهر فوراً في ملف الطالب وبوابته وبطاقته الرقمية، وتجهز رسالة ترحيب لولي الأمر بضغطة زر.
+                  </p>
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-[#0B3B32] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.enableDayOne}
+                  onChange={(e) => setForm({ ...form, enableDayOne: e.target.checked })}
+                  className="accent-[#0B3B32] w-4 h-4"
+                />
+                <span>إنشاء بطاقة الترحيب والتشخيص الأولي</span>
+              </label>
+            </div>
+
+            {form.enableDayOne && (
+              <div className="space-y-3 pt-2 border-t border-[#9E7221]/25">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#334155] mb-1.5">
+                      حضور الحصة الأولى
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['حضر', 'اعتذر', 'غاب'] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setForm({ ...form, dayOneAttendance: st })}
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-bold cursor-pointer ${
+                            form.dayOneAttendance === st
+                              ? 'bg-[#0B3B32] text-white border-[#0B3B32]'
+                              : 'bg-white text-[#334155] border-[#D8D1C4]'
+                          }`}
+                        >
+                          {st === 'حضر' ? 'حضر الحصة الأولى' : st}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#334155] mb-1.5">
+                      الانطباع والتفاعل المبدئي
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['تفاعل ممتاز', 'تفاعل جيد', 'يحتاج تشجيع'] as const).map((eng) => (
+                        <button
+                          key={eng}
+                          type="button"
+                          onClick={() => setForm({ ...form, dayOneEngagement: eng })}
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-bold cursor-pointer ${
+                            form.dayOneEngagement === eng
+                              ? 'bg-[#9E7221] text-white border-[#9E7221]'
+                              : 'bg-white text-[#334155] border-[#D8D1C4]'
+                          }`}
+                        >
+                          {eng}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-[#334155] mb-1.5">
+                    أول نقطة تركيز وتحسين للطالب
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={form.dayOneFocusTopic}
+                    onChange={(e) => setForm({ ...form, dayOneFocusTopic: e.target.value })}
+                    placeholder="مثال: تأسيس العمليات الجبرية وحل المسائل اللفظية"
+                    className="w-full px-3.5 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs font-semibold"
+                  />
+                  {(() => {
+                    const teacherForForm =
+                      teacherProfiles.find((tp) => tp.id === form.sheetTeacherId) ||
+                      activeSheetTeacher;
+                    const subj = teacherForForm?.subject || scopedTeacher?.subject || '';
+                    const chips = FOCUS_SUGGESTIONS_BY_SUBJECT[subj] || [
+                      'تأسيس الأساسيات وحل التدريبات المتدرجة',
+                      'سرعة الحل والمراجعة الدورية بعد كل حصة',
+                    ];
+                    return (
+                      <div className="flex flex-wrap gap-1.5 mt-2">
+                        {chips.map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            onClick={() => setForm({ ...form, dayOneFocusTopic: chip })}
+                            className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                              form.dayOneFocusTopic === chip
+                                ? 'bg-[#0F1E2E] text-white border-[#0F1E2E]'
+                                : 'bg-white text-[#4A5568] border-[#D8D1C4] hover:border-[#0B3B32]'
+                            }`}
+                          >
+                            {chip}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-[#334155] mb-1">
+                    رسالة الترحيب والتوجيه الأولى لولي الأمر والطالب (اختياري)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={400}
+                    value={form.dayOneWelcomeNote}
+                    onChange={(e) => setForm({ ...form, dayOneWelcomeNote: e.target.value })}
+                    placeholder="بداية مبشرة، نبدأ معاً بخطة متابعة أسبوعية لضمان التفوق..."
+                    className="w-full px-3.5 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#E5E0D5]">
+            <button
+              type="button"
+              onClick={() => setShowForm(false)}
+              className="px-4 py-2 border border-[#D8D1C4] text-[#4A5568] text-sm font-medium rounded-lg hover:bg-[#FAF8F5] cursor-pointer"
+            >
+              إلغاء
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-6 py-2 bg-[#0F1E2E] text-white text-sm font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+            >
+              {saving ? 'جاري الحفظ...' : editingId ? 'حفظ التعديلات' : 'حفظ الطالب'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Search (with Instant Student Code Jump on Enter) & Status Filters */}
+      <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 flex flex-col lg:flex-row gap-3">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const q = search.trim().toLowerCase();
+            if (!q) return;
+            const exact = sheetStudents.find((s) => s.studentCode.trim().toLowerCase() === q);
+            if (exact) {
+              setSelectedStudentId(exact.id);
+              return;
+            }
+            if (filteredStudents.length === 1) {
+              setSelectedStudentId(filteredStudents[0].id);
+            }
+          }}
+          className="relative flex-1"
+        >
+          <Search className="w-4 h-4 text-[#64748B] absolute right-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="بحث بالكود (101 + Enter لفتح الملف)، الاسم، رقم الطالب أو ولي الأمر..."
+            className="w-full pr-10 pl-4 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+          />
+        </form>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+        >
+          <option value="الكل">كل الحالات الأكاديمية</option>
+          {ACADEMIC_STATUSES.map((st) => (
+            <option key={st} value={st}>
+              {st}
+            </option>
+          ))}
+        </select>
+        <select
+          value={tuitionFilter}
+          onChange={(e) => setTuitionFilter(e.target.value)}
+          className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+        >
+          <option value="الكل">كل حالات المصاريف</option>
+          {TUITION_STATUSES.map((st) => (
+            <option key={st} value={st}>
+              {st}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Students Table + Optional Dossier Split */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <div className={selectedStudent ? 'xl:col-span-7' : 'xl:col-span-12'}>
+          {filteredStudents.length === 0 ? (
+            <div className="bg-white border border-[#E5E0D5] rounded-xl p-12 text-center">
+              <Users className="w-9 h-9 text-[#9E7221] mx-auto mb-3" />
+              <h3 className="font-display text-lg font-bold text-[#0F1E2E]">
+                لا يوجد طلاب مطابقون
+              </h3>
+              <p className="mt-1 text-sm text-[#64748B]">
+                أضف طلاباً جدداً لبدء متابعة حالاتهم الأكاديمية وسجل المصاريف والامتحانات.
+              </p>
+            </div>
+          ) : (
+            <div className="bg-white border border-[#E5E0D5] rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#E5E0D5] flex flex-wrap items-center justify-between gap-2 bg-[#FAF8F5]">
+                <span className="text-xs font-semibold text-[#4A5568] tabular-nums">
+                  إجمالي المعروض: {filteredStudents.length} طالب
+                </span>
+                <TableExportActions
+                  filename="firebase_students_roster"
+                  headers={[
+                    'الكود',
+                    'اسم الطالب',
+                    'الصف الدراسي',
+                    'المجموعة',
+                    'ولي الأمر',
+                    'هاتف ولي الأمر',
+                    'هاتف الطالب',
+                    'الحالة الأكاديمية',
+                    'حالة المصاريف',
+                    'المطلوب (ج.م)',
+                    'المدفوع (ج.م)',
+                    'المتبقي (ج.م)',
+                  ]}
+                  rows={filteredStudents.map((st) => [
+                    `#${st.studentCode}`,
+                    st.fullName,
+                    st.gradeLevel,
+                    st.groupName,
+                    st.parentName || '—',
+                    st.parentPhone || '—',
+                    st.studentPhone || '—',
+                    st.academicStatus,
+                    st.tuitionStatus,
+                    st.tuitionAmountDue || 0,
+                    st.tuitionAmountPaid || 0,
+                    Math.max(0, (st.tuitionAmountDue || 0) - (st.tuitionAmountPaid || 0)),
+                  ])}
+                />
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-right">
+                  <thead>
+                    <tr className="bg-[#F7F4EE] border-b border-[#E5E0D5] text-xs font-semibold text-[#4A5568]">
+                      <th className="py-3 px-4">الكود</th>
+                      <th className="py-3 px-4">اسم الطالب</th>
+                      <th className="py-3 px-4">المستوى والمجموعة</th>
+                      <th className="py-3 px-4">نسبة المستوى %</th>
+                      <th className="py-3 px-4">الحالة الأكاديمية</th>
+                      <th className="py-3 px-4">المصاريف</th>
+                      <th className="py-3 px-4">إجراءات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E5E0D5] text-sm">
+                    {filteredStudents.map((s) => {
+                      const isSelected = selectedStudentId === s.id;
+                      const m = metricsByStudentId.get(s.id);
+                      const pct = m?.overallLevelPercent ?? null;
+                      const tier = pct !== null ? getPercentageTierLabel(pct) : null;
+                      const tuitionColor =
+                        s.tuitionStatus === 'مدفوع'
+                          ? 'text-[#0D6E52]'
+                          : s.tuitionStatus === 'جزئي'
+                          ? 'text-[#B45309]'
+                          : 'text-[#B91C1C]';
+                      const academicColor =
+                        s.academicStatus === 'ممتاز' || s.academicStatus === 'جيد جدا'
+                          ? 'text-[#0D6E52]'
+                          : s.academicStatus === 'متعثر' || s.academicStatus === 'يحتاج متابعة'
+                          ? 'text-[#B91C1C]'
+                          : 'text-[#0F1E2E]';
+
+                      return (
+                        <tr
+                          key={s.id}
+                          onClick={() => setSelectedStudentId(s.id)}
+                          className={`cursor-pointer transition-colors ${
+                            isSelected ? 'bg-[#FAF5EB]' : 'hover:bg-[#FAF8F5]'
+                          }`}
+                        >
+                          <td className="py-3.5 px-4 font-mono text-xs text-[#64748B] tabular-nums whitespace-nowrap">
+                            {s.studentCode}
+                          </td>
+                          <td className="py-3.5 px-4">
+                            <div className="font-semibold text-[#0F1E2E]">{s.fullName}</div>
+                            {(s.studentPhone || s.parentPhone) && (
+                              <div className="text-xs text-[#64748B] font-mono tabular-nums">
+                                {s.studentPhone ? `ط: ${s.studentPhone}` : ''}
+                                {s.studentPhone && s.parentPhone ? ' · ' : ''}
+                                {s.parentPhone ? `و: ${s.parentPhone}` : ''}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-xs text-[#334155]">
+                            <div>{s.gradeLevel}</div>
+                            <div className="text-[#64748B]">{s.groupName}</div>
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            {pct !== null && tier ? (
+                              <div className="w-24 space-y-1">
+                                <div className="flex items-center justify-between text-xs font-mono font-bold tabular-nums">
+                                  <span className={tier.colorClass}>{pct}%</span>
+                                  {m && m.examAvgPercent !== null && (
+                                    <span className="text-[10px] text-[#64748B]">
+                                      امتحان {m.examAvgPercent}%
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="h-1.5 bg-[#E5E0D5] rounded-full overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full ${tier.barClass}`}
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-xs text-[#94A3B8]">—</span>
+                            )}
+                          </td>
+                          <td className={`py-3.5 px-4 text-xs font-semibold ${academicColor}`}>
+                            {s.academicStatus}
+                          </td>
+                          <td className="py-3.5 px-4 text-xs">
+                            <div className={`font-semibold ${tuitionColor}`}>{s.tuitionStatus}</div>
+                            <div className="font-mono text-[#64748B] tabular-nums">
+                              {s.tuitionAmountPaid} / {s.tuitionAmountDue} ج.م
+                            </div>
+                          </td>
+                          <td
+                            className="py-3.5 px-4 whitespace-nowrap"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setScorecardStudentId(s.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0B3B32] text-white text-[11px] font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer whitespace-nowrap"
+                                title="عرض التقرير الرقمي الشهري"
+                              >
+                                <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
+                                <span>التقرير الرقمي</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEdit(s)}
+                                className="p-1.5 text-[#4A5568] hover:text-[#0F1E2E] hover:bg-[#F3F0EA] rounded cursor-pointer"
+                                title="تعديل الطالب"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteStudent(s)}
+                                className="p-1.5 text-[#B91C1C] hover:bg-[#FEF2F2] rounded cursor-pointer"
+                                title="حذف الطالب"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Selected Student Dossier & Inline Manual Record Entry */}
+        {selectedStudent && (
+          <div className="xl:col-span-5 bg-white border border-[#E5E0D5] rounded-xl p-6 space-y-6">
+            <div className="flex items-start justify-between gap-3 pb-4 border-b border-[#E5E0D5]">
+              <div>
+                <p className="text-xs font-mono text-[#8A641E] tabular-nums">
+                  {selectedStudent.studentCode} · {selectedStudent.gradeLevel}
+                </p>
+                <h3 className="font-display text-xl font-bold text-[#0F1E2E] mt-1">
+                  {selectedStudent.fullName}
+                </h3>
+                <p className="text-xs text-[#64748B] mt-1">
+                  {selectedStudent.studentPhone && (
+                    <>
+                      هاتف الطالب: <span className="font-mono">{selectedStudent.studentPhone}</span> ·{' '}
+                    </>
+                  )}
+                  ولي الأمر: {selectedStudent.parentName || 'غير مسجل'} ·{' '}
+                  <span className="font-mono">{selectedStudent.parentPhone || '—'}</span>
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setScorecardStudentId(selectedStudent.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer whitespace-nowrap"
+                >
+                  <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
+                  <span>عرض التقرير الرقمي الشهري</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openQuickHonorForm}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FAF5EB] border border-[#9E7221]/50 text-[#8A641E] text-xs font-semibold rounded-lg hover:bg-[#F3E9D2] cursor-pointer whitespace-nowrap"
+                >
+                  <Award className="w-3.5 h-3.5" />
+                  <span>تكريم الطالب</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedStudentId(null);
+                    setShowHonorQuick(false);
+                    setHonorSavedNotice(null);
+                  }}
+                  className="p-1.5 text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {honorSavedNotice && (
+              <div className="p-3 rounded-lg bg-[#ECFDF5] border border-[#10B981]/30 flex flex-wrap items-center justify-between gap-2 text-xs text-[#065F46]">
+                <span className="font-semibold">{honorSavedNotice}</span>
+                {onOpenHonorsTab && (
+                  <button
+                    type="button"
+                    onClick={onOpenHonorsTab}
+                    className="font-bold underline cursor-pointer"
+                  >
+                    عرض في قسم التكريمات
+                  </button>
+                )}
+              </div>
+            )}
+
+            {showHonorQuick && (
+              <form
+                onSubmit={handleCreateQuickHonor}
+                className="p-4 bg-[#FAF5EB] border border-[#9E7221]/50 rounded-xl space-y-3"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[#0F1E2E] inline-flex items-center gap-1.5">
+                    <Award className="w-4 h-4 text-[#9E7221]" />
+                    <span>إضافة تكريم خاص لـ {selectedStudent.fullName}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowHonorQuick(false)}
+                    className="text-[#64748B] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={honorQuickTitle}
+                  onChange={(e) => setHonorQuickTitle(e.target.value)}
+                  placeholder="سبب أو لقب التكريم *"
+                  className="w-full px-3 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs"
+                />
+                <div className="grid grid-cols-2 gap-2.5">
+                  <select
+                    value={honorQuickTier}
+                    onChange={(e) => setHonorQuickTier(e.target.value as HonorTier)}
+                    className="px-3 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs font-semibold"
+                  >
+                    {HONOR_TIERS.map((tier) => (
+                      <option key={tier} value={tier}>
+                        الفئة {tier === 'ماسي' ? 'الماسية' : tier === 'ذهبي' ? 'الذهبية' : 'الفضية'}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    value={honorQuickScore}
+                    onChange={(e) => setHonorQuickScore(e.target.value)}
+                    placeholder="النسبة % (اختياري)"
+                    className="px-3 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs font-mono tabular-nums"
+                  />
+                </div>
+                <input
+                  type="text"
+                  value={honorQuickDesc}
+                  onChange={(e) => setHonorQuickDesc(e.target.value)}
+                  placeholder="رسالة تشجيعية (اختياري)"
+                  className="w-full px-3 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  {onOpenHonorsTab ? (
+                    <button
+                      type="button"
+                      onClick={onOpenHonorsTab}
+                      className="text-[11px] font-semibold text-[#8A641E] hover:underline cursor-pointer"
+                    >
+                      فتح لوحة تكريماتي الكاملة
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <button
+                    type="submit"
+                    disabled={savingHonor}
+                    className="px-4 py-1.5 bg-[#0F1E2E] text-white text-xs font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingHonor ? 'جاري النشر...' : 'نشر التكريم الآن'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Percentage Performance Metrics Dashboard */}
+            {selectedMetrics && (
+              <div className="bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[11px] font-bold text-[#8A641E]">مقياس مستوى الطالب %</p>
+                    <h4 className="font-display text-base font-bold text-[#0F1E2E]">
+                      {selectedMetrics.overallLevelPercent !== null
+                        ? `المستوى العام: ${selectedMetrics.overallLevelPercent}% (${selectedMetrics.levelLabel})`
+                        : 'لم تُسجل تقييمات أو امتحانات بعد'}
+                    </h4>
+                  </div>
+                  {selectedMetrics.overallLevelPercent !== null && (
+                    <span
+                      className={`font-mono text-xl font-bold tabular-nums ${
+                        getPercentageTierLabel(selectedMetrics.overallLevelPercent).colorClass
+                      }`}
+                    >
+                      {selectedMetrics.overallLevelPercent}%
+                    </span>
+                  )}
+                </div>
+
+                {selectedMetrics.overallLevelPercent !== null && (
+                  <div className="h-2.5 bg-[#E5E0D5] rounded-full overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        getPercentageTierLabel(selectedMetrics.overallLevelPercent).barClass
+                      }`}
+                      style={{ width: `${selectedMetrics.overallLevelPercent}%` }}
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
+                  <div className="p-2.5 bg-white border border-[#E5E0D5] rounded-lg">
+                    <p className="text-[11px] text-[#64748B]">الامتحانات</p>
+                    <p className="font-mono text-sm font-bold text-[#0B3B32] tabular-nums mt-0.5">
+                      {selectedMetrics.examAvgPercent !== null
+                        ? `${selectedMetrics.examAvgPercent}%`
+                        : '—'}
+                    </p>
+                    <p className="text-[10px] text-[#64748B] tabular-nums">
+                      {selectedMetrics.examCount} امتحان
+                    </p>
+                  </div>
+                  <div className="p-2.5 bg-white border border-[#E5E0D5] rounded-lg">
+                    <p className="text-[11px] text-[#64748B]">الشامل</p>
+                    <p className="font-mono text-sm font-bold text-[#9E7221] tabular-nums mt-0.5">
+                      {selectedMetrics.comprehensiveAvgPercent !== null
+                        ? `${selectedMetrics.comprehensiveAvgPercent}%`
+                        : '—'}
+                    </p>
+                    <p className="text-[10px] text-[#64748B] tabular-nums">
+                      {selectedMetrics.comprehensiveExamCount} شامل
+                    </p>
+                  </div>
+                  <div className="p-2.5 bg-white border border-[#E5E0D5] rounded-lg">
+                    <p className="text-[11px] text-[#64748B]">الحضور</p>
+                    <p className="font-mono text-sm font-bold text-[#0D6E52] tabular-nums mt-0.5">
+                      {selectedMetrics.attendancePercent !== null
+                        ? `${selectedMetrics.attendancePercent}%`
+                        : '—'}
+                    </p>
+                    <p className="text-[10px] text-[#64748B] tabular-nums">
+                      {selectedMetrics.attendedCount}/{selectedMetrics.totalSessions} حصة
+                    </p>
+                  </div>
+                  <div className="p-2.5 bg-white border border-[#E5E0D5] rounded-lg">
+                    <p className="text-[11px] text-[#64748B]">الواجب والتفاعل</p>
+                    <p className="font-mono text-sm font-bold text-[#0F1E2E] tabular-nums mt-0.5">
+                      {selectedMetrics.homeworkPercent !== null
+                        ? `${selectedMetrics.homeworkPercent}%`
+                        : selectedMetrics.engagementPercent !== null
+                        ? `${selectedMetrics.engagementPercent}%`
+                        : '—'}
+                    </p>
+                    <p className="text-[10px] text-[#64748B]">متابعة دورية</p>
+                  </div>
+                </div>
+
+                {selectedMetrics.recentExams.length > 0 && (
+                  <div className="pt-2 border-t border-[#E5E0D5] space-y-2">
+                    <p className="text-[11px] font-bold text-[#4A5568]">
+                      تدرج درجات الامتحانات والتقييمات:
+                    </p>
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto pl-1">
+                      {selectedMetrics.recentExams.slice(0, 6).map((ex) => {
+                        const t = getPercentageTierLabel(ex.percent);
+                        return (
+                          <div key={ex.id} className="bg-white p-2 rounded-lg border border-[#E5E0D5] text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#0F1E2E] truncate">
+                                {ex.title}
+                              </span>
+                              <span className={`font-mono font-bold tabular-nums shrink-0 ${t.colorClass}`}>
+                                {ex.percent}% ({ex.score}/{ex.maxScore})
+                              </span>
+                            </div>
+                            <div className="mt-1 h-1.5 bg-[#E5E0D5] rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${t.barClass}`}
+                                style={{ width: `${ex.percent}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {selectedStudent.dayOneFocusTopic && (
+              <div className="p-4 rounded-xl bg-[#ECFDF5]/60 border border-[#0D6E52]/25 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#0B3B32] inline-flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-[#9E7221]" />
+                    <span>بصمة الحصة الأولى والتشخيص الأولي</span>
+                  </span>
+                  {selectedStudent.dayOneRecordedDate && (
+                    <span className="text-[11px] font-mono text-[#64748B] tabular-nums">
+                      {selectedStudent.dayOneRecordedDate}
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs text-[#0F1E2E] space-y-1">
+                  <p>
+                    <strong className="text-[#065F46]">أول نقطة تركيز:</strong>{' '}
+                    {selectedStudent.dayOneFocusTopic}
+                  </p>
+                  <p className="text-[#334155]">
+                    <strong>حضور البداية:</strong> {selectedStudent.dayOneAttendance || 'حضر'} ·{' '}
+                    <strong>التفاعل المبدئي:</strong> {selectedStudent.dayOneEngagement || 'تفاعل جيد'}
+                  </p>
+                  {selectedStudent.dayOneWelcomeNote && (
+                    <p className="text-[#4A5568] bg-white/80 p-2 rounded-lg border border-[#E5E0D5]">
+                      {selectedStudent.dayOneWelcomeNote}
+                    </p>
+                  )}
+                </div>
+                {(() => {
+                  const adapted = adaptFirestoreStudentToScorecard({
+                    student: selectedStudent,
+                    teacher:
+                      teacherProfiles.find((tp) => tp.id === selectedStudent.teacherId) ||
+                      activeSheetTeacher,
+                    teacherProfiles,
+                    sessions,
+                    records,
+                  });
+                  const shareUrl = buildScorecardShareUrl(
+                    adapted.student.id,
+                    adapted.term,
+                    adapted.monthLabel
+                  );
+                  const waHref = buildCenterWhatsAppLink(
+                    selectedStudent.parentPhone || '',
+                    buildDayOneWelcomeWhatsAppText(adapted.student, adapted.teacher, shareUrl)
+                  );
+                  return (
+                    <a
+                      href={waHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-bold rounded-lg hover:bg-[#0B5942]"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>إرسال بطاقة الحصة الأولى لولي الأمر (واتساب)</span>
+                    </a>
+                  );
+                })()}
+              </div>
+            )}
+
+            {(selectedStudent.attendanceNote || selectedStudent.generalNote) && (
+              <div className="text-xs text-[#334155] space-y-1.5 bg-[#FAF8F5] p-3.5 rounded-lg border border-[#E5E0D5]">
+                {selectedStudent.attendanceNote && (
+                  <p>
+                    <strong className="text-[#0F1E2E]">الحضور:</strong>{' '}
+                    {selectedStudent.attendanceNote}
+                  </p>
+                )}
+                {selectedStudent.generalNote && (
+                  <p>
+                    <strong className="text-[#0F1E2E]">ملاحظات:</strong>{' '}
+                    {selectedStudent.generalNote}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Quick Manual Addition Form for this Student */}
+            <form onSubmit={handleAddQuickRecord} className="space-y-3 pt-2 border-t border-[#E5E0D5]">
+              <div className="flex items-center gap-2 text-sm font-bold text-[#0F1E2E]">
+                <FilePlus2 className="w-4 h-4 text-[#9E7221]" />
+                <span>إضافة سجل يدوي سريع للطالب</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <select
+                  value={quickRecordType}
+                  onChange={(e) => setQuickRecordType(e.target.value as RecordType)}
+                  className="px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs font-medium"
+                >
+                  {Object.entries(RECORD_TYPE_LABELS).map(([k, label]) => (
+                    <option key={k} value={k}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  required
+                  value={quickTitle}
+                  onChange={(e) => setQuickTitle(e.target.value)}
+                  placeholder="العنوان (مثال: امتحان الشهر)"
+                  className="px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs"
+                />
+              </div>
+
+              {quickRecordType === 'exam_grade' && (
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.5"
+                      required
+                      value={quickScore}
+                      onChange={(e) => setQuickScore(e.target.value)}
+                      placeholder="الدرجة"
+                      className="px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs font-mono"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      required
+                      value={quickMaxScore}
+                      onChange={(e) => setQuickMaxScore(e.target.value)}
+                      placeholder="من كام؟ (النهاية العظمى)"
+                      className="px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs font-mono"
+                    />
+                  </div>
+                  {quickLivePct !== null && (
+                    <p
+                      className={`text-xs font-mono font-bold tabular-nums ${
+                        getPercentageTierLabel(quickLivePct).colorClass
+                      }`}
+                    >
+                      النسبة المحسوبة: {quickLivePct}% ({getPercentageTierLabel(quickLivePct).label})
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {quickRecordType === 'tuition_payment' && (
+                <input
+                  type="number"
+                  min={0}
+                  required
+                  value={quickAmount}
+                  onChange={(e) => setQuickAmount(e.target.value)}
+                  placeholder="المبلغ المدفوع (ج.م)"
+                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs font-mono"
+                />
+              )}
+
+              <input
+                type="text"
+                value={quickNotes}
+                onChange={(e) => setQuickNotes(e.target.value)}
+                placeholder="ملاحظة إضافية (اختياري)"
+                className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs"
+              />
+
+              <button
+                type="submit"
+                disabled={savingRecord}
+                className="w-full py-2 bg-[#0F1E2E] text-white text-xs font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+              >
+                {savingRecord ? 'جاري التسجيل...' : 'تسجيل الإضافة في ملف الطالب'}
+              </button>
+            </form>
+
+            {/* Student Records History */}
+            <div className="pt-2 border-t border-[#E5E0D5]">
+              <h4 className="text-xs font-bold text-[#4A5568] mb-3">
+                السجل الأكاديمي والمالي ({selectedStudentRecords.length})
+              </h4>
+              {selectedStudentRecords.length === 0 ? (
+                <p className="text-xs text-[#64748B]">لم تُسجل درجات أو مدفوعات لهذا الطالب بعد.</p>
+              ) : (
+                <div className="space-y-2.5 max-h-64 overflow-y-auto pl-1">
+                  {selectedStudentRecords.map((rec) => (
+                    <div
+                      key={rec.id}
+                      className="p-3 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div>
+                        <div className="font-semibold text-[#0F1E2E]">{rec.title}</div>
+                        <div className="text-[#64748B] mt-0.5">
+                          {RECORD_TYPE_LABELS[rec.recordType]} ·{' '}
+                          <span className="font-mono tabular-nums">{rec.dateLabel}</span>
+                        </div>
+                        {rec.notes && <div className="text-[#4A5568] mt-1">{rec.notes}</div>}
+                      </div>
+                      <div className="font-mono font-semibold text-[#0D6E52] tabular-nums whitespace-nowrap flex items-center gap-1">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>{rec.statusLabel || 'مسجل'}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Student Session Attendance & Homework History */}
+            <div className="pt-2 border-t border-[#E5E0D5]">
+              <h4 className="text-xs font-bold text-[#4A5568] mb-3">
+                متابعة الحصص اليومية ({selectedStudentSessions.length})
+              </h4>
+              {selectedStudentSessions.length === 0 ? (
+                <p className="text-xs text-[#64748B]">
+                  لم يُسجل الطالب في كشوف الحصص اليومية بعد.
+                </p>
+              ) : (
+                <div className="space-y-2.5 max-h-64 overflow-y-auto pl-1">
+                  {selectedStudentSessions.map(({ session: sess, entry }) => {
+                    const attColor =
+                      entry.attendance === 'حضر'
+                        ? 'text-[#0D6E52]'
+                        : entry.attendance === 'اعتذر'
+                        ? 'text-[#B45309]'
+                        : 'text-[#B91C1C]';
+                    return (
+                      <div
+                        key={sess.id}
+                        className="p-3 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg space-y-1 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#0F1E2E]">
+                            {sess.title}{' '}
+                            {sess.assessmentType && (
+                              <span className="text-[11px] font-normal text-[#8A641E]">
+                                ({sess.assessmentType})
+                              </span>
+                            )}
+                          </span>
+                          <span className={`font-bold ${attColor}`}>
+                            {entry.attendance === 'غاب' ? 'لم يحضر' : entry.attendance}
+                          </span>
+                        </div>
+                        <div className="text-[#64748B] flex flex-wrap items-center gap-x-2">
+                          <span className="font-mono tabular-nums">{sess.sessionDate}</span>
+                          {entry.examScore !== undefined && (entry.examMaxScore || sess.examMaxScore) && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono font-bold text-[#0B3B32] tabular-nums">
+                                الدرجة: {entry.examScore}/{entry.examMaxScore || sess.examMaxScore} (
+                                {entry.examPercentage ??
+                                  calcExamPercentage(
+                                    entry.examScore,
+                                    entry.examMaxScore ?? sess.examMaxScore
+                                  )}
+                                %)
+                              </span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span>{entry.homeworkStatus}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{entry.studiedStatus}</span>
+                          {entry.recitationStatus && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{entry.recitationStatus}</span>
+                            </>
+                          )}
+                          {entry.activityStatus && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{entry.activityStatus}</span>
+                            </>
+                          )}
+                          {entry.tuitionPaidAmount > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-[#8A641E] font-mono">
+                                دفع {entry.tuitionPaidAmount} ج.م
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        {entry.absenceReason && (
+                          <p className="text-[#92400E]">السبب: {entry.absenceReason}</p>
+                        )}
+                        {entry.notes && <p className="text-[#4A5568]">ملاحظة: {entry.notes}</p>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Monthly Digital Performance Scorecard Modal */}
+      {scorecardStudentId && (() => {
+        const target = students.find((st) => st.id === scorecardStudentId);
+        if (!target) return null;
+        const matchedTeacher =
+          teacherProfiles.find((tp) => tp.id === target.teacherId) || activeSheetTeacher;
+        const adapted = adaptFirestoreStudentToScorecard({
+          student: target,
+          teacher: matchedTeacher,
+          teacherProfiles,
+          sessions,
+          records,
+        });
+        return (
+          <StudentDigitalScorecard
+            student={adapted.student}
+            teacher={adapted.teacher}
+            sessions={adapted.sessions}
+            term={adapted.term}
+            monthLabel={adapted.monthLabel}
+            onClose={() => setScorecardStudentId(null)}
+          />
+        );
+      })()}
+    </div>
+  );
+};

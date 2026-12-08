@@ -1,0 +1,1371 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function emailToId(email) {
+      return email.lower().replace('@', '_at_').replace('\\.', '_dot_').replace('\\+', '_plus_');
+    }
+
+    function hasTopAdminDoc() {
+      return exists(/databases/$(database)/documents/center_settings/top_admin);
+    }
+
+    function effectiveTopAdminEmail() {
+      return get(/databases/$(database)/documents/center_settings/top_admin).data.topAdminEmail;
+    }
+
+    // Single Top Admin account: uses center_settings/top_admin if configured, otherwise defaults to bootstrap owner
+    function isPrimaryOwner() {
+      return isVerifiedUser() && request.auth.token.email is string && (
+        (hasTopAdminDoc() && request.auth.token.email.lower() == effectiveTopAdminEmail()) ||
+        (!hasTopAdminDoc() && request.auth.token.email.lower() == 'mohammedsobhy0111@gmail.com')
+      );
+    }
+
+    function callerAuthPath() {
+      return /databases/$(database)/documents/authorized_teachers/$(emailToId(request.auth.token.email));
+    }
+
+    function isActiveAllowlistedTeacher() {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && request.auth.token.email.size() <= 80
+        && exists(callerAuthPath())
+        && get(callerAuthPath()).data.isActive == true;
+    }
+
+    // Center Admin: Single Top Admin OR explicit center_admin role in authorized_teachers
+    function isCenterAdmin() {
+      return isPrimaryOwner() || (
+        isActiveAllowlistedTeacher() && (
+          ('accessRole' in get(callerAuthPath()).data && get(callerAuthPath()).data.accessRole == 'center_admin') ||
+          (!('accessRole' in get(callerAuthPath()).data) && (!('teacherProfileId' in get(callerAuthPath()).data) || get(callerAuthPath()).data.teacherProfileId == ''))
+        )
+      );
+    }
+
+    // Scoped Subject Teacher: isolated strictly to their bound teacherProfileId
+    function isScopedTeacherAccount() {
+      return !isCenterAdmin()
+        && isActiveAllowlistedTeacher()
+        && ('teacherProfileId' in get(callerAuthPath()).data)
+        && get(callerAuthPath()).data.teacherProfileId is string
+        && get(callerAuthPath()).data.teacherProfileId.size() >= 1
+        && get(callerAuthPath()).data.teacherProfileId.size() <= 128;
+    }
+
+    function callerTeacherId() {
+      return get(callerAuthPath()).data.teacherProfileId;
+    }
+
+    // Any authorized center staff (Top Admin, Center Admin, or Scoped Teacher)
+    function isAdmin() {
+      return isCenterAdmin() || isScopedTeacherAccount();
+    }
+
+    function matchesCallerTeacher(data) {
+      return ('teacherId' in data) && data.teacherId == callerTeacherId();
+    }
+
+    function studentAssignedToCaller(data) {
+      return ('assignedTeacherIds' in data)
+        && data.assignedTeacherIds is list
+        && callerTeacherId() in data.assignedTeacherIds;
+    }
+
+    function canAccessTeacherData(data) {
+      return isCenterAdmin() || (isScopedTeacherAccount() && matchesCallerTeacher(data));
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidOptionalTeacherIdList(data) {
+      return !('assignedTeacherIds' in data) || (
+        data.assignedTeacherIds is list
+        && data.assignedTeacherIds.size() <= 20
+        && (data.assignedTeacherIds.size() == 0 || (data.assignedTeacherIds[0] is string && data.assignedTeacherIds[0].size() <= 128))
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidAuthorizedTeacher(data, teacherId) {
+      return data.keys().hasAll([
+        'email', 'displayName', 'roleTitle', 'isActive', 'addedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'email', 'displayName', 'roleTitle', 'isActive', 'accessRole',
+        'teacherProfileId', 'assignedSubject', 'assignedTeacherName',
+        'addedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 80
+      && emailToId(data.email) == teacherId
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+      && data.roleTitle is string && data.roleTitle.size() >= 1 && data.roleTitle.size() <= 80
+      && data.isActive is bool
+      && (!('accessRole' in data) || data.accessRole in ['center_admin', 'teacher'])
+      && isValidOptionalString(data, 'teacherProfileId', 128)
+      && isValidOptionalString(data, 'assignedSubject', 120)
+      && isValidOptionalString(data, 'assignedTeacherName', 120)
+      && data.addedBy is string && data.addedBy == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll([
+        'fullName', 'studentCode', 'gradeLevel', 'groupName',
+        'academicStatus', 'tuitionStatus', 'tuitionAmountDue', 'tuitionAmountPaid',
+        'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'fullName', 'studentCode', 'gradeLevel', 'groupName',
+        'studentPhone', 'parentName', 'parentPhone', 'academicStatus', 'tuitionStatus',
+        'tuitionAmountDue', 'tuitionAmountPaid', 'attendanceNote', 'generalNote',
+        'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
+        'dayOneWelcomeNote', 'dayOneRecordedDate',
+        'teacherId', 'assignedTeacherIds', 'primaryGroupId',
+        'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+      && data.studentCode is string && data.studentCode.size() >= 1 && data.studentCode.size() <= 32
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 80
+      && isValidOptionalString(data, 'studentPhone', 32)
+      && isValidOptionalString(data, 'parentName', 120)
+      && isValidOptionalString(data, 'parentPhone', 32)
+      && data.academicStatus in ['ممتاز', 'جيد جدا', 'جيد', 'يحتاج متابعة', 'متعثر']
+      && data.tuitionStatus in ['مدفوع', 'جزئي', 'غير مدفوع']
+      && data.tuitionAmountDue is number && data.tuitionAmountDue >= 0 && data.tuitionAmountDue <= 1000000
+      && data.tuitionAmountPaid is number && data.tuitionAmountPaid >= 0 && data.tuitionAmountPaid <= 1000000
+      && isValidOptionalString(data, 'attendanceNote', 300)
+      && isValidOptionalString(data, 'generalNote', 500)
+      && isValidOptionalString(data, 'dayOneAttendance', 40)
+      && isValidOptionalString(data, 'dayOneEngagement', 40)
+      && isValidOptionalString(data, 'dayOneFocusTopic', 200)
+      && isValidOptionalString(data, 'dayOneWelcomeNote', 400)
+      && isValidOptionalString(data, 'dayOneRecordedDate', 40)
+      && isValidOptionalString(data, 'teacherId', 128)
+      && isValidOptionalTeacherIdList(data)
+      && isValidOptionalString(data, 'primaryGroupId', 128)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentRecord(data) {
+      return data.keys().hasAll([
+        'studentId', 'studentName', 'recordType', 'title',
+        'dateLabel', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'studentName', 'recordType', 'title',
+        'score', 'maxScore', 'amount', 'statusLabel', 'dateLabel', 'notes',
+        'teacherId', 'groupId', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.studentId)
+      && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
+      && data.recordType in ['exam_grade', 'tuition_payment', 'attendance', 'homework', 'custom']
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 150
+      && isValidOptionalNumber(data, 'score', 0, 10000)
+      && isValidOptionalNumber(data, 'maxScore', 0, 10000)
+      && isValidOptionalNumber(data, 'amount', 0, 1000000)
+      && isValidOptionalString(data, 'statusLabel', 80)
+      && data.dateLabel is string && data.dateLabel.size() >= 1 && data.dateLabel.size() <= 40
+      && isValidOptionalString(data, 'notes', 500)
+      && isValidOptionalString(data, 'teacherId', 128)
+      && isValidOptionalString(data, 'groupId', 128)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidParentAlert(data) {
+      return data.keys().hasAll([
+        'studentName', 'title', 'message', 'priority', 'status',
+        'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'studentName', 'parentPhone', 'title', 'message',
+        'priority', 'status', 'teacherId', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && isValidOptionalString(data, 'studentId', 128)
+      && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
+      && isValidOptionalString(data, 'parentPhone', 32)
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+      && data.message is string && data.message.size() >= 1 && data.message.size() <= 1200
+      && data.priority in ['عادي', 'مهم', 'عاجل']
+      && data.status in ['جديد', 'تم الإرسال', 'تمت المتابعة']
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSchedule(data) {
+      return data.keys().hasAll([
+        'title', 'groupName', 'dayOfWeek', 'timeSlot', 'location',
+        'instructor', 'isActive', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'gradeLevel', 'groupName', 'dayOfWeek', 'timeSlot', 'location',
+        'instructor', 'teacherId', 'groupId', 'notes', 'isActive',
+        'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 150
+      && isValidOptionalString(data, 'gradeLevel', 80)
+      && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 100
+      && data.dayOfWeek is string && data.dayOfWeek.size() >= 1 && data.dayOfWeek.size() <= 40
+      && data.timeSlot is string && data.timeSlot.size() >= 1 && data.timeSlot.size() <= 60
+      && data.location is string && data.location.size() >= 1 && data.location.size() <= 120
+      && data.instructor is string && data.instructor.size() >= 1 && data.instructor.size() <= 100
+      && isValidOptionalString(data, 'teacherId', 128)
+      && isValidOptionalString(data, 'groupId', 128)
+      && isValidOptionalString(data, 'notes', 400)
+      && data.isActive is bool
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAccomplishment(data) {
+      return data.keys().hasAll([
+        'title', 'subjectOrTrack', 'description', 'progressPercent',
+        'dateLabel', 'isPublished', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'gradeLevel', 'monthLabel', 'subjectOrTrack', 'description', 'progressPercent',
+        'dateLabel', 'isPublished', 'teacherId', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+      && isValidOptionalString(data, 'gradeLevel', 80)
+      && isValidOptionalString(data, 'monthLabel', 40)
+      && data.subjectOrTrack is string && data.subjectOrTrack.size() >= 1 && data.subjectOrTrack.size() <= 100
+      && data.description is string && data.description.size() >= 1 && data.description.size() <= 1200
+      && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+      && data.dateLabel is string && data.dateLabel.size() >= 1 && data.dateLabel.size() <= 40
+      && data.isPublished is bool
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll([
+        'title', 'category', 'body', 'isPinned', 'isPublished',
+        'dateLabel', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'gradeLevel', 'monthLabel', 'category', 'body', 'mediaUrl', 'isPinned', 'isPublished',
+        'dateLabel', 'teacherId', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+      && isValidOptionalString(data, 'gradeLevel', 80)
+      && isValidOptionalString(data, 'monthLabel', 40)
+      && data.category in [
+        'نصائح وإرشادات',
+        'فيديو توعوي',
+        'دورة وحملة توعية',
+        'معلومة تهمك',
+        'موعد امتحان',
+        'تنبيه عام',
+        'معلومة مهمة',
+        'تنبيه لأولياء الأمور'
+      ]
+      && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+      && isValidOptionalString(data, 'mediaUrl', 500)
+      && data.isPinned is bool
+      && data.isPublished is bool
+      && data.dateLabel is string && data.dateLabel.size() >= 1 && data.dateLabel.size() <= 40
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSummary(data) {
+      return data.keys().hasAll([
+        'title', 'subject', 'gradeLevel', 'summaryText', 'keyPoints',
+        'dateLabel', 'isPublished', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'subject', 'gradeLevel', 'monthLabel', 'summaryText', 'keyPoints',
+        'resourceUrl', 'dateLabel', 'isPublished', 'teacherId', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+      && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && isValidOptionalString(data, 'monthLabel', 40)
+      && data.summaryText is string && data.summaryText.size() >= 1 && data.summaryText.size() <= 5000
+      && data.keyPoints is list && data.keyPoints.size() <= 10
+      && (data.keyPoints.size() == 0 || (data.keyPoints[0] is string && data.keyPoints[0].size() <= 300))
+      && isValidOptionalString(data, 'resourceUrl', 500)
+      && data.dateLabel is string && data.dateLabel.size() >= 1 && data.dateLabel.size() <= 40
+      && data.isPublished is bool
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSurveyForm(data) {
+      return data.keys().hasAll([
+        'title', 'isActive', 'showInPortal', 'askRespondentName',
+        'questions', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'description', 'isActive', 'showInPortal', 'askRespondentName',
+        'questions', 'teacherId', 'teacherName', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+      && isValidOptionalString(data, 'description', 1000)
+      && data.isActive is bool
+      && data.showInPortal is bool
+      && data.askRespondentName is bool
+      && data.questions is list && data.questions.size() >= 1 && data.questions.size() <= 20
+      && data.questions[0] is map
+      && data.questions[0].keys().hasAll(['id', 'label', 'type'])
+      && data.questions[0].id is string && data.questions[0].id.size() >= 1 && data.questions[0].id.size() <= 64
+      && data.questions[0].label is string && data.questions[0].label.size() >= 1 && data.questions[0].label.size() <= 300
+      && data.questions[0].type in ['text', 'textarea', 'single_choice', 'multiple_choice', 'rating']
+      && isValidOptionalString(data, 'teacherId', 128)
+      && isValidOptionalString(data, 'teacherName', 120)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidFormResponse(data) {
+      return data.keys().hasAll(['formId', 'answers', 'submittedAt'])
+      && data.keys().hasOnly(['formId', 'teacherId', 'respondentName', 'answers', 'submittedAt'])
+      && isValidId(data.formId)
+      && isValidOptionalString(data, 'teacherId', 128)
+      && isValidOptionalString(data, 'respondentName', 120)
+      && data.answers is map && data.answers.size() >= 1 && data.answers.size() <= 20
+      && data.submittedAt is timestamp;
+    }
+
+    function isValidHonor(data) {
+      return data.keys().hasAll([
+        'honoreeName', 'gradeLevel', 'title', 'dateLabel', 'isPublished',
+        'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'honoreeName', 'gradeLevel', 'title', 'description', 'tier', 'scorePercent',
+        'dateLabel', 'isPublished', 'teacherId', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.honoreeName is string && data.honoreeName.size() >= 1 && data.honoreeName.size() <= 120
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+      && isValidOptionalString(data, 'description', 600)
+      && (!('tier' in data) || data.tier in ['ماسي', 'ذهبي', 'فضي'])
+      && isValidOptionalNumber(data, 'scorePercent', 0, 100)
+      && data.dateLabel is string && data.dateLabel.size() >= 1 && data.dateLabel.size() <= 40
+      && data.isPublished is bool
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPortalRegistration(data) {
+      return data.keys().hasAll([
+        'roleType', 'fullName', 'gradeLevel', 'phone', 'status', 'submittedAt'
+      ])
+      && data.keys().hasOnly([
+        'roleType', 'fullName', 'gradeLevel', 'phone', 'studentName',
+        'subjectName', 'teacherId', 'teacherName', 'enrollmentCardId',
+        'notes', 'status', 'submittedAt'
+      ])
+      && data.roleType in ['student', 'parent']
+      && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 32
+      && isValidOptionalString(data, 'studentName', 120)
+      && isValidOptionalString(data, 'subjectName', 120)
+      && isValidOptionalString(data, 'teacherId', 128)
+      && isValidOptionalString(data, 'teacherName', 120)
+      && isValidOptionalString(data, 'enrollmentCardId', 128)
+      && isValidOptionalString(data, 'notes', 300)
+      && data.status in ['جديد', 'تم التواصل', 'مسجل بالسنتر']
+      && data.submittedAt is timestamp;
+    }
+
+    function isValidEnrollmentCardCreate(data) {
+      return data.keys().hasAll([
+        'roleType', 'displayLabel', 'gradeLevel', 'subjectName', 'teacherName', 'status', 'submittedAt'
+      ])
+      && data.keys().hasOnly([
+        'roleType', 'displayLabel', 'gradeLevel', 'subjectName', 'teacherId', 'teacherName', 'status', 'submittedAt'
+      ])
+      && data.roleType in ['student', 'parent']
+      && data.displayLabel is string && data.displayLabel.size() >= 1 && data.displayLabel.size() <= 120
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 120
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120
+      && data.status in ['جديد', 'تم التواصل', 'مسجل بالسنتر']
+      && data.submittedAt is timestamp;
+    }
+
+    function isValidEnrollmentCardUpdate(data) {
+      return data.keys().hasAll([
+        'roleType', 'displayLabel', 'gradeLevel', 'subjectName', 'teacherName', 'status', 'submittedAt'
+      ])
+      && data.keys().hasOnly([
+        'roleType', 'displayLabel', 'gradeLevel', 'subjectName', 'teacherId', 'teacherName', 'status',
+        'studentId', 'academicStatus', 'overallLevelPercent', 'attendancePercent',
+        'attendedCount', 'totalSessions', 'homeworkPercent', 'examAvgPercent',
+        'latestExamTitle', 'latestExamPercent', 'latestExamDate', 'teacherFeedbackNote',
+        'recentAlertTitle', 'recentAlertMessage', 'recentAlertPriority', 'recentAlertDate',
+        'studentCode', 'monthlyDue', 'monthlyPaid', 'tuitionStatus',
+        'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
+        'dayOneWelcomeNote', 'dayOneRecordedDate',
+        'reportUpdatedAt', 'submittedAt'
+      ])
+      && data.roleType in ['student', 'parent']
+      && data.displayLabel is string && data.displayLabel.size() >= 1 && data.displayLabel.size() <= 120
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 120
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120
+      && data.status in ['جديد', 'تم التواصل', 'مسجل بالسنتر']
+      && isValidOptionalString(data, 'studentId', 128)
+      && (!('academicStatus' in data) || data.academicStatus in ['ممتاز', 'جيد جدا', 'جيد', 'يحتاج متابعة', 'متعثر'])
+      && isValidOptionalNumber(data, 'overallLevelPercent', 0, 100)
+      && isValidOptionalNumber(data, 'attendancePercent', 0, 100)
+      && isValidOptionalNumber(data, 'attendedCount', 0, 5000)
+      && isValidOptionalNumber(data, 'totalSessions', 0, 5000)
+      && isValidOptionalNumber(data, 'homeworkPercent', 0, 100)
+      && isValidOptionalNumber(data, 'examAvgPercent', 0, 100)
+      && isValidOptionalString(data, 'latestExamTitle', 160)
+      && isValidOptionalNumber(data, 'latestExamPercent', 0, 100)
+      && isValidOptionalString(data, 'latestExamDate', 40)
+      && isValidOptionalString(data, 'teacherFeedbackNote', 500)
+      && isValidOptionalString(data, 'recentAlertTitle', 160)
+      && isValidOptionalString(data, 'recentAlertMessage', 1200)
+      && (!('recentAlertPriority' in data) || data.recentAlertPriority in ['عادي', 'مهم', 'عاجل'])
+      && isValidOptionalString(data, 'recentAlertDate', 40)
+      && isValidOptionalString(data, 'studentCode', 32)
+      && isValidOptionalNumber(data, 'monthlyDue', 0, 1000000)
+      && isValidOptionalNumber(data, 'monthlyPaid', 0, 1000000)
+      && (!('tuitionStatus' in data) || data.tuitionStatus in ['مدفوع', 'جزئي', 'غير مدفوع'])
+      && isValidOptionalString(data, 'dayOneAttendance', 40)
+      && isValidOptionalString(data, 'dayOneEngagement', 40)
+      && isValidOptionalString(data, 'dayOneFocusTopic', 200)
+      && isValidOptionalString(data, 'dayOneWelcomeNote', 400)
+      && isValidOptionalString(data, 'dayOneRecordedDate', 40)
+      && (!('reportUpdatedAt' in data) || data.reportUpdatedAt is timestamp)
+      && data.submittedAt is timestamp;
+    }
+
+    function isValidSiteAppearance(data) {
+      return data.keys().hasAll([
+        'brandName', 'heroTitle', 'primaryColor', 'accentColor', 'canvasColor',
+        'iconStyle', 'cardRadius', 'spacingScale', 'heroTextSize',
+        'showHeroImage', 'showSummaryImage', 'showAccomplishImage', 'showTeacherCard',
+        'sections', 'updatedBy', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'brandName', 'heroTitle', 'heroSubtitle', 'primaryColor', 'accentColor', 'canvasColor',
+        'iconStyle', 'cardRadius', 'spacingScale', 'heroTextSize',
+        'showHeroImage', 'heroImageUrl', 'showSummaryImage', 'summaryImageUrl',
+        'showAccomplishImage', 'accomplishImageUrl', 'showTeacherCard',
+        'teacherName', 'teacherTitle', 'teacherPhotoUrl',
+        'sections', 'visibility', 'copy', 'layoutRevision', 'updatedBy', 'updatedAt'
+      ])
+      && data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 80
+      && data.heroTitle is string && data.heroTitle.size() >= 1 && data.heroTitle.size() <= 160
+      && isValidOptionalString(data, 'heroSubtitle', 500)
+      && data.primaryColor is string && data.primaryColor.size() >= 4 && data.primaryColor.size() <= 24
+      && data.accentColor is string && data.accentColor.size() >= 4 && data.accentColor.size() <= 24
+      && data.canvasColor is string && data.canvasColor.size() >= 4 && data.canvasColor.size() <= 24
+      && data.iconStyle in ['minimal', 'soft_square', 'circle', 'outlined']
+      && data.cardRadius in ['sharp', 'rounded', 'soft']
+      && data.spacingScale in ['compact', 'normal', 'relaxed']
+      && data.heroTextSize in ['medium', 'large', 'xlarge']
+      && data.showHeroImage is bool
+      && isValidOptionalString(data, 'heroImageUrl', 350000)
+      && data.showSummaryImage is bool
+      && isValidOptionalString(data, 'summaryImageUrl', 350000)
+      && data.showAccomplishImage is bool
+      && isValidOptionalString(data, 'accomplishImageUrl', 350000)
+      && data.showTeacherCard is bool
+      && isValidOptionalString(data, 'teacherName', 120)
+      && isValidOptionalString(data, 'teacherTitle', 120)
+      && isValidOptionalString(data, 'teacherPhotoUrl', 200000)
+      && data.sections is list && data.sections.size() >= 1 && data.sections.size() <= 15
+      && data.sections[0] is map
+      && data.sections[0].keys().hasAll(['id', 'label', 'visible', 'size'])
+      && data.sections[0].id is string
+      && data.sections[0].visible is bool
+      && data.sections[0].size in ['compact', 'normal', 'large']
+      && (!('visibility' in data) || (data.visibility is map && data.visibility.size() <= 45))
+      && (!('copy' in data) || (data.copy is map && data.copy.size() <= 80))
+      && isValidOptionalNumber(data, 'layoutRevision', 1, 100)
+      && data.updatedBy is string && data.updatedBy == request.auth.uid
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidClassSession(data) {
+      return data.keys().hasAll([
+        'title', 'gradeLevel', 'sessionDate', 'entries', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'gradeLevel', 'groupName', 'groupId', 'instructorName', 'teacherId',
+        'sessionDate', 'sessionNotes', 'assessmentType', 'enabledCriteria', 'examMaxScore',
+        'entries', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && isValidOptionalString(data, 'groupName', 100)
+      && isValidOptionalString(data, 'groupId', 128)
+      && isValidOptionalString(data, 'instructorName', 120)
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.sessionDate is string && data.sessionDate.size() >= 1 && data.sessionDate.size() <= 40
+      && isValidOptionalString(data, 'sessionNotes', 500)
+      && (!('assessmentType' in data) || data.assessmentType in ['حصة متابعة', 'امتحان حصة', 'تسميع', 'امتحان شامل', 'نشاط تفاعلي'])
+      && (!('enabledCriteria' in data) || (
+        data.enabledCriteria is list &&
+        data.enabledCriteria.size() >= 1 &&
+        data.enabledCriteria.size() <= 10 &&
+        data.enabledCriteria[0] is string
+      ))
+      && isValidOptionalNumber(data, 'examMaxScore', 0, 10000)
+      && data.entries is list && data.entries.size() >= 1 && data.entries.size() <= 150
+      && data.entries[0] is map
+      && data.entries[0].keys().hasAll([
+        'studentId', 'studentName', 'attendance', 'homeworkStatus', 'studiedStatus', 'tuitionPaidAmount'
+      ])
+      && data.entries[0].keys().hasOnly([
+        'studentId', 'studentName', 'studentCode', 'attendance', 'absenceReason',
+        'homeworkStatus', 'studiedStatus', 'tuitionPaidAmount',
+        'feeStatus', 'recitationStatus', 'activityStatus',
+        'examScore', 'examMaxScore', 'examPercentage', 'notes'
+      ])
+      && data.entries[0].studentId is string
+      && data.entries[0].studentName is string
+      && data.entries[0].attendance in ['حضر', 'اعتذر', 'غاب']
+      && data.entries[0].homeworkStatus in ['عمل الواجب', 'لم يعمل الواجب', 'غير مكتمل', 'لا يوجد واجب']
+      && data.entries[0].studiedStatus in ['كان مذاكر', 'نصف مذاكرة', 'لم يذاكر']
+      && data.entries[0].tuitionPaidAmount is number && data.entries[0].tuitionPaidAmount >= 0 && data.entries[0].tuitionPaidAmount <= 1000000
+      && isValidOptionalNumber(data.entries[0], 'examScore', 0, 10000)
+      && isValidOptionalNumber(data.entries[0], 'examMaxScore', 0, 10000)
+      && isValidOptionalNumber(data.entries[0], 'examPercentage', 0, 100)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherAlertRules(rules) {
+      return rules is map
+        && rules.keys().hasOnly([
+          'attendanceRule', 'examRule', 'examThresholdPercent',
+          'recitationRule', 'homeworkRule', 'activityRule',
+          'feesRule', 'includeFullDailyReport'
+        ])
+        && (!('attendanceRule' in rules) || rules.attendanceRule in ['off', 'absent_only', 'absent_or_excused'])
+        && (!('examRule' in rules) || rules.examRule in ['off', 'below_threshold', 'all_scored'])
+        && (!('examThresholdPercent' in rules) || (rules.examThresholdPercent is number && rules.examThresholdPercent >= 1 && rules.examThresholdPercent <= 100))
+        && (!('recitationRule' in rules) || rules.recitationRule in ['off', 'failed_only', 'medium_or_below'])
+        && (!('homeworkRule' in rules) || rules.homeworkRule in ['off', 'not_done_only', 'incomplete_or_below'])
+        && (!('activityRule' in rules) || rules.activityRule in ['off', 'inactive_only', 'limited_or_below'])
+        && (!('feesRule' in rules) || rules.feesRule in ['off', 'unpaid_only', 'unpaid_or_partial'])
+        && (!('includeFullDailyReport' in rules) || rules.includeFullDailyReport is bool);
+    }
+
+    function isValidTeacherProfile(data) {
+      return data.keys().hasAll([
+        'name', 'subject', 'displayOrder', 'isVisible', 'updatedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'name', 'subject', 'title', 'bio', 'highlights', 'phone', 'photoUrl',
+        'displayOrder', 'isVisible', 'hiddenBuiltInTabs', 'activeGrades', 'alertRules',
+        'updatedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+      && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
+      && isValidOptionalString(data, 'title', 120)
+      && isValidOptionalString(data, 'bio', 1500)
+      && isValidOptionalString(data, 'highlights', 600)
+      && isValidOptionalString(data, 'phone', 32)
+      && isValidOptionalString(data, 'photoUrl', 200000)
+      && data.displayOrder is number && data.displayOrder >= 0 && data.displayOrder <= 100
+      && data.isVisible is bool
+      && (!('hiddenBuiltInTabs' in data) || (
+        data.hiddenBuiltInTabs is list
+        && data.hiddenBuiltInTabs.size() <= 6
+        && (data.hiddenBuiltInTabs.size() == 0 || (data.hiddenBuiltInTabs[0] is string && data.hiddenBuiltInTabs[0].size() <= 40))
+      ))
+      && (!('activeGrades' in data) || (
+        data.activeGrades is list
+        && data.activeGrades.size() <= 15
+        && (data.activeGrades.size() == 0 || (data.activeGrades[0] is string && data.activeGrades[0].size() <= 80))
+      ))
+      && (!('alertRules' in data) || isValidTeacherAlertRules(data.alertRules))
+      && data.updatedBy is string && data.updatedBy == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherTask(data) {
+      return data.keys().hasAll([
+        'title', 'category', 'isDone', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'category', 'dueDate', 'isDone', 'teacherId', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+      && data.category in ['تحضير', 'متابعة طالب', 'مصاريف', 'امتحان', 'عام']
+      && isValidOptionalString(data, 'dueDate', 40)
+      && data.isDone is bool
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCenterWhatsAppConfig(data) {
+      return data.keys().hasAll([
+        'centerPhone', 'countryCode', 'launchMode', 'updatedBy', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'centerPhone', 'countryCode', 'launchMode', 'signature', 'updatedBy', 'updatedAt'
+      ])
+      && data.centerPhone is string && data.centerPhone.size() <= 32
+      && data.countryCode is string && data.countryCode.size() >= 1 && data.countryCode.size() <= 8
+      && data.launchMode in ['web', 'app']
+      && isValidOptionalString(data, 'signature', 160)
+      && data.updatedBy is string && data.updatedBy == request.auth.uid
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTopAdminConfig(data) {
+      return data.keys().hasAll(['topAdminEmail', 'updatedBy', 'updatedAt'])
+      && data.keys().hasOnly(['topAdminEmail', 'previousAdminEmail', 'updatedBy', 'updatedAt'])
+      && data.topAdminEmail is string && data.topAdminEmail.size() >= 3 && data.topAdminEmail.size() <= 80
+      && isValidOptionalString(data, 'previousAdminEmail', 80)
+      && data.updatedBy is string && data.updatedBy == request.auth.uid
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidClassGroup(data) {
+      return data.keys().hasAll([
+        'teacherId', 'teacherName', 'subject', 'title', 'gradeLevel',
+        'dayOfWeek', 'timeSlot', 'location', 'isActive', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'teacherId', 'teacherName', 'subject', 'title', 'gradeLevel',
+        'dayOfWeek', 'timeSlot', 'location', 'notes', 'isActive', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.teacherId is string && data.teacherId.size() >= 1 && data.teacherId.size() <= 128
+      && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120
+      && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && data.dayOfWeek is string && data.dayOfWeek.size() >= 1 && data.dayOfWeek.size() <= 40
+      && data.timeSlot is string && data.timeSlot.size() >= 1 && data.timeSlot.size() <= 60
+      && data.location is string && data.location.size() >= 1 && data.location.size() <= 120
+      && isValidOptionalString(data, 'notes', 400)
+      && data.isActive is bool
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentTeacherLink(data) {
+      return data.keys().hasAll([
+        'studentId', 'studentName', 'teacherId', 'teacherName', 'status',
+        'assignedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'studentName', 'teacherId', 'teacherName', 'subject',
+        'groupId', 'groupName', 'status', 'assignedBy', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.studentId)
+      && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
+      && data.teacherId is string && data.teacherId.size() >= 1 && data.teacherId.size() <= 128
+      && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120
+      && isValidOptionalString(data, 'subject', 120)
+      && isValidOptionalString(data, 'groupId', 128)
+      && isValidOptionalString(data, 'groupName', 100)
+      && data.status in ['نشط', 'متوقف', 'منقول']
+      && data.assignedBy is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLogEntry(data) {
+      return data.keys().hasAll([
+        'action', 'targetType', 'targetId', 'targetName',
+        'actorUid', 'actorEmail', 'actorName', 'actorRole', 'summary', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'action', 'targetType', 'targetId', 'targetName', 'teacherId',
+        'actorUid', 'actorEmail', 'actorName', 'actorRole', 'summary', 'createdAt'
+      ])
+      && data.action in [
+        'student_create', 'student_update', 'student_delete',
+        'session_create', 'session_update', 'session_save', 'session_delete',
+        'grade_or_tuition_record', 'alert_create', 'alert_send', 'parent_alert_send',
+        'group_save', 'enrollment_link',
+        'registration_convert', 'registration_update', 'permission_update'
+      ]
+      && data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60
+      && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+      && data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 160
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.actorUid is string && data.actorUid == request.auth.uid
+      && data.actorEmail is string && data.actorEmail.size() >= 1 && data.actorEmail.size() <= 80
+      && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+      && data.actorRole in ['center_admin', 'teacher']
+      && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+      && data.createdAt is timestamp;
+    }
+
+    function isValidSubjectTab(data) {
+      return data.keys().hasAll([
+        'title', 'subjectName', 'showExamNotice', 'showInHome', 'displayOrder',
+        'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'subjectName', 'subtitle', 'imageUrl', 'teacherId', 'teacherName',
+        'studyPlanText', 'examNoticeTitle', 'examNoticeText', 'showExamNotice',
+        'showInHome', 'displayOrder', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+      && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 100
+      && isValidOptionalString(data, 'subtitle', 200)
+      && isValidOptionalString(data, 'imageUrl', 350000)
+      && isValidOptionalString(data, 'teacherId', 128)
+      && isValidOptionalString(data, 'teacherName', 120)
+      && isValidOptionalString(data, 'studyPlanText', 3000)
+      && isValidOptionalString(data, 'examNoticeTitle', 180)
+      && isValidOptionalString(data, 'examNoticeText', 1500)
+      && data.showExamNotice is bool
+      && data.showInHome is bool
+      && data.displayOrder is number && data.displayOrder >= 0 && data.displayOrder <= 100
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSupportMessage(data) {
+      return data.keys().hasAll([
+        'senderName', 'senderRole', 'phone', 'message', 'status', 'submittedAt'
+      ])
+      && data.keys().hasOnly([
+        'senderName', 'senderRole', 'phone', 'subjectName', 'teacherId',
+        'teacherName', 'message', 'status', 'adminReplyNote', 'submittedAt', 'updatedAt'
+      ])
+      && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
+      && data.senderRole in ['طالب', 'ولي أمر', 'زائر']
+      && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 32
+      && isValidOptionalString(data, 'subjectName', 120)
+      && isValidOptionalString(data, 'teacherId', 128)
+      && isValidOptionalString(data, 'teacherName', 120)
+      && data.message is string && data.message.size() >= 1 && data.message.size() <= 1500
+      && data.status in ['جديد', 'تمت القراءة', 'تم الرد']
+      && isValidOptionalString(data, 'adminReplyNote', 500)
+      && data.submittedAt is timestamp
+      && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidTeacherPageTab(data) {
+      return data.keys().hasAll([
+        'teacherId', 'gradeLevel', 'tabKind', 'title', 'completedTopics',
+        'upcomingTopics', 'isVisible', 'displayOrder', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'teacherId', 'gradeLevel', 'tabKind', 'title', 'monthLabel', 'description',
+        'completedTopics', 'upcomingTopics', 'resourceUrl', 'resourceLabel',
+        'isVisible', 'displayOrder', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.teacherId is string && data.teacherId.size() >= 1 && data.teacherId.size() <= 128
+      && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
+      && data.tabKind in ['month', 'custom']
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+      && isValidOptionalString(data, 'monthLabel', 40)
+      && isValidOptionalString(data, 'description', 3000)
+      && data.completedTopics is list && data.completedTopics.size() <= 25
+      && (data.completedTopics.size() == 0 || (data.completedTopics[0] is string && data.completedTopics[0].size() <= 250))
+      && data.upcomingTopics is list && data.upcomingTopics.size() <= 25
+      && (data.upcomingTopics.size() == 0 || (data.upcomingTopics[0] is string && data.upcomingTopics[0].size() <= 250))
+      && isValidOptionalString(data, 'resourceUrl', 500)
+      && isValidOptionalString(data, 'resourceLabel', 120)
+      && data.isVisible is bool
+      && data.displayOrder is number && data.displayOrder >= 0 && data.displayOrder <= 100
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /authorized_teachers/{teacherId} {
+      allow get: if isValidId(teacherId) && isVerifiedUser() && (
+        isPrimaryOwner() ||
+        (request.auth.token.email is string && teacherId == emailToId(request.auth.token.email))
+      );
+      allow list: if isPrimaryOwner();
+      allow create: if isValidId(teacherId)
+        && isPrimaryOwner()
+        && isValidAuthorizedTeacher(incoming(), teacherId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(teacherId)
+        && isPrimaryOwner()
+        && isValidAuthorizedTeacher(incoming(), teacherId)
+        && incoming().email == existing().email
+        && incoming().addedBy == existing().addedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'roleTitle', 'isActive', 'accessRole',
+          'teacherProfileId', 'assignedSubject', 'assignedTeacherName', 'updatedAt'
+        ]);
+      allow delete: if isValidId(teacherId) && isPrimaryOwner();
+    }
+
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && (
+        isCenterAdmin() || (isScopedTeacherAccount() && studentAssignedToCaller(existing()))
+      );
+      allow list: if isCenterAdmin() || (isScopedTeacherAccount() && studentAssignedToCaller(existing()));
+      allow create: if isValidId(studentId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(incoming())
+        && studentAssignedToCaller(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidStudent(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(studentId)
+        && isScopedTeacherAccount()
+        && studentAssignedToCaller(existing())
+        && isValidStudent(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'studentCode', 'gradeLevel', 'groupName',
+          'studentPhone', 'parentName', 'parentPhone', 'academicStatus', 'tuitionStatus',
+          'tuitionAmountDue', 'tuitionAmountPaid', 'attendanceNote', 'generalNote',
+          'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
+          'dayOneWelcomeNote', 'dayOneRecordedDate',
+          'primaryGroupId', 'updatedAt'
+        ]);
+      allow delete: if isValidId(studentId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing());
+    }
+
+    match /student_records/{recordId} {
+      allow get: if isValidId(recordId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(recordId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidStudentRecord(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          exists(/databases/$(database)/documents/students/$(incoming().studentId)) ||
+          existsAfter(/databases/$(database)/documents/students/$(incoming().studentId))
+        );
+      allow update: if isValidId(recordId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing())
+        && isValidStudentRecord(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().studentId == existing().studentId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'studentName', 'recordType', 'title', 'score', 'maxScore',
+          'amount', 'statusLabel', 'dateLabel', 'notes', 'teacherId', 'groupId', 'updatedAt'
+        ]);
+      allow delete: if isValidId(recordId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /parent_alerts/{alertId} {
+      allow get: if isValidId(alertId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(alertId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidParentAlert(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(alertId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing())
+        && isValidParentAlert(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'studentId', 'studentName', 'parentPhone', 'title', 'message',
+          'priority', 'status', 'teacherId', 'updatedAt'
+        ]);
+      allow delete: if isValidId(alertId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /schedules/{scheduleId} {
+      allow get: if isValidId(scheduleId) && (existing().isActive == true || canAccessTeacherData(existing()));
+      allow list: if existing().isActive == true || canAccessTeacherData(existing());
+      allow create: if isValidId(scheduleId)
+        && canAccessTeacherData(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidSchedule(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(scheduleId)
+        && canAccessTeacherData(existing())
+        && isValidSchedule(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'gradeLevel', 'groupName', 'dayOfWeek', 'timeSlot', 'location',
+          'instructor', 'groupId', 'notes', 'isActive', 'updatedAt'
+        ]);
+      allow delete: if isValidId(scheduleId) && canAccessTeacherData(existing());
+    }
+
+    match /accomplishments/{itemId} {
+      allow get: if isValidId(itemId) && (existing().isPublished == true || canAccessTeacherData(existing()));
+      allow list: if existing().isPublished == true || canAccessTeacherData(existing());
+      allow create: if isValidId(itemId)
+        && canAccessTeacherData(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidAccomplishment(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(itemId)
+        && canAccessTeacherData(existing())
+        && isValidAccomplishment(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'gradeLevel', 'monthLabel', 'subjectOrTrack', 'description', 'progressPercent',
+          'dateLabel', 'isPublished', 'updatedAt'
+        ]);
+      allow delete: if isValidId(itemId) && canAccessTeacherData(existing());
+    }
+
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && (existing().isPublished == true || canAccessTeacherData(existing()));
+      allow list: if existing().isPublished == true || canAccessTeacherData(existing());
+      allow create: if isValidId(announcementId)
+        && canAccessTeacherData(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidAnnouncement(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(announcementId)
+        && canAccessTeacherData(existing())
+        && isValidAnnouncement(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'gradeLevel', 'monthLabel', 'category', 'body', 'mediaUrl', 'isPinned', 'isPublished',
+          'dateLabel', 'updatedAt'
+        ]);
+      allow delete: if isValidId(announcementId) && canAccessTeacherData(existing());
+    }
+
+    match /summaries/{summaryId} {
+      allow get: if isValidId(summaryId) && (existing().isPublished == true || canAccessTeacherData(existing()));
+      allow list: if existing().isPublished == true || canAccessTeacherData(existing());
+      allow create: if isValidId(summaryId)
+        && canAccessTeacherData(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidSummary(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(summaryId)
+        && canAccessTeacherData(existing())
+        && isValidSummary(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'subject', 'gradeLevel', 'monthLabel', 'summaryText', 'keyPoints',
+          'resourceUrl', 'dateLabel', 'isPublished', 'updatedAt'
+        ]);
+      allow delete: if isValidId(summaryId) && canAccessTeacherData(existing());
+    }
+
+    match /forms/{formId} {
+      allow get: if isValidId(formId) && (
+        existing().isActive == true ||
+        (isScopedTeacherAccount() && matchesCallerTeacher(existing()))
+      );
+      allow list: if (existing().isActive == true && existing().showInPortal == true) ||
+        (isScopedTeacherAccount() && matchesCallerTeacher(existing()));
+      allow create: if isValidId(formId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidSurveyForm(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(formId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing())
+        && isValidSurveyForm(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().teacherId == existing().teacherId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'description', 'isActive', 'showInPortal', 'askRespondentName',
+          'questions', 'teacherName', 'updatedAt'
+        ]);
+      allow delete: if isValidId(formId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /form_responses/{responseId} {
+      allow get: if isValidId(responseId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow list: if isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow create: if isValidId(responseId)
+        && isValidFormResponse(incoming())
+        && incoming().submittedAt == request.time
+        && exists(/databases/$(database)/documents/forms/$(incoming().formId))
+        && get(/databases/$(database)/documents/forms/$(incoming().formId)).data.isActive == true
+        && (
+          !('teacherId' in get(/databases/$(database)/documents/forms/$(incoming().formId)).data) ||
+          incoming().teacherId == get(/databases/$(database)/documents/forms/$(incoming().formId)).data.teacherId
+        );
+      allow update, delete: if isValidId(responseId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /honors/{honorId} {
+      allow get: if isValidId(honorId) && (existing().isPublished == true || canAccessTeacherData(existing()));
+      allow list: if existing().isPublished == true || canAccessTeacherData(existing());
+      allow create: if isValidId(honorId)
+        && canAccessTeacherData(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidHonor(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(honorId)
+        && canAccessTeacherData(existing())
+        && isValidHonor(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'honoreeName', 'gradeLevel', 'title', 'description', 'tier', 'scorePercent',
+          'dateLabel', 'isPublished', 'updatedAt'
+        ]);
+      allow delete: if isValidId(honorId) && canAccessTeacherData(existing());
+    }
+
+    match /portal_registrations/{regId} {
+      allow get: if isValidId(regId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(regId)
+        && isValidPortalRegistration(incoming())
+        && incoming().status == 'جديد'
+        && incoming().submittedAt == request.time;
+      allow update: if isValidId(regId)
+        && canAccessTeacherData(existing())
+        && isValidPortalRegistration(incoming())
+        && incoming().submittedAt == existing().submittedAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'roleType', 'fullName', 'gradeLevel', 'phone', 'studentName',
+          'subjectName', 'teacherId', 'teacherName', 'enrollmentCardId', 'notes', 'status'
+        ]);
+      allow delete: if isValidId(regId) && canAccessTeacherData(existing());
+    }
+
+    match /enrollment_cards/{cardId} {
+      allow get: if isValidId(cardId);
+      allow list: if isCenterAdmin();
+      allow create: if isValidId(cardId)
+        && isValidEnrollmentCardCreate(incoming())
+        && incoming().status == 'جديد'
+        && incoming().submittedAt == request.time;
+      allow update: if isValidId(cardId)
+        && canAccessTeacherData(existing())
+        && isValidEnrollmentCardUpdate(incoming())
+        && incoming().submittedAt == existing().submittedAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'gradeLevel', 'subjectName', 'teacherId', 'teacherName', 'status',
+          'studentId', 'academicStatus', 'overallLevelPercent', 'attendancePercent',
+          'attendedCount', 'totalSessions', 'homeworkPercent', 'examAvgPercent',
+          'latestExamTitle', 'latestExamPercent', 'latestExamDate', 'teacherFeedbackNote',
+          'recentAlertTitle', 'recentAlertMessage', 'recentAlertPriority', 'recentAlertDate',
+          'studentCode', 'monthlyDue', 'monthlyPaid', 'tuitionStatus',
+          'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
+          'dayOneWelcomeNote', 'dayOneRecordedDate',
+          'reportUpdatedAt'
+        ]);
+      allow delete: if isValidId(cardId) && canAccessTeacherData(existing());
+    }
+
+    match /site_settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if isCenterAdmin();
+      allow create, update: if isValidId(settingId)
+        && isCenterAdmin()
+        && isValidSiteAppearance(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(settingId) && isCenterAdmin();
+    }
+
+    match /class_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(sessionId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidClassSession(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing())
+        && isValidClassSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'gradeLevel', 'groupName', 'groupId', 'instructorName', 'sessionDate', 'sessionNotes',
+          'assessmentType', 'enabledCriteria', 'examMaxScore',
+          'entries', 'updatedAt'
+        ]);
+      allow delete: if isValidId(sessionId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /teacher_profiles/{profileId} {
+      allow get: if isValidId(profileId) && (
+        existing().isVisible == true ||
+        isCenterAdmin() ||
+        (isScopedTeacherAccount() && profileId == callerTeacherId())
+      );
+      allow list: if existing().isVisible == true || isCenterAdmin();
+      allow create: if isValidId(profileId)
+        && (isCenterAdmin() || (isScopedTeacherAccount() && profileId == callerTeacherId()))
+        && isValidTeacherProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(profileId)
+        && (isCenterAdmin() || (isScopedTeacherAccount() && profileId == callerTeacherId()))
+        && isValidTeacherProfile(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'subject', 'title', 'bio', 'highlights', 'phone', 'photoUrl',
+          'displayOrder', 'isVisible', 'hiddenBuiltInTabs', 'activeGrades', 'alertRules',
+          'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if isValidId(profileId) && isCenterAdmin();
+    }
+
+    match /teacher_tasks/{taskId} {
+      allow get: if isValidId(taskId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(taskId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidTeacherTask(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(taskId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing())
+        && isValidTeacherTask(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'dueDate', 'isDone', 'updatedAt'
+        ]);
+      allow delete: if isValidId(taskId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /groups_or_classes/{groupId} {
+      allow get: if isValidId(groupId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(groupId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidClassGroup(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(groupId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing())
+        && incoming().teacherId == existing().teacherId
+        && isValidClassGroup(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'teacherId', 'teacherName', 'subject', 'title', 'gradeLevel',
+          'dayOfWeek', 'timeSlot', 'location', 'notes', 'isActive', 'updatedAt'
+        ]);
+      allow delete: if isValidId(groupId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /student_teacher/{linkId} {
+      allow get: if isValidId(linkId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(linkId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(incoming())
+        && incoming().assignedBy == request.auth.uid
+        && isValidStudentTeacherLink(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(linkId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing())
+        && incoming().teacherId == existing().teacherId
+        && incoming().studentId == existing().studentId
+        && incoming().assignedBy == existing().assignedBy
+        && isValidStudentTeacherLink(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'groupId', 'groupName', 'status', 'updatedAt'
+        ]);
+      allow delete: if isValidId(linkId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(logId)
+        && canAccessTeacherData(incoming())
+        && isValidAuditLogEntry(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /center_settings/top_admin {
+      allow get: if isPrimaryOwner();
+      allow list: if isPrimaryOwner();
+      allow create, update: if isPrimaryOwner()
+        && isValidTopAdminConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /center_settings/whatsapp {
+      allow get: if isAdmin();
+      allow list: if isCenterAdmin();
+      allow create, update: if isCenterAdmin()
+        && isValidCenterWhatsAppConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isCenterAdmin();
+    }
+
+    match /subject_tabs/{tabId} {
+      allow get: if isValidId(tabId);
+      allow list: if true;
+      allow create: if isValidId(tabId)
+        && canAccessTeacherData(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidSubjectTab(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(tabId)
+        && canAccessTeacherData(existing())
+        && isValidSubjectTab(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'subjectName', 'subtitle', 'imageUrl', 'teacherId', 'teacherName',
+          'studyPlanText', 'examNoticeTitle', 'examNoticeText', 'showExamNotice',
+          'showInHome', 'displayOrder', 'updatedAt'
+        ]);
+      allow delete: if isValidId(tabId) && canAccessTeacherData(existing());
+    }
+
+    match /support_messages/{messageId} {
+      allow get: if isValidId(messageId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow list: if isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow create: if isValidId(messageId)
+        && isValidSupportMessage(incoming())
+        && incoming().status == 'جديد'
+        && incoming().submittedAt == request.time;
+      allow update: if isValidId(messageId)
+        && isScopedTeacherAccount()
+        && matchesCallerTeacher(existing())
+        && isValidSupportMessage(incoming())
+        && incoming().submittedAt == existing().submittedAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'adminReplyNote', 'teacherId', 'teacherName', 'updatedAt'
+        ]);
+      allow delete: if isValidId(messageId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+    }
+
+    match /teacher_page_tabs/{tabId} {
+      allow get: if isValidId(tabId) && (existing().isVisible == true || canAccessTeacherData(existing()));
+      allow list: if existing().isVisible == true || canAccessTeacherData(existing());
+      allow create: if isValidId(tabId)
+        && canAccessTeacherData(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidTeacherPageTab(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(tabId)
+        && canAccessTeacherData(existing())
+        && isValidTeacherPageTab(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().teacherId == existing().teacherId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'gradeLevel', 'tabKind', 'title', 'monthLabel', 'description',
+          'completedTopics', 'upcomingTopics', 'resourceUrl', 'resourceLabel',
+          'isVisible', 'displayOrder', 'updatedAt'
+        ]);
+      allow delete: if isValidId(tabId) && canAccessTeacherData(existing());
+    }
+  }
+}

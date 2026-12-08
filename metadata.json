@@ -1,0 +1,8 @@
+{
+  "name": "نيو أكاديمي | New Academy",
+  "description": "البوابة التعليمية المتكاملة لسنتر نيو أكاديمي — جدول الحصص، ملخصات الدروس، متابعة الطلاب واستطلاعات الرأي.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
