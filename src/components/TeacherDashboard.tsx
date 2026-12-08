@@ -697,10 +697,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         );
       } else if (code === 'auth/unauthorized-domain') {
         setAuthError(
-          'هذا النطاق غير مضاف في قائمة النطاقات المصرح بها داخل إعدادات Firebase Authentication.'
+          `هذا النطاق (${typeof window !== 'undefined' ? window.location.hostname : ''}) غير مضاف في قائمة النطاقات المصرح بها داخل إعدادات Firebase Authentication.`
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setAuthError(
+          'تعذر الوصول إلى خادم التحقق من حساب جوجل (Firebase Auth). إذا كان المتصفح يحجب النوافذ المنبثقة أو الإضافات تمنع الاتصال بجوجل، يرجى تعطيل مانع الإعلانات والمحاولة مرة أخرى.'
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setAuthError(
+          'تسجيل الدخول بحساب جوجل غير مفعّل في مشروع Firebase الحالي.'
         );
       } else {
-        setAuthError('تعذر إتمام تسجيل الدخول بحساب جوجل. يرجى المحاولة مرة أخرى.');
+        setAuthError(
+          `تعذر إتمام تسجيل الدخول بحساب جوجل${code ? ` (${code})` : ''}. يرجى المحاولة مرة أخرى.`
+        );
       }
     } finally {
       setSigningIn(false);
@@ -846,6 +856,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         matchesTeacherOwnership(m.teacherId, scopedTeacher, m.teacherName, m.subjectName)
     );
   }, [supportMessages, scopedTeacher]);
+
+  const sheetForms = useMemo(() => {
+    if (!scopedTeacher) return forms;
+    return forms.filter((f) => !f.teacherId || f.teacherId === scopedTeacher.id);
+  }, [forms, scopedTeacher]);
+
+  const sheetResponses = useMemo(() => {
+    if (!scopedTeacher) return responses;
+    return responses.filter((r) => !r.teacherId || r.teacherId === scopedTeacher.id);
+  }, [responses, scopedTeacher]);
 
   // Automatically route new portal registrations straight into the logged-in teacher's dedicated sheet (idempotent)
   useEffect(() => {
@@ -1376,16 +1396,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const pendingParentAlertsCount = scopedAlerts.filter((a) => a.status === 'جديد').length;
   const unreadSupportCount = scopedSupportMessages.filter((m) => m.status === 'جديد').length;
-
-  const sheetForms = useMemo(() => {
-    if (!scopedTeacher) return forms;
-    return forms.filter((f) => !f.teacherId || f.teacherId === scopedTeacher.id);
-  }, [forms, scopedTeacher]);
-
-  const sheetResponses = useMemo(() => {
-    if (!scopedTeacher) return responses;
-    return responses.filter((r) => !r.teacherId || r.teacherId === scopedTeacher.id);
-  }, [responses, scopedTeacher]);
 
   const navItems: {
     id: TeacherSection;
