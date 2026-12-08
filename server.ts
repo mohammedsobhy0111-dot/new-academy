@@ -30,7 +30,7 @@ interface AuthenticatedRequest extends Request {
   boundTeacherProfileId?: string;
 }
 
-const PRIMARY_ADMIN_EMAIL = 'mohammedsobhy0111@gmail.com';
+const PRIMARY_ADMIN_EMAILS = ['mohammedsobhy0111@gmail.com', 'mohammedsobhy752@gmail.com'];
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
@@ -119,11 +119,11 @@ async function isCallerTopAdminViaRest(
       return configured.length > 0 && configured === email;
     }
     if (resp.status === 404) {
-      return email === PRIMARY_ADMIN_EMAIL;
+      return PRIMARY_ADMIN_EMAILS.includes(email);
     }
     return false;
   } catch {
-    return email === PRIMARY_ADMIN_EMAIL;
+    return PRIMARY_ADMIN_EMAILS.includes(email);
   }
 }
 

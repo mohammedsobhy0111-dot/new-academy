@@ -1223,6 +1223,140 @@ export function computeStudentMetrics(
   };
 }
 
+export const CALENDAR_MONTH_NAME_TO_NUMBER: Record<string, number> = {
+  يناير: 1,
+  فبراير: 2,
+  مارس: 3,
+  أبريل: 4,
+  مايو: 5,
+  يونيو: 6,
+  يوليو: 7,
+  أغسطس: 8,
+  سبتمبر: 9,
+  أكتوبر: 10,
+  نوفمبر: 11,
+  ديسمبر: 12,
+};
+
+export interface StudentMonthlyMetrics {
+  year: number;
+  monthNumber: number;
+  monthName: string;
+  monthPrefix: string;
+  totalSessions: number;
+  attendedCount: number;
+  excusedCount: number;
+  absentCount: number;
+  attendancePercent: number | null;
+  homeworkPercent: number | null;
+  recitationPercent: number | null;
+  activityPercent: number | null;
+  studiedPercent: number | null;
+  engagementPercent: number | null;
+  examCount: number;
+  examAvgPercent: number | null;
+  comprehensiveExamCount: number;
+  comprehensiveAvgPercent: number | null;
+  monthlyPaidAmount: number;
+  overallLevelPercent: number | null;
+  levelLabel: AcademicStatus | null;
+  exams: StudentPerformanceExamItem[];
+}
+
+export function getMonthPrefix(year: number, monthNumber: number): string {
+  const mm = String(Math.max(1, Math.min(12, Math.trunc(monthNumber)))).padStart(2, '0');
+  return `${Math.trunc(year)}-${mm}`;
+}
+
+export function computeStudentMonthlyMetrics(
+  studentId: string,
+  sessions: ClassSession[],
+  records: StudentRecord[],
+  year: number,
+  monthNumber: number
+): StudentMonthlyMetrics {
+  const monthPrefix = getMonthPrefix(year, monthNumber);
+  const monthName = CALENDAR_MONTH_NAMES[monthNumber] || 'غير محدد';
+
+  const monthSessions = sessions.filter((s) => (s.sessionDate || '').startsWith(monthPrefix));
+  const monthRecords = records.filter(
+    (r) => r.studentId === studentId && (r.dateLabel || '').startsWith(monthPrefix)
+  );
+
+  const base = computeStudentMetrics(studentId, monthSessions, monthRecords);
+
+  let recitationEvaluated = 0;
+  let recitationSum = 0;
+  let activityEvaluated = 0;
+  let activitySum = 0;
+  let studiedEvaluated = 0;
+  let studiedSum = 0;
+  let sessionPaidSum = 0;
+
+  monthSessions.forEach((sess) => {
+    const entry = sess.entries.find((e) => e.studentId === studentId);
+    if (!entry) return;
+    const criteria = sess.enabledCriteria || ['attendance', 'homework', 'studied'];
+
+    if (criteria.includes('studied')) {
+      studiedEvaluated += 1;
+      if (entry.studiedStatus === 'كان مذاكر') studiedSum += 100;
+      else if (entry.studiedStatus === 'نصف مذاكرة') studiedSum += 50;
+    }
+
+    if (criteria.includes('recitation') || entry.recitationStatus) {
+      if (entry.recitationStatus) {
+        recitationEvaluated += 1;
+        if (entry.recitationStatus === 'أتقن التسميع') recitationSum += 100;
+        else if (entry.recitationStatus === 'تسميع متوسط') recitationSum += 60;
+      }
+    }
+
+    if (criteria.includes('activity') || entry.activityStatus) {
+      if (entry.activityStatus) {
+        activityEvaluated += 1;
+        if (entry.activityStatus === 'تفاعل ممتاز') activitySum += 100;
+        else if (entry.activityStatus === 'متفاعل') activitySum += 80;
+        else if (entry.activityStatus === 'مشاركة محدودة') activitySum += 45;
+      }
+    }
+
+    if (Number(entry.tuitionPaidAmount) > 0) {
+      sessionPaidSum += Number(entry.tuitionPaidAmount) || 0;
+    }
+  });
+
+  const recordPaidSum = monthRecords
+    .filter((r) => r.recordType === 'tuition_payment')
+    .reduce((acc, r) => acc + (Number(r.amount) || 0), 0);
+
+  return {
+    year,
+    monthNumber,
+    monthName,
+    monthPrefix,
+    totalSessions: base.totalSessions,
+    attendedCount: base.attendedCount,
+    excusedCount: base.excusedCount,
+    absentCount: base.absentCount,
+    attendancePercent: base.attendancePercent,
+    homeworkPercent: base.homeworkPercent,
+    recitationPercent:
+      recitationEvaluated > 0 ? Math.round(recitationSum / recitationEvaluated) : null,
+    activityPercent: activityEvaluated > 0 ? Math.round(activitySum / activityEvaluated) : null,
+    studiedPercent: studiedEvaluated > 0 ? Math.round(studiedSum / studiedEvaluated) : null,
+    engagementPercent: base.engagementPercent,
+    examCount: base.examCount,
+    examAvgPercent: base.examAvgPercent,
+    comprehensiveExamCount: base.comprehensiveExamCount,
+    comprehensiveAvgPercent: base.comprehensiveAvgPercent,
+    monthlyPaidAmount: sessionPaidSum + recordPaidSum,
+    overallLevelPercent: base.overallLevelPercent,
+    levelLabel: base.levelLabel,
+    exams: base.recentExams,
+  };
+}
+
 export type TeacherBuiltInTabId = 'schedules' | 'months' | 'summaries' | 'exams_honors';
 
 export const TEACHER_BUILT_IN_TABS: { id: TeacherBuiltInTabId; label: string; hint: string }[] = [

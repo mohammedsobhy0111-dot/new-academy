@@ -39,6 +39,7 @@ import {
   db,
   googleProvider,
   handleFirestoreError,
+  isBootstrapAdminEmail,
   OperationType,
 } from '../firebase';
 import {
@@ -121,7 +122,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   authReady,
   onPreviewForm,
 }) => {
-  const [section, setSection] = useState<TeacherSection>('overview');
+  const [section, setSection] = useState<TeacherSection>('students');
   const [contentTab, setContentTab] = useState<ContentSubTab>('announcements');
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
@@ -245,9 +246,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           if (stored) {
             activeTopEmail = stored;
             matchedTop = normalizedUserEmail === stored;
+          } else {
+            matchedTop = isBootstrapAdminEmail(normalizedUserEmail);
           }
         } else {
-          matchedTop = normalizedUserEmail === ADMIN_EMAIL.toLowerCase();
+          matchedTop = isBootstrapAdminEmail(normalizedUserEmail);
         }
       } catch {
         // Permission denied means user is not the designated Top Admin
@@ -256,11 +259,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       if (cancelled) return;
       if (matchedTop) {
+        const defaultSheetId = DEFAULT_TEACHER_PROFILES[0]?.id || 'tch_mohammed_sobhy';
         setResolvedTopAdminEmail(activeTopEmail);
         setIsTopOwner(true);
         setIsAllowlistedTeacher(true);
         setAuthRecord(null);
-        setActiveTeacherId(null);
+        setActiveTeacherId((prev) => prev || defaultSheetId);
+        setSelectedSheetTeacherId((prev) => prev || defaultSheetId);
+        setSection('students');
         setCheckingAccess(false);
         return;
       }
@@ -278,10 +284,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             data.accessRole === 'center_admin' || (!data.accessRole && !data.teacherProfileId);
           if (data.isActive && !hasAdminRole && data.teacherProfileId) {
             setActiveTeacherId(data.teacherProfileId);
-            setSection('overview');
+            setSelectedSheetTeacherId(data.teacherProfileId);
+            setSection('students');
           } else {
-            setActiveTeacherId(null);
-            setSection('overview');
+            const defaultSheetId = DEFAULT_TEACHER_PROFILES[0]?.id || 'tch_mohammed_sobhy';
+            setActiveTeacherId((prev) => prev || defaultSheetId);
+            setSelectedSheetTeacherId((prev) => prev || defaultSheetId);
+            setSection('students');
           }
         } else {
           setAuthRecord(null);
@@ -552,6 +561,40 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               },
               (err) => handleFirestoreError(err, OperationType.LIST, 'teacher_profiles')
             ),
+            onSnapshot(
+              query(collection(db, 'support_messages'), limit(200)),
+              (snap) => {
+                const list = snap.docs.map((d) => ({
+                  id: d.id,
+                  ...(d.data() as Omit<SupportMessage, 'id'>),
+                }));
+                list.sort((a, b) => {
+                  const ta = a.submittedAt?.toMillis ? a.submittedAt.toMillis() : 0;
+                  const tb = b.submittedAt?.toMillis ? b.submittedAt.toMillis() : 0;
+                  return tb - ta;
+                });
+                setSupportMessages(list);
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, 'support_messages')
+            ),
+            onSnapshot(
+              query(collection(db, 'forms'), limit(100)),
+              (snap) => {
+                setForms(
+                  snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SurveyForm, 'id'>) }))
+                );
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, 'forms')
+            ),
+            onSnapshot(
+              query(collection(db, 'form_responses'), limit(200)),
+              (snap) => {
+                setResponses(
+                  snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FormResponse, 'id'>) }))
+                );
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, 'form_responses')
+            ),
           ]
         : [
             onSnapshot(
@@ -612,12 +655,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             ),
           ]),
     ];
-
-    if (isCenterAdmin) {
-      setSupportMessages([]);
-      setForms([]);
-      setResponses([]);
-    }
 
     if (isPrimaryOwner) {
       unsubs.push(
@@ -691,7 +728,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return Array.from(byId.values()).sort((a, b) => a.displayOrder - b.displayOrder);
   }, [teacherProfiles]);
 
-  const effectiveTeacherId = !isCenterAdmin ? boundProfileId : null;
+  const effectiveTeacherId = !isCenterAdmin
+    ? boundProfileId
+    : activeTeacherId || selectedSheetTeacherId || mergedTeacherProfiles[0]?.id || null;
 
   const activeTeacherProfile = useMemo(() => {
     if (!effectiveTeacherId) return null;
@@ -1338,117 +1377,113 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const pendingParentAlertsCount = scopedAlerts.filter((a) => a.status === 'جديد').length;
   const unreadSupportCount = scopedSupportMessages.filter((m) => m.status === 'جديد').length;
 
+  const sheetForms = useMemo(() => {
+    if (!scopedTeacher) return forms;
+    return forms.filter((f) => !f.teacherId || f.teacherId === scopedTeacher.id);
+  }, [forms, scopedTeacher]);
+
+  const sheetResponses = useMemo(() => {
+    if (!scopedTeacher) return responses;
+    return responses.filter((r) => !r.teacherId || r.teacherId === scopedTeacher.id);
+  }, [responses, scopedTeacher]);
+
   const navItems: {
     id: TeacherSection;
     label: string;
     icon: React.ReactNode;
     badgeCount?: number;
-  }[] = scopedTeacher
-    ? [
-        {
-          id: 'overview',
-          label: 'مسار العمل والبحث بالكود',
-          icon: <LayoutDashboard className="w-4 h-4" />,
-        },
-        {
-          id: 'students',
-          label: `شيت الطلاب والكود (${scopedStudents.length})`,
-          icon: <Users className="w-4 h-4" />,
-        },
-        {
-          id: 'sessions',
-          label: `الحصص والامتحان والغياب (${scopedOverviewSessions.length})`,
-          icon: <ClipboardCheck className="w-4 h-4" />,
-        },
-        {
-          id: 'parent_alerts',
-          label: 'تنبيهات أولياء الأمور (واتساب)',
-          icon: <BellRing className="w-4 h-4" />,
-          badgeCount: pendingParentAlertsCount,
-        },
-        {
-          id: 'manual',
-          label: `المصاريف والدرجات (${scopedRecords.length})`,
-          icon: <FilePlus2 className="w-4 h-4" />,
-        },
-        {
-          id: 'groups',
-          label: `المجموعات والربط (${scopedGroups.length})`,
-          icon: <Layers className="w-4 h-4" />,
-        },
-        {
-          id: 'surveys',
-          label: `الفورم والاستطلاعات (${forms.length})`,
-          icon: <ClipboardList className="w-4 h-4" />,
-        },
-        {
-          id: 'teacher_page_tabs',
-          label: 'تابات وشهور صفحتي',
-          icon: <Layers className="w-4 h-4" />,
-        },
-        {
-          id: 'subject_tabs',
-          label: 'تبويبات المادة والخطط والصور',
-          icon: <BookOpen className="w-4 h-4" />,
-        },
-        {
-          id: 'content',
-          label: 'المواعيد والملخصات والإنجازات',
-          icon: <BookOpen className="w-4 h-4" />,
-        },
-        {
-          id: 'honors',
-          label: `أوائل الطلاب والتكريمات (${scopedHonors.length})`,
-          icon: <Award className="w-4 h-4" />,
-        },
-        {
-          id: 'support_inbox',
-          label: 'رسائل الدعم الواردة لي',
-          icon: <MessageSquare className="w-4 h-4" />,
-          badgeCount: unreadSupportCount,
-        },
-        {
-          id: 'registrations',
-          label: `طلبات التسجيل (${scopedOverviewRegistrations.length})`,
-          icon: <UserPlus className="w-4 h-4" />,
-        },
-        {
-          id: 'teachers',
-          label: 'ملفي وكلمة المرور',
-          icon: <GraduationCap className="w-4 h-4" />,
-        },
-      ]
-    : [
-        {
-          id: 'overview',
-          label: 'لوحة الإجماليات والتقارير',
-          icon: <LayoutDashboard className="w-4 h-4" />,
-        },
-        {
-          id: 'content',
-          label: 'حاجات تهمك',
-          icon: <BookOpen className="w-4 h-4" />,
-        },
-        {
-          id: 'appearance',
-          label: 'تصميم وإظهار/إخفاء الأقسام',
-          icon: <Palette className="w-4 h-4" />,
-        },
-        {
-          id: 'teachers',
-          label: 'إدارة المعلمين وكلمات المرور',
-          icon: <GraduationCap className="w-4 h-4" />,
-        },
-        ...(isPrimaryOwner
-          ? [
-              {
-                id: 'access' as TeacherSection,
-                label: 'صلاحيات المعلمين والإدارة العليا',
-                icon: <ShieldCheck className="w-4 h-4" />,
-              },
-            ]
-          : []),
-      ];
+  }[] = [
+    {
+      id: 'students',
+      label: `شيت الطلاب والسنوات والشهور (${scopedStudents.length})`,
+      icon: <Users className="w-4 h-4" />,
+    },
+    {
+      id: 'sessions',
+      label: `الحصص والامتحان والغياب (${scopedOverviewSessions.length})`,
+      icon: <ClipboardCheck className="w-4 h-4" />,
+    },
+    {
+      id: 'parent_alerts',
+      label: 'التقارير وتنبيهات الواتساب',
+      icon: <BellRing className="w-4 h-4" />,
+      badgeCount: pendingParentAlertsCount,
+    },
+    {
+      id: 'manual',
+      label: `المصاريف والدرجات (${scopedRecords.length})`,
+      icon: <FilePlus2 className="w-4 h-4" />,
+    },
+    {
+      id: 'groups',
+      label: `المجموعات والربط (${scopedGroups.length})`,
+      icon: <Layers className="w-4 h-4" />,
+    },
+    {
+      id: 'overview',
+      label: isCenterAdmin ? 'إدارة السنتر والتقارير العامة' : 'مسار العمل والبحث بالكود',
+      icon: <LayoutDashboard className="w-4 h-4" />,
+    },
+    {
+      id: 'surveys',
+      label: `الفورم والاستطلاعات (${sheetForms.length})`,
+      icon: <ClipboardList className="w-4 h-4" />,
+    },
+    {
+      id: 'teacher_page_tabs',
+      label: 'تابات وشهور صفحتي',
+      icon: <Layers className="w-4 h-4" />,
+    },
+    {
+      id: 'subject_tabs',
+      label: 'تبويبات المادة والخطط والصور',
+      icon: <BookOpen className="w-4 h-4" />,
+    },
+    {
+      id: 'content',
+      label: isCenterAdmin ? 'المواعيد والملخصات وحاجات تهمك' : 'المواعيد والملخصات والإنجازات',
+      icon: <BookOpen className="w-4 h-4" />,
+    },
+    {
+      id: 'honors',
+      label: `أوائل الطلاب والتكريمات (${scopedHonors.length})`,
+      icon: <Award className="w-4 h-4" />,
+    },
+    {
+      id: 'support_inbox',
+      label: 'رسائل الدعم الواردة',
+      icon: <MessageSquare className="w-4 h-4" />,
+      badgeCount: unreadSupportCount,
+    },
+    {
+      id: 'registrations',
+      label: `طلبات التسجيل (${scopedOverviewRegistrations.length})`,
+      icon: <UserPlus className="w-4 h-4" />,
+    },
+    {
+      id: 'teachers',
+      label: isCenterAdmin ? 'إدارة المعلمين وكلمات المرور' : 'ملفي وكلمة المرور',
+      icon: <GraduationCap className="w-4 h-4" />,
+    },
+    ...(isCenterAdmin
+      ? [
+          {
+            id: 'appearance' as TeacherSection,
+            label: 'تصميم وإظهار/إخفاء الأقسام',
+            icon: <Palette className="w-4 h-4" />,
+          },
+        ]
+      : []),
+    ...(isPrimaryOwner
+      ? [
+          {
+            id: 'access' as TeacherSection,
+            label: 'صلاحيات المعلمين والإدارة العليا',
+            icon: <ShieldCheck className="w-4 h-4" />,
+          },
+        ]
+      : []),
+  ];
 
   const isEmptyCenter =
     isCenterAdmin &&
@@ -1666,7 +1701,43 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
         {/* Main Workspace Content */}
         <main className="flex-1 min-w-0 w-full space-y-4">
-          {scopedTeacher && (
+          {isCenterAdmin && mergedTeacherProfiles.length > 0 && (
+            <div className="bg-[#0B3B32] text-white rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs">
+                <GraduationCap className="w-4 h-4 text-[#F5D08A] shrink-0" />
+                <span>
+                  الشيت النشط:{' '}
+                  <strong className="text-[#F5D08A]">
+                    {scopedTeacher ? `${scopedTeacher.name} (${scopedTeacher.subject})` : 'الإدارة العامة'}
+                  </strong>
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {mergedTeacherProfiles.map((tp) => {
+                  const activeSheet = effectiveTeacherId === tp.id;
+                  return (
+                    <button
+                      key={tp.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTeacherId(tp.id);
+                        setSelectedSheetTeacherId(tp.id);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                        activeSheet
+                          ? 'bg-[#F5D08A] text-[#0B3B32]'
+                          : 'bg-white/10 text-white hover:bg-white/20'
+                      }`}
+                    >
+                      {tp.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {!isCenterAdmin && scopedTeacher && (
             <div className="bg-[#0B3B32] text-white rounded-xl px-5 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 text-xs">
                 <GraduationCap className="w-4 h-4 text-[#F5D08A]" />
@@ -1681,17 +1752,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           {section === 'overview' && (
             <TeacherOverview
               teacherDisplayName={scopedTeacher?.name || user.displayName || user.email || 'المعلم'}
-              scopedTeacher={scopedTeacher}
+              scopedTeacher={isCenterAdmin ? null : scopedTeacher}
               isCenterAdmin={isCenterAdmin}
               isPrimaryOwner={isPrimaryOwner}
-              groupsCount={scopedGroups.length}
-              groups={scopedGroups}
-              studentLinks={scopedLinks}
-              students={scopedStudents}
-              records={scopedRecords}
-              sessions={scopedOverviewSessions}
-              schedules={scopedOverviewSchedules}
-              parentAlerts={scopedAlerts}
+              groupsCount={isCenterAdmin ? groups.length : scopedGroups.length}
+              groups={isCenterAdmin ? groups : scopedGroups}
+              studentLinks={isCenterAdmin ? studentLinks : scopedLinks}
+              students={isCenterAdmin ? students : scopedStudents}
+              records={isCenterAdmin ? records : scopedRecords}
+              sessions={isCenterAdmin ? sessions : scopedOverviewSessions}
+              schedules={isCenterAdmin ? schedules : scopedOverviewSchedules}
+              parentAlerts={isCenterAdmin ? parentAlerts : scopedAlerts}
               teacherProfiles={mergedTeacherProfiles}
               isEmptyCenter={isEmptyCenter}
               seeding={seeding}
@@ -1708,12 +1779,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 setPrefillStudentId(studentId);
                 setSection('students');
               }}
+              onOpenTeacherSheet={(tid) => handleSelectTeacherProfile(tid, 'students')}
               ownerId={user.uid}
               auditActor={auditActor}
             />
           )}
 
-          {section === 'groups' && scopedTeacher && (
+          {section === 'groups' && (
             <GroupsAndRosterManager
               groups={scopedGroups}
               links={scopedLinks}
@@ -1721,13 +1793,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               teacherProfiles={mergedTeacherProfiles}
               auditLogs={scopedAuditLogs}
               scopedTeacher={scopedTeacher}
-              isCenterAdmin={false}
+              isCenterAdmin={isCenterAdmin}
               ownerId={user.uid}
               auditActor={auditActor}
             />
           )}
 
-          {section === 'sessions' && scopedTeacher && (
+          {section === 'sessions' && (
             <SessionTrackerManager
               sessions={scopedOverviewSessions}
               students={scopedStudents}
@@ -1751,20 +1823,25 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             />
           )}
 
-          {section === 'students' && scopedTeacher && (
+          {section === 'students' && (
             <StudentManager
-              students={scopedStudents}
-              records={scopedRecords}
-              sessions={scopedOverviewSessions}
-              groups={scopedGroups}
-              studentLinks={scopedLinks}
-              registrations={scopedOverviewRegistrations}
-              parentAlerts={scopedAlerts}
+              students={isCenterAdmin ? students : scopedStudents}
+              records={isCenterAdmin ? records : scopedRecords}
+              sessions={isCenterAdmin ? sessions : scopedOverviewSessions}
+              groups={isCenterAdmin ? groups : scopedGroups}
+              studentLinks={isCenterAdmin ? studentLinks : scopedLinks}
+              registrations={isCenterAdmin ? registrations : scopedOverviewRegistrations}
+              parentAlerts={isCenterAdmin ? parentAlerts : scopedAlerts}
               teacherProfiles={mergedTeacherProfiles}
-              scopedTeacher={scopedTeacher}
-              isCenterAdmin={false}
-              selectedSheetTeacherId={selectedSheetTeacherId}
-              onSelectSheetTeacherId={(teacherId) => setSelectedSheetTeacherId(teacherId)}
+              scopedTeacher={isCenterAdmin ? null : scopedTeacher}
+              isCenterAdmin={isCenterAdmin}
+              selectedSheetTeacherId={selectedSheetTeacherId || effectiveTeacherId}
+              onSelectSheetTeacherId={(teacherId) => {
+                setSelectedSheetTeacherId(teacherId);
+                if (teacherId && teacherId !== 'all') {
+                  setActiveTeacherId(teacherId);
+                }
+              }}
               prefillStudentId={prefillStudentId}
               onClearPrefillStudent={() => setPrefillStudentId(null)}
               onOpenAttendanceSheet={(teacherId, gradeLevel) => {
@@ -1777,20 +1854,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             />
           )}
 
-          {section === 'registrations' && scopedTeacher && (
+          {section === 'registrations' && (
             <RegistrationsManager
               registrations={scopedOverviewRegistrations}
               students={scopedStudents}
               studentLinks={scopedLinks}
               teacherProfiles={mergedTeacherProfiles}
               scopedTeacher={scopedTeacher}
-              isCenterAdmin={false}
+              isCenterAdmin={isCenterAdmin}
               auditActor={auditActor}
               ownerId={user.uid}
             />
           )}
 
-          {section === 'manual' && scopedTeacher && (
+          {section === 'manual' && (
             <ManualLedger
               students={scopedStudents}
               records={scopedRecords}
@@ -1800,7 +1877,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             />
           )}
 
-          {section === 'honors' && scopedTeacher && (
+          {section === 'honors' && (
             <PortalContentManager
               activeTab="honors"
               onChangeTab={setContentTab}
@@ -1815,7 +1892,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             />
           )}
 
-          {section === 'parent_alerts' && scopedTeacher && (
+          {section === 'parent_alerts' && (
             <ParentAlertsManager
               alerts={scopedAlerts}
               students={scopedStudents}
@@ -1824,7 +1901,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               registrations={scopedOverviewRegistrations}
               whatsAppConfig={whatsAppConfig}
               scopedTeacher={scopedTeacher}
-              isCenterAdmin={false}
+              isCenterAdmin={isCenterAdmin}
               auditActor={auditActor}
               ownerId={user.uid}
             />
@@ -1835,7 +1912,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               profiles={teacherProfiles}
               ownerId={user.uid}
               isPrimaryOwner={isCenterAdmin}
-              scopedTeacherId={effectiveTeacherId}
+              scopedTeacherId={isCenterAdmin ? null : effectiveTeacherId}
               configuredPasscodeIds={configuredPasscodeIds}
               onRefreshPasscodes={() => void refreshPasscodeStatus()}
             />
@@ -1844,18 +1921,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           {section === 'content' && (
             <PortalContentManager
               activeTab={
-                !scopedTeacher
-                  ? 'announcements'
-                  : contentTab === 'honors' || contentTab === 'announcements'
-                  ? 'schedules'
+                contentTab === 'honors'
+                  ? isCenterAdmin
+                    ? 'announcements'
+                    : 'schedules'
                   : contentTab
               }
-              lockTabTo={!scopedTeacher ? 'announcements' : undefined}
               onChangeTab={setContentTab}
               hideHonorsTab
               schedules={scopedOverviewSchedules}
               accomplishments={scopedAccomplishments}
-              announcements={scopedAnnouncements}
+              announcements={isCenterAdmin ? announcements : scopedAnnouncements}
               summaries={scopedSummaries}
               honors={scopedHonors}
               scopedTeacher={scopedTeacher}
@@ -1863,24 +1939,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             />
           )}
 
-          {section === 'teacher_page_tabs' && scopedTeacher && (
+          {section === 'teacher_page_tabs' && (
             <TeacherPageTabsManager
               pageTabs={teacherPageTabs}
               teacherProfiles={mergedTeacherProfiles}
               savedTeacherDocIds={new Set(teacherProfiles.map((p) => p.id))}
               scopedTeacher={scopedTeacher}
-              isCenterAdmin={false}
+              isCenterAdmin={isCenterAdmin}
               ownerId={user.uid}
             />
           )}
 
-          {section === 'subject_tabs' && scopedTeacher && (
+          {section === 'subject_tabs' && (
             <SubjectTabsManager
               tabs={subjectTabs}
               summaries={scopedSummaries}
               teacherProfiles={mergedTeacherProfiles}
               scopedTeacher={scopedTeacher}
-              isCenterAdmin={false}
+              isCenterAdmin={isCenterAdmin}
               ownerId={user.uid}
               onOpenContentTab={(subTab) => {
                 setContentTab(subTab);
@@ -1889,28 +1965,28 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             />
           )}
 
-          {section === 'support_inbox' && scopedTeacher && (
+          {section === 'support_inbox' && (
             <SupportInboxManager
-              messages={scopedSupportMessages}
+              messages={isCenterAdmin ? supportMessages : scopedSupportMessages}
               whatsAppConfig={whatsAppConfig}
             />
           )}
 
-          {section === 'surveys' && scopedTeacher && (
+          {section === 'surveys' && (
             <SurveyBuilderManager
-              forms={forms}
-              responses={responses}
+              forms={sheetForms}
+              responses={sheetResponses}
               scopedTeacher={scopedTeacher}
               ownerId={user.uid}
               onPreviewForm={onPreviewForm}
             />
           )}
 
-          {section === 'appearance' && isCenterAdmin && !scopedTeacher && (
+          {section === 'appearance' && isCenterAdmin && (
             <AppearanceCustomizer appearance={appearance} ownerId={user.uid} />
           )}
 
-          {section === 'access' && isPrimaryOwner && !scopedTeacher && (
+          {section === 'access' && isPrimaryOwner && (
             <AuthorizedTeachersManager
               teachers={authorizedTeachers}
               teacherProfiles={mergedTeacherProfiles}

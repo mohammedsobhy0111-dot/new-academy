@@ -36,14 +36,14 @@ service cloud.firestore {
     }
 
     function effectiveTopAdminEmail() {
-      return get(/databases/$(database)/documents/center_settings/top_admin).data.topAdminEmail;
+      return get(/databases/$(database)/documents/center_settings/top_admin).data.topAdminEmail.lower();
     }
 
-    // Single Top Admin account: uses center_settings/top_admin if configured, otherwise defaults to bootstrap owner
+    // Single Top Admin account: uses center_settings/top_admin if configured, otherwise defaults to bootstrap owners
     function isPrimaryOwner() {
       return isVerifiedUser() && request.auth.token.email is string && (
         (hasTopAdminDoc() && request.auth.token.email.lower() == effectiveTopAdminEmail()) ||
-        (!hasTopAdminDoc() && request.auth.token.email.lower() == 'mohammedsobhy0111@gmail.com')
+        (!hasTopAdminDoc() && request.auth.token.email.lower() in ['mohammedsobhy0111@gmail.com', 'mohammedsobhy752@gmail.com'])
       );
     }
 
@@ -864,39 +864,53 @@ service cloud.firestore {
       );
       allow list: if isCenterAdmin() || (isScopedTeacherAccount() && studentAssignedToCaller(existing()));
       allow create: if isValidId(studentId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(incoming())
-        && studentAssignedToCaller(incoming())
+        && (
+          isCenterAdmin() ||
+          (isScopedTeacherAccount() && matchesCallerTeacher(incoming()) && studentAssignedToCaller(incoming()))
+        )
         && incoming().ownerId == request.auth.uid
         && isValidStudent(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(studentId)
-        && isScopedTeacherAccount()
-        && studentAssignedToCaller(existing())
+        && (
+          isCenterAdmin() ||
+          (isScopedTeacherAccount() && studentAssignedToCaller(existing()))
+        )
         && isValidStudent(incoming())
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().ownerId == existing().ownerId
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'fullName', 'studentCode', 'gradeLevel', 'groupName',
-          'studentPhone', 'parentName', 'parentPhone', 'academicStatus', 'tuitionStatus',
-          'tuitionAmountDue', 'tuitionAmountPaid', 'attendanceNote', 'generalNote',
-          'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
-          'dayOneWelcomeNote', 'dayOneRecordedDate',
-          'primaryGroupId', 'updatedAt'
-        ]);
+        && (
+          (isCenterAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'studentCode', 'gradeLevel', 'groupName',
+            'studentPhone', 'parentName', 'parentPhone', 'academicStatus', 'tuitionStatus',
+            'tuitionAmountDue', 'tuitionAmountPaid', 'attendanceNote', 'generalNote',
+            'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
+            'dayOneWelcomeNote', 'dayOneRecordedDate',
+            'teacherId', 'assignedTeacherIds', 'primaryGroupId', 'updatedAt'
+          ])) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'studentCode', 'gradeLevel', 'groupName',
+            'studentPhone', 'parentName', 'parentPhone', 'academicStatus', 'tuitionStatus',
+            'tuitionAmountDue', 'tuitionAmountPaid', 'attendanceNote', 'generalNote',
+            'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
+            'dayOneWelcomeNote', 'dayOneRecordedDate',
+            'primaryGroupId', 'updatedAt'
+          ])
+        );
       allow delete: if isValidId(studentId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing());
+        && (
+          isCenterAdmin() ||
+          (isScopedTeacherAccount() && (matchesCallerTeacher(existing()) || studentAssignedToCaller(existing())))
+        );
     }
 
     match /student_records/{recordId} {
       allow get: if isValidId(recordId) && canAccessTeacherData(existing());
       allow list: if canAccessTeacherData(existing());
       allow create: if isValidId(recordId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(incoming())
+        && canAccessTeacherData(incoming())
         && incoming().ownerId == request.auth.uid
         && isValidStudentRecord(incoming())
         && incoming().createdAt == request.time
@@ -906,8 +920,7 @@ service cloud.firestore {
           existsAfter(/databases/$(database)/documents/students/$(incoming().studentId))
         );
       allow update: if isValidId(recordId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing())
+        && canAccessTeacherData(existing())
         && isValidStudentRecord(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
@@ -917,22 +930,20 @@ service cloud.firestore {
           'studentName', 'recordType', 'title', 'score', 'maxScore',
           'amount', 'statusLabel', 'dateLabel', 'notes', 'teacherId', 'groupId', 'updatedAt'
         ]);
-      allow delete: if isValidId(recordId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow delete: if isValidId(recordId) && canAccessTeacherData(existing());
     }
 
     match /parent_alerts/{alertId} {
       allow get: if isValidId(alertId) && canAccessTeacherData(existing());
       allow list: if canAccessTeacherData(existing());
       allow create: if isValidId(alertId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(incoming())
+        && canAccessTeacherData(incoming())
         && incoming().ownerId == request.auth.uid
         && isValidParentAlert(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(alertId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing())
+        && canAccessTeacherData(existing())
         && isValidParentAlert(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
@@ -941,7 +952,7 @@ service cloud.firestore {
           'studentId', 'studentName', 'parentPhone', 'title', 'message',
           'priority', 'status', 'teacherId', 'updatedAt'
         ]);
-      allow delete: if isValidId(alertId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow delete: if isValidId(alertId) && canAccessTeacherData(existing());
     }
 
     match /schedules/{scheduleId} {
@@ -1034,21 +1045,18 @@ service cloud.firestore {
 
     match /forms/{formId} {
       allow get: if isValidId(formId) && (
-        existing().isActive == true ||
-        (isScopedTeacherAccount() && matchesCallerTeacher(existing()))
+        existing().isActive == true || canAccessTeacherData(existing())
       );
       allow list: if (existing().isActive == true && existing().showInPortal == true) ||
-        (isScopedTeacherAccount() && matchesCallerTeacher(existing()));
+        canAccessTeacherData(existing());
       allow create: if isValidId(formId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(incoming())
+        && canAccessTeacherData(incoming())
         && incoming().ownerId == request.auth.uid
         && isValidSurveyForm(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(formId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing())
+        && canAccessTeacherData(existing())
         && isValidSurveyForm(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().teacherId == existing().teacherId
@@ -1058,12 +1066,12 @@ service cloud.firestore {
           'title', 'description', 'isActive', 'showInPortal', 'askRespondentName',
           'questions', 'teacherName', 'updatedAt'
         ]);
-      allow delete: if isValidId(formId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow delete: if isValidId(formId) && canAccessTeacherData(existing());
     }
 
     match /form_responses/{responseId} {
-      allow get: if isValidId(responseId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
-      allow list: if isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow get: if isValidId(responseId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
       allow create: if isValidId(responseId)
         && isValidFormResponse(incoming())
         && incoming().submittedAt == request.time
@@ -1073,7 +1081,7 @@ service cloud.firestore {
           !('teacherId' in get(/databases/$(database)/documents/forms/$(incoming().formId)).data) ||
           incoming().teacherId == get(/databases/$(database)/documents/forms/$(incoming().formId)).data.teacherId
         );
-      allow update, delete: if isValidId(responseId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow update, delete: if isValidId(responseId) && canAccessTeacherData(existing());
     }
 
     match /honors/{honorId} {
@@ -1155,15 +1163,13 @@ service cloud.firestore {
       allow get: if isValidId(sessionId) && canAccessTeacherData(existing());
       allow list: if canAccessTeacherData(existing());
       allow create: if isValidId(sessionId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(incoming())
+        && canAccessTeacherData(incoming())
         && incoming().ownerId == request.auth.uid
         && isValidClassSession(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(sessionId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing())
+        && canAccessTeacherData(existing())
         && isValidClassSession(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
@@ -1173,7 +1179,7 @@ service cloud.firestore {
           'assessmentType', 'enabledCriteria', 'examMaxScore',
           'entries', 'updatedAt'
         ]);
-      allow delete: if isValidId(sessionId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow delete: if isValidId(sessionId) && canAccessTeacherData(existing());
     }
 
     match /teacher_profiles/{profileId} {
@@ -1205,15 +1211,13 @@ service cloud.firestore {
       allow get: if isValidId(taskId) && canAccessTeacherData(existing());
       allow list: if canAccessTeacherData(existing());
       allow create: if isValidId(taskId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(incoming())
+        && canAccessTeacherData(incoming())
         && incoming().ownerId == request.auth.uid
         && isValidTeacherTask(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(taskId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing())
+        && canAccessTeacherData(existing())
         && isValidTeacherTask(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
@@ -1221,22 +1225,20 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'category', 'dueDate', 'isDone', 'updatedAt'
         ]);
-      allow delete: if isValidId(taskId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow delete: if isValidId(taskId) && canAccessTeacherData(existing());
     }
 
     match /groups_or_classes/{groupId} {
       allow get: if isValidId(groupId) && canAccessTeacherData(existing());
       allow list: if canAccessTeacherData(existing());
       allow create: if isValidId(groupId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(incoming())
+        && canAccessTeacherData(incoming())
         && incoming().ownerId == request.auth.uid
         && isValidClassGroup(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(groupId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing())
+        && canAccessTeacherData(existing())
         && incoming().teacherId == existing().teacherId
         && isValidClassGroup(incoming())
         && incoming().ownerId == existing().ownerId
@@ -1246,22 +1248,20 @@ service cloud.firestore {
           'teacherId', 'teacherName', 'subject', 'title', 'gradeLevel',
           'dayOfWeek', 'timeSlot', 'location', 'notes', 'isActive', 'updatedAt'
         ]);
-      allow delete: if isValidId(groupId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow delete: if isValidId(groupId) && canAccessTeacherData(existing());
     }
 
     match /student_teacher/{linkId} {
       allow get: if isValidId(linkId) && canAccessTeacherData(existing());
       allow list: if canAccessTeacherData(existing());
       allow create: if isValidId(linkId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(incoming())
+        && canAccessTeacherData(incoming())
         && incoming().assignedBy == request.auth.uid
         && isValidStudentTeacherLink(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(linkId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing())
+        && canAccessTeacherData(existing())
         && incoming().teacherId == existing().teacherId
         && incoming().studentId == existing().studentId
         && incoming().assignedBy == existing().assignedBy
@@ -1271,7 +1271,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'groupId', 'groupName', 'status', 'updatedAt'
         ]);
-      allow delete: if isValidId(linkId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow delete: if isValidId(linkId) && canAccessTeacherData(existing());
     }
 
     match /audit_logs/{logId} {
@@ -1326,22 +1326,21 @@ service cloud.firestore {
     }
 
     match /support_messages/{messageId} {
-      allow get: if isValidId(messageId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
-      allow list: if isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow get: if isValidId(messageId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
       allow create: if isValidId(messageId)
         && isValidSupportMessage(incoming())
         && incoming().status == 'جديد'
         && incoming().submittedAt == request.time;
       allow update: if isValidId(messageId)
-        && isScopedTeacherAccount()
-        && matchesCallerTeacher(existing())
+        && canAccessTeacherData(existing())
         && isValidSupportMessage(incoming())
         && incoming().submittedAt == existing().submittedAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'adminReplyNote', 'teacherId', 'teacherName', 'updatedAt'
         ]);
-      allow delete: if isValidId(messageId) && isScopedTeacherAccount() && matchesCallerTeacher(existing());
+      allow delete: if isValidId(messageId) && canAccessTeacherData(existing());
     }
 
     match /teacher_page_tabs/{tabId} {

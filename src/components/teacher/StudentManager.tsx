@@ -3,11 +3,13 @@ import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc, writeBatch 
 import {
   Award,
   BarChart3,
+  Calendar,
   CheckCircle2,
   ClipboardCheck,
   Edit3,
   FilePlus2,
   FileSpreadsheet,
+  FolderOpen,
   MessageCircle,
   RefreshCw,
   Search,
@@ -16,16 +18,21 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../firebase';
 import {
+  ACADEMIC_MONTH_OPTIONS,
   ACADEMIC_STATUSES,
   calcExamPercentage,
+  CALENDAR_MONTH_NAME_TO_NUMBER,
   computeStudentMetrics,
+  computeStudentMonthlyMetrics,
   createDocId,
   DEFAULT_TEACHER_PROFILES,
   FIELD_LIMITS,
+  getMonthPrefix,
   getNextSequentialStudentCode,
   getPercentageTierLabel,
   GRADE_LEVELS,
@@ -44,6 +51,7 @@ import {
   type RecordType,
   type SessionStudentEntry,
   type Student,
+  type StudentMonthlyMetrics,
   type StudentPerformanceMetrics,
   type StudentRecord,
   type StudentTeacherLink,
@@ -59,7 +67,10 @@ import {
 import type { ScopedTeacherContext } from './TeachersRosterManager';
 import { TableExportActions } from '../center/TableExportActions';
 import { StudentDigitalScorecard } from '../center/StudentDigitalScorecard';
-import { adaptFirestoreStudentToScorecard } from '../../utils/firestoreScorecardAdapter';
+import {
+  adaptFirestoreStudentToScorecard,
+  inferTermForMonthLabel,
+} from '../../utils/firestoreScorecardAdapter';
 import {
   buildCenterWhatsAppLink,
   buildDayOneWelcomeWhatsAppText,
@@ -178,6 +189,26 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   const [sheetNotice, setSheetNotice] = useState<string | null>(null);
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
   const [scorecardStudentId, setScorecardStudentId] = useState<string | null>(null);
+  const [scorecardSelectedMonth, setScorecardSelectedMonth] = useState<string | undefined>(undefined);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [recordError, setRecordError] = useState<string | null>(null);
+  const [yearSectionTab, setYearSectionTab] = useState<'roster' | 'months'>('roster');
+
+  const nowDate = new Date();
+  const currentCalMonth = nowDate.getMonth() + 1;
+  const currentCalYear = nowDate.getFullYear();
+  const defaultCycleStart = currentCalMonth >= 8 ? currentCalYear : currentCalYear - 1;
+  const currentArabicMonthName =
+    Object.entries(CALENDAR_MONTH_NAME_TO_NUMBER).find(([, n]) => n === currentCalMonth)?.[0] ||
+    'سبتمبر';
+
+  const [academicStartYear, setAcademicStartYear] = useState<number>(defaultCycleStart);
+  const [selectedMonthName, setSelectedMonthName] = useState<string>(currentArabicMonthName);
+  const [monthSearch, setMonthSearch] = useState('');
+  const [payingStudentId, setPayingStudentId] = useState<string | null>(null);
+  const [payingAmount, setPayingAmount] = useState('');
+  const [savingMonthlyPay, setSavingMonthlyPay] = useState(false);
+
   const [dayOneCreatedBanner, setDayOneCreatedBanner] = useState<{
     student: Student;
     teacher: TeacherProfile | null;
@@ -451,6 +482,108 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     };
   }, [activeGradeStudents, records, currentMonthPrefix, metricsByStudentId]);
 
+  const selectedMonthNumber = CALENDAR_MONTH_NAME_TO_NUMBER[selectedMonthName] || currentCalMonth;
+  const selectedMonthTargetYear =
+    selectedMonthNumber >= 8 ? academicStartYear : academicStartYear + 1;
+  const selectedMonthPrefix = getMonthPrefix(selectedMonthTargetYear, selectedMonthNumber);
+
+  const activeMonthPrefixesInGrade = useMemo(() => {
+    const prefixes = new Set<string>();
+    const ids = new Set(activeGradeStudents.map((s) => s.id));
+    sessions.forEach((sess) => {
+      const matchesGrade = gradeFilter === 'الكل' || sess.gradeLevel === gradeFilter;
+      const matchesTeacher =
+        !activeSheetTeacher || !sess.teacherId || sess.teacherId === activeSheetTeacher.id;
+      if (matchesGrade && matchesTeacher && sess.sessionDate && sess.sessionDate.length >= 7) {
+        prefixes.add(sess.sessionDate.slice(0, 7));
+      }
+    });
+    records.forEach((rec) => {
+      if (ids.has(rec.studentId) && rec.dateLabel && rec.dateLabel.length >= 7) {
+        prefixes.add(rec.dateLabel.slice(0, 7));
+      }
+    });
+    return prefixes;
+  }, [activeGradeStudents, sessions, records, gradeFilter, activeSheetTeacher]);
+
+  const monthlyMetricsByStudentId = useMemo(() => {
+    const map = new Map<string, StudentMonthlyMetrics>();
+    activeGradeStudents.forEach((s) => {
+      map.set(
+        s.id,
+        computeStudentMonthlyMetrics(
+          s.id,
+          sessions,
+          records,
+          selectedMonthTargetYear,
+          selectedMonthNumber
+        )
+      );
+    });
+    return map;
+  }, [activeGradeStudents, sessions, records, selectedMonthTargetYear, selectedMonthNumber]);
+
+  const monthTabFilteredStudents = useMemo(() => {
+    const q = monthSearch.trim().toLowerCase();
+    if (!q) return activeGradeStudents;
+    return activeGradeStudents.filter(
+      (s) =>
+        s.fullName.toLowerCase().includes(q) ||
+        s.studentCode.toLowerCase().includes(q) ||
+        s.groupName.toLowerCase().includes(q) ||
+        (s.studentPhone || '').toLowerCase().includes(q) ||
+        (s.parentPhone || '').toLowerCase().includes(q)
+    );
+  }, [activeGradeStudents, monthSearch]);
+
+  const selectedMonthAggregate = useMemo(() => {
+    const enrolledCount = activeGradeStudents.length;
+    const sessionsInMonth = sessions.filter((sess) => {
+      if (!(sess.sessionDate || '').startsWith(selectedMonthPrefix)) return false;
+      const matchesGrade = gradeFilter === 'الكل' || sess.gradeLevel === gradeFilter;
+      const matchesTeacher =
+        !activeSheetTeacher || !sess.teacherId || sess.teacherId === activeSheetTeacher.id;
+      return matchesGrade && matchesTeacher;
+    }).length;
+
+    const attList: number[] = [];
+    const examList: number[] = [];
+    const hwList: number[] = [];
+    let monthlyCollected = 0;
+
+    activeGradeStudents.forEach((s) => {
+      const m = monthlyMetricsByStudentId.get(s.id);
+      if (!m) return;
+      if (m.attendancePercent !== null) attList.push(m.attendancePercent);
+      if (m.examAvgPercent !== null) examList.push(m.examAvgPercent);
+      if (m.homeworkPercent !== null) hwList.push(m.homeworkPercent);
+      monthlyCollected += m.monthlyPaidAmount;
+    });
+
+    const avgAttendance =
+      attList.length > 0 ? Math.round(attList.reduce((a, b) => a + b, 0) / attList.length) : null;
+    const avgExam =
+      examList.length > 0 ? Math.round(examList.reduce((a, b) => a + b, 0) / examList.length) : null;
+    const avgHomework =
+      hwList.length > 0 ? Math.round(hwList.reduce((a, b) => a + b, 0) / hwList.length) : null;
+
+    return {
+      enrolledCount,
+      sessionsInMonth,
+      avgAttendance,
+      avgExam,
+      avgHomework,
+      monthlyCollected,
+    };
+  }, [
+    activeGradeStudents,
+    sessions,
+    selectedMonthPrefix,
+    gradeFilter,
+    activeSheetTeacher,
+    monthlyMetricsByStudentId,
+  ]);
+
   const selectedMetrics = useMemo(() => {
     if (!selectedStudentId) return null;
     return metricsByStudentId.get(selectedStudentId) || null;
@@ -463,6 +596,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
   const openAdd = () => {
     setEditingId(null);
+    setSaveError(null);
     setDayOneCreatedBanner(null);
     const defaultTeacherId =
       scopedTeacher?.id ||
@@ -491,6 +625,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
   const openEdit = (student: Student) => {
     setEditingId(student.id);
+    setSaveError(null);
     setForm({
       fullName: student.fullName,
       studentCode: student.studentCode,
@@ -531,7 +666,9 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
   const handleSaveStudent = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSaveError(null);
     if (!form.fullName.trim() || !form.studentCode.trim() || !form.gradeLevel.trim() || !form.groupName.trim()) {
+      setSaveError('يرجى إدخال اسم الطالب والكود والصف الدراسي والمجموعة.');
       return;
     }
     setSaving(true);
@@ -569,14 +706,14 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         fullName: form.fullName.trim().slice(0, FIELD_LIMITS.fullNameMax),
         studentCode: form.studentCode.trim().slice(0, FIELD_LIMITS.studentCodeMax),
         gradeLevel: form.gradeLevel.trim().slice(0, FIELD_LIMITS.gradeLevelMax),
-        groupName: form.groupName.trim().slice(0, FIELD_LIMITS.groupNameMax),
+        groupName: form.groupName.trim().slice(0, Math.min(80, FIELD_LIMITS.groupNameMax)),
         studentPhone: form.studentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
         parentName: form.parentName.trim().slice(0, FIELD_LIMITS.parentNameMax),
         parentPhone: form.parentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
         academicStatus: form.academicStatus,
         tuitionStatus: form.tuitionStatus,
-        tuitionAmountDue: Math.max(0, Number(form.tuitionAmountDue) || 0),
-        tuitionAmountPaid: Math.max(0, Number(form.tuitionAmountPaid) || 0),
+        tuitionAmountDue: Math.min(1000000, Math.max(0, Number(form.tuitionAmountDue) || 0)),
+        tuitionAmountPaid: Math.min(1000000, Math.max(0, Number(form.tuitionAmountPaid) || 0)),
         attendanceNote: form.attendanceNote.trim().slice(0, FIELD_LIMITS.attendanceNoteMax),
         generalNote: form.generalNote.trim().slice(0, FIELD_LIMITS.generalNoteMax),
         ...dayOneFields,
@@ -749,10 +886,86 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       }
       setShowForm(false);
       setEditingId(null);
+      setSaveError(null);
+      setSheetNotice(
+        editingId
+          ? `تم تحديث بيانات الطالب ${form.fullName.trim()} بنجاح.`
+          : `تم تسجيل الطالب ${form.fullName.trim()} في ${form.gradeLevel.trim()} (كود #${form.studentCode.trim()}) بنجاح.`
+      );
     } catch (err) {
-      handleFirestoreError(err, editingId ? OperationType.UPDATE : OperationType.CREATE, path);
+      console.error('Failed to save student:', path, err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      setSaveError(
+        rawMsg.toLowerCase().includes('permission')
+          ? 'تعذر حفظ الطالب بسبب صلاحيات قاعدة البيانات. تأكد من تسجيل الدخول بحساب المعلم المصرح له ثم أعد المحاولة.'
+          : 'تعذر حفظ بيانات الطالب. تأكد من صحة الحقول المطلوبة واتصالك بالإنترنت ثم حاول مجدداً.'
+      );
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRecordMonthlyPayment = async (student: Student) => {
+    const amt = Math.min(1000000, Math.max(0, Number(payingAmount) || 0));
+    if (amt <= 0) return;
+    setSavingMonthlyPay(true);
+    const recId = createDocId('rec');
+    const resolvedTeacherId = (
+      scopedTeacher?.id ||
+      student.teacherId ||
+      (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : '') ||
+      ''
+    ).slice(0, 128);
+    const dateLabel =
+      selectedMonthPrefix === currentMonthPrefix ? todayIsoDate() : `${selectedMonthPrefix}-01`;
+
+    try {
+      await setDoc(doc(db, 'student_records', recId), {
+        studentId: student.id,
+        studentName: student.fullName.slice(0, FIELD_LIMITS.fullNameMax),
+        recordType: 'tuition_payment',
+        title: `مصاريف شهر ${selectedMonthName} ${selectedMonthTargetYear}`.slice(
+          0,
+          FIELD_LIMITS.recordTitleMax
+        ),
+        amount: amt,
+        statusLabel: `${amt} ج.م`,
+        dateLabel,
+        notes: `سداد شهري — ${selectedMonthName} ${selectedMonthTargetYear}`,
+        teacherId: resolvedTeacherId,
+        ownerId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const newPaid = Math.min(1000000, (Number(student.tuitionAmountPaid) || 0) + amt);
+      const due = Number(student.tuitionAmountDue) || 0;
+      const nextStatus: TuitionStatus =
+        due > 0 && newPaid >= due ? 'مدفوع' : newPaid > 0 ? 'جزئي' : 'غير مدفوع';
+
+      await updateDoc(doc(db, 'students', student.id), {
+        tuitionAmountPaid: newPaid,
+        tuitionStatus: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+
+      await recordAuditLog(auditActor, {
+        action: 'grade_or_tuition_record',
+        targetType: 'student_record',
+        targetId: recId,
+        targetName: student.fullName,
+        teacherId: resolvedTeacherId,
+        summary: `تسجيل مصاريف شهر ${selectedMonthName} (${amt} ج.م) للطالب ${student.fullName}`,
+      });
+
+      setPayingStudentId(null);
+      setPayingAmount('');
+      setSheetNotice(`تم تسجيل سداد ${amt} ج.م للطالب ${student.fullName} لشهر ${selectedMonthName}.`);
+    } catch (err) {
+      console.error('Failed to record monthly payment:', err);
+      setSheetNotice('تعذر تسجيل الدفعة الشهرية، يرجى المحاولة مرة أخرى.');
+    } finally {
+      setSavingMonthlyPay(false);
     }
   };
 
@@ -772,7 +985,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         setSelectedStudentId(null);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
+      console.error('Failed to delete student:', path, err);
+      setSheetNotice('تعذر حذف الطالب، تأكد من الصلاحيات ثم حاول مجدداً.');
     }
   };
 
@@ -780,6 +994,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     e.preventDefault();
     if (!selectedStudent || !quickTitle.trim()) return;
     setSavingRecord(true);
+    setRecordError(null);
     const recId = createDocId('rec');
     const path = `student_records/${recId}`;
     const resolvedTeacherId = (
@@ -864,7 +1079,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       setQuickAmount('');
       setQuickNotes('');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, path);
+      console.error('Failed to save student record:', path, err);
+      setRecordError('تعذر تسجيل الإضافة، تأكد من الحقول والصلاحيات وحاول مجدداً.');
     } finally {
       setSavingRecord(false);
     }
@@ -964,6 +1180,14 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={openAdd}
+            className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0D6E52] text-white text-sm font-bold rounded-lg hover:bg-[#0B5942] transition-colors shadow-xs cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <UserPlus className="w-4 h-4 text-[#F5D08A]" />
+            <span>تسجيل طالب جديد</span>
+          </button>
           {onOpenAttendanceSheet && (
             <button
               type="button"
@@ -980,18 +1204,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             >
               <ClipboardCheck className="w-4 h-4 text-[#F5D08A]" />
               <span>
-                فتح شيت الغياب ({gradeFilter !== 'الكل' ? gradeFilter : 'حسب الصف'})
+                رصد حصة / غياب ({gradeFilter !== 'الكل' ? gradeFilter : 'حسب الصف'})
               </span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={openAdd}
-            className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0F1E2E] text-white text-sm font-semibold rounded-lg hover:bg-[#1A2F45] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <UserPlus className="w-4 h-4" />
-            <span>إضافة طالب للشيت</span>
-          </button>
         </div>
       </div>
 
@@ -1691,6 +1907,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             )}
           </div>
 
+          {saveError && (
+            <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs font-semibold text-[#B91C1C]">
+              {saveError}
+            </div>
+          )}
+
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#E5E0D5]">
             <button
               type="button"
@@ -1710,73 +1932,574 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         </form>
       )}
 
-      {/* Search (with Instant Student Code Jump on Enter) & Status Filters */}
-      <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 flex flex-col lg:flex-row gap-3">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const q = search.trim().toLowerCase();
-            if (!q) return;
-            const exact = sheetStudents.find((s) => s.studentCode.trim().toLowerCase() === q);
-            if (exact) {
-              setSelectedStudentId(exact.id);
-              return;
-            }
-            if (filteredStudents.length === 1) {
-              setSelectedStudentId(filteredStudents[0].id);
-            }
-          }}
-          className="relative flex-1"
-        >
-          <Search className="w-4 h-4 text-[#64748B] absolute right-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="بحث بالكود (101 + Enter لفتح الملف)، الاسم، رقم الطالب أو ولي الأمر..."
-            className="w-full pr-10 pl-4 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-          />
-        </form>
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-        >
-          <option value="الكل">كل الحالات الأكاديمية</option>
-          {ACADEMIC_STATUSES.map((st) => (
-            <option key={st} value={st}>
-              {st}
-            </option>
-          ))}
-        </select>
-        <select
-          value={tuitionFilter}
-          onChange={(e) => setTuitionFilter(e.target.value)}
-          className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-        >
-          <option value="الكل">كل حالات المصاريف</option>
-          {TUITION_STATUSES.map((st) => (
-            <option key={st} value={st}>
-              {st}
-            </option>
-          ))}
-        </select>
+      {/* Academic Year File Header & Sub-Tabs: (1) Subscribed Students + Search, (2) Months & Per-Student Stats */}
+      <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-lg bg-[#FAF5EB] border border-[#9E7221]/40 text-[#8A641E] flex items-center justify-center shrink-0">
+            <FolderOpen className="w-4 h-4" />
+          </div>
+          <div>
+            <h3 className="font-display text-base font-bold text-[#0F1E2E]">
+              ملف السنة الدراسية: {gradeFilter === 'الكل' ? 'جميع السنوات الدراسية' : gradeFilter}
+            </h3>
+            <p className="text-xs text-[#64748B]">
+              يحتوي على ملف الطلاب المشتركين والبحث، وملف الشهور بإحصائيات كل طالب شهراً بشهر.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setYearSectionTab('roster')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              yearSectionTab === 'roster'
+                ? 'bg-[#0B3B32] text-white'
+                : 'bg-[#FAF8F5] text-[#334155] border border-[#D8D1C4] hover:border-[#0B3B32]'
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>الطلاب المشتركين والبحث ({activeGradeStudents.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setYearSectionTab('months')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              yearSectionTab === 'months'
+                ? 'bg-[#9E7221] text-white'
+                : 'bg-[#FAF8F5] text-[#334155] border border-[#D8D1C4] hover:border-[#9E7221]'
+            }`}
+          >
+            <Calendar className="w-4 h-4" />
+            <span>الشهور وإحصائيات كل طالب</span>
+          </button>
+        </div>
       </div>
 
-      {/* Students Table + Optional Dossier Split */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className={selectedStudent ? 'xl:col-span-7' : 'xl:col-span-12'}>
-          {filteredStudents.length === 0 ? (
-            <div className="bg-white border border-[#E5E0D5] rounded-xl p-12 text-center">
-              <Users className="w-9 h-9 text-[#9E7221] mx-auto mb-3" />
+      {yearSectionTab === 'months' ? (
+        <div className="space-y-4">
+          {/* Academic Year Cycle & 12 Month Pills */}
+          <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-[#9E7221]" />
+                <span className="text-xs font-bold text-[#0F1E2E]">
+                  اختر الشهر لمتابعة إحصائيات كل طالب في {gradeFilter === 'الكل' ? 'كل الصفوف' : gradeFilter}:
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold text-[#64748B]">العام الدراسي:</span>
+                <select
+                  value={academicStartYear}
+                  onChange={(e) => setAcademicStartYear(Number(e.target.value))}
+                  className="px-3 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs font-mono font-bold text-[#0F1E2E]"
+                >
+                  {[defaultCycleStart - 1, defaultCycleStart, defaultCycleStart + 1].map((yr) => (
+                    <option key={yr} value={yr}>
+                      {yr} / {yr + 1}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 sm:grid-cols-6 lg:grid-cols-12 gap-1.5">
+              {ACADEMIC_MONTH_OPTIONS.map((mName) => {
+                const mNum = CALENDAR_MONTH_NAME_TO_NUMBER[mName] || 1;
+                const mYear = mNum >= 8 ? academicStartYear : academicStartYear + 1;
+                const mPref = getMonthPrefix(mYear, mNum);
+                const hasData = activeMonthPrefixesInGrade.has(mPref);
+                const active = selectedMonthName === mName;
+                return (
+                  <button
+                    key={mName}
+                    type="button"
+                    onClick={() => setSelectedMonthName(mName)}
+                    className={`relative px-2 py-2 rounded-lg border text-center transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#0B3B32] text-white border-[#0B3B32]'
+                        : 'bg-[#FAF8F5] text-[#0F1E2E] border-[#E5E0D5] hover:border-[#9E7221]'
+                    }`}
+                  >
+                    {hasData && (
+                      <span
+                        className={`absolute top-1.5 left-1.5 w-1.5 h-1.5 rounded-full ${
+                          active ? 'bg-[#F5D08A]' : 'bg-[#0D6E52]'
+                        }`}
+                        title="توجد حصص أو مدفوعات مسجلة في هذا الشهر"
+                      />
+                    )}
+                    <div className="text-xs font-bold">{mName}</div>
+                    <div
+                      className={`text-[10px] font-mono tabular-nums ${
+                        active ? 'text-[#F5D08A]' : 'text-[#64748B]'
+                      }`}
+                    >
+                      {mYear}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Selected Month KPI Summary */}
+            <div className="grid grid-cols-2 md:grid-cols-5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl divide-y md:divide-y-0 md:divide-x md:divide-x-reverse divide-[#E5E0D5]">
+              <div className="p-3">
+                <p className="text-[11px] text-[#64748B]">الطلاب المشتركين</p>
+                <p className="font-display text-lg font-bold text-[#0F1E2E] tabular-nums">
+                  {selectedMonthAggregate.enrolledCount}
+                </p>
+              </div>
+              <div className="p-3">
+                <p className="text-[11px] text-[#64748B]">حصص واختبارات {selectedMonthName}</p>
+                <p className="font-mono text-lg font-bold text-[#0B3B32] tabular-nums">
+                  {selectedMonthAggregate.sessionsInMonth}
+                </p>
+              </div>
+              <div className="p-3">
+                <p className="text-[11px] text-[#64748B]">متوسط الحضور بالشهر</p>
+                <p className="font-mono text-lg font-bold text-[#0D6E52] tabular-nums">
+                  {selectedMonthAggregate.avgAttendance !== null
+                    ? `${selectedMonthAggregate.avgAttendance}%`
+                    : '—'}
+                </p>
+              </div>
+              <div className="p-3">
+                <p className="text-[11px] text-[#64748B]">متوسط الامتحانات</p>
+                <p className="font-mono text-lg font-bold text-[#8A641E] tabular-nums">
+                  {selectedMonthAggregate.avgExam !== null
+                    ? `${selectedMonthAggregate.avgExam}%`
+                    : '—'}
+                </p>
+              </div>
+              <div className="p-3">
+                <p className="text-[11px] text-[#64748B]">مصاريف {selectedMonthName} المحصلة</p>
+                <p className="font-mono text-base font-bold text-[#0D6E52] tabular-nums">
+                  {selectedMonthAggregate.monthlyCollected.toLocaleString('en-US')} ج.م
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Month Filter + Export + Quick Session Launch */}
+          <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-[#64748B] absolute right-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={monthSearch}
+                onChange={(e) => setMonthSearch(e.target.value)}
+                placeholder={`ابحث عن طالب بالكود أو الاسم داخل شهر ${selectedMonthName}...`}
+                className="w-full pr-10 pl-4 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenAttendanceSheet && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenAttendanceSheet(
+                      scopedTeacher?.id ||
+                        (effectiveSheetTeacherId !== 'all'
+                          ? effectiveSheetTeacherId
+                          : teacherProfiles[0]?.id || ''),
+                      gradeFilter !== 'الكل' ? gradeFilter : visibleGradeTabs[0] || GRADE_LEVELS[3]
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0B3B32] text-white text-xs font-bold rounded-lg hover:bg-[#134E42] cursor-pointer whitespace-nowrap"
+                >
+                  <ClipboardCheck className="w-3.5 h-3.5 text-[#F5D08A]" />
+                  <span>رصد حصة / امتحان لهذا الشهر</span>
+                </button>
+              )}
+              <TableExportActions
+                filename={`monthly_stats_${selectedMonthPrefix}`}
+                headers={[
+                  'الكود',
+                  'اسم الطالب',
+                  'الصف الدراسي',
+                  'المجموعة',
+                  'الشهر',
+                  'عدد الحصص',
+                  'حاضر',
+                  'معتذر',
+                  'غائب',
+                  'نسبة الحضور %',
+                  'عدد الامتحانات',
+                  'متوسط الامتحانات %',
+                  'نسبة الواجب %',
+                  'نسبة التسميع %',
+                  'نسبة النشاط %',
+                  'المدفوع بالشهر (ج.م)',
+                  'المستوى العام للشهر %',
+                ]}
+                rows={monthTabFilteredStudents.map((st) => {
+                  const mm = monthlyMetricsByStudentId.get(st.id);
+                  return [
+                    `#${st.studentCode}`,
+                    st.fullName,
+                    st.gradeLevel,
+                    st.groupName,
+                    `${selectedMonthName} ${selectedMonthTargetYear}`,
+                    mm?.totalSessions ?? 0,
+                    mm?.attendedCount ?? 0,
+                    mm?.excusedCount ?? 0,
+                    mm?.absentCount ?? 0,
+                    mm?.attendancePercent ?? '—',
+                    mm?.examCount ?? 0,
+                    mm?.examAvgPercent ?? '—',
+                    mm?.homeworkPercent ?? '—',
+                    mm?.recitationPercent ?? '—',
+                    mm?.activityPercent ?? '—',
+                    mm?.monthlyPaidAmount ?? 0,
+                    mm?.overallLevelPercent ?? '—',
+                  ];
+                })}
+              />
+            </div>
+          </div>
+
+          {/* Every Student Monthly Statistics Table */}
+          {monthTabFilteredStudents.length === 0 ? (
+            <div className="bg-white border border-[#E5E0D5] rounded-xl p-12 text-center space-y-3">
+              <Users className="w-9 h-9 text-[#9E7221] mx-auto" />
               <h3 className="font-display text-lg font-bold text-[#0F1E2E]">
-                لا يوجد طلاب مطابقون
+                لا يوجد طلاب مشتركين في هذا الملف بعد
               </h3>
-              <p className="mt-1 text-sm text-[#64748B]">
-                أضف طلاباً جدداً لبدء متابعة حالاتهم الأكاديمية وسجل المصاريف والامتحانات.
+              <p className="text-sm text-[#64748B]">
+                سجّل طالباً جديداً ليظهر فوراً في ملف السنة الدراسية وفي كل شهر بإحصائياته الكاملة.
               </p>
+              <button
+                type="button"
+                onClick={openAdd}
+                className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0D6E52] text-white text-xs font-bold rounded-lg hover:bg-[#0B5942] cursor-pointer"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>تسجيل طالب جديد الآن</span>
+              </button>
             </div>
           ) : (
+            <div className="bg-white border border-[#E5E0D5] rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#E5E0D5] bg-[#FAF8F5] flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#0F1E2E]">
+                  إحصائيات شهر {selectedMonthName} {selectedMonthTargetYear} ({monthTabFilteredStudents.length} طالب)
+                </span>
+                <span className="text-[11px] text-[#64748B]">
+                  اضغط على «التقرير الرقمي» لمعاينة بطاقة الطالب لشهر {selectedMonthName}
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-right">
+                  <thead>
+                    <tr className="bg-[#F7F4EE] border-b border-[#E5E0D5] text-xs font-semibold text-[#4A5568]">
+                      <th className="py-3 px-3">الكود والطالب</th>
+                      <th className="py-3 px-3">الحضور</th>
+                      <th className="py-3 px-3">الامتحانات</th>
+                      <th className="py-3 px-3">الواجب</th>
+                      <th className="py-3 px-3">التسميع والنشاط</th>
+                      <th className="py-3 px-3">مصاريف {selectedMonthName}</th>
+                      <th className="py-3 px-3">المستوى العام %</th>
+                      <th className="py-3 px-3">إجراءات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E5E0D5] text-xs">
+                    {monthTabFilteredStudents.map((st) => {
+                      const mm = monthlyMetricsByStudentId.get(st.id);
+                      const pct = mm?.overallLevelPercent ?? null;
+                      const tier = pct !== null ? getPercentageTierLabel(pct) : null;
+                      const monthlyDue = Math.max(0, Number(st.tuitionAmountDue) || 0);
+                      const monthlyPaid = mm?.monthlyPaidAmount ?? 0;
+                      const isPayingThis = payingStudentId === st.id;
+
+                      const teacherObj =
+                        teacherProfiles.find((tp) => tp.id === st.teacherId) || activeSheetTeacher;
+                      const shareUrl = buildScorecardShareUrl(
+                        st.id,
+                        inferTermForMonthLabel(selectedMonthName),
+                        selectedMonthName
+                      );
+                      const waText = [
+                        `تقرير شهر ${selectedMonthName} ${selectedMonthTargetYear} للطالب ${st.fullName} (كود #${st.studentCode})`,
+                        teacherObj ? `مع ${teacherObj.name} (${teacherObj.subject}) · ${st.gradeLevel}` : st.gradeLevel,
+                        `• الحضور: ${mm?.attendancePercent !== null && mm?.attendancePercent !== undefined ? `${mm.attendancePercent}% (${mm.attendedCount}/${mm.totalSessions} حصة)` : 'لم يُرصد بعد'}`,
+                        `• الامتحانات: ${mm?.examAvgPercent !== null && mm?.examAvgPercent !== undefined ? `${mm.examAvgPercent}% (${mm.examCount} اختبار)` : 'لا يوجد'}`,
+                        `• الواجب: ${mm?.homeworkPercent !== null && mm?.homeworkPercent !== undefined ? `${mm.homeworkPercent}%` : '—'} · التسميع: ${mm?.recitationPercent !== null && mm?.recitationPercent !== undefined ? `${mm.recitationPercent}%` : '—'} · النشاط: ${mm?.activityPercent !== null && mm?.activityPercent !== undefined ? `${mm.activityPercent}%` : '—'}`,
+                        `• المدفوع في ${selectedMonthName}: ${monthlyPaid} ج.م`,
+                        pct !== null && tier ? `• التقييم العام للشهر: ${pct}% (${tier.label})` : '',
+                        shareUrl ? `بطاقة الطالب الرقمية: ${shareUrl}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join('\n');
+                      const waHref = buildCenterWhatsAppLink(st.parentPhone || '', waText);
+
+                      return (
+                        <tr key={st.id} className="hover:bg-[#FAF8F5]">
+                          <td className="py-3 px-3">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-[11px] font-bold text-[#8A641E] bg-[#FAF5EB] px-1.5 py-0.5 rounded tabular-nums">
+                                #{st.studentCode}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setYearSectionTab('roster');
+                                  setSelectedStudentId(st.id);
+                                }}
+                                className="font-bold text-[#0F1E2E] hover:text-[#0B3B32] hover:underline cursor-pointer text-right"
+                              >
+                                {st.fullName}
+                              </button>
+                            </div>
+                            <div className="text-[11px] text-[#64748B] mt-0.5">
+                              {st.gradeLevel} · {st.groupName}
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            {mm && mm.totalSessions > 0 ? (
+                              <div>
+                                <span className="font-mono font-bold text-[#0D6E52] tabular-nums">
+                                  {mm.attendancePercent}%
+                                </span>
+                                <span className="block text-[10px] text-[#64748B] tabular-nums">
+                                  حاضر {mm.attendedCount} · عذر {mm.excusedCount} · غاب {mm.absentCount}
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-[#94A3B8]">—</span>
+                            )}
+                          </td>
+
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            {mm && mm.examAvgPercent !== null ? (
+                              <div>
+                                <span className="font-mono font-bold text-[#8A641E] tabular-nums">
+                                  {mm.examAvgPercent}%
+                                </span>
+                                <span className="block text-[10px] text-[#64748B] tabular-nums">
+                                  {mm.examCount} امتحان
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-[#94A3B8]">—</span>
+                            )}
+                          </td>
+
+                          <td className="py-3 px-3 font-mono font-bold text-[#0F1E2E] tabular-nums whitespace-nowrap">
+                            {mm && mm.homeworkPercent !== null ? `${mm.homeworkPercent}%` : '—'}
+                          </td>
+
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            {mm && (mm.recitationPercent !== null || mm.activityPercent !== null) ? (
+                              <div className="space-y-0.5 font-mono tabular-nums">
+                                <div>
+                                  تسميع:{' '}
+                                  <strong className="text-[#0B3B32]">
+                                    {mm.recitationPercent !== null ? `${mm.recitationPercent}%` : '—'}
+                                  </strong>
+                                </div>
+                                <div>
+                                  نشاط:{' '}
+                                  <strong className="text-[#8A641E]">
+                                    {mm.activityPercent !== null ? `${mm.activityPercent}%` : '—'}
+                                  </strong>
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-[#94A3B8]">—</span>
+                            )}
+                          </td>
+
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <div className="space-y-1">
+                              <div className="font-mono font-bold tabular-nums text-[#0F1E2E]">
+                                {monthlyPaid.toLocaleString('en-US')} ج.م
+                                {monthlyDue > 0 && (
+                                  <span className="text-[10px] font-normal text-[#64748B]">
+                                    {' '}
+                                    / {monthlyDue}
+                                  </span>
+                                )}
+                              </div>
+                              {isPayingThis ? (
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    value={payingAmount}
+                                    onChange={(e) => setPayingAmount(e.target.value)}
+                                    placeholder="المبلغ"
+                                    className="w-20 px-2 py-1 bg-[#FAF8F5] border border-[#0B3B32] rounded text-[11px] font-mono"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={savingMonthlyPay}
+                                    onClick={() => void handleRecordMonthlyPayment(st)}
+                                    className="px-2 py-1 bg-[#0D6E52] text-white rounded text-[10px] font-bold cursor-pointer"
+                                  >
+                                    {savingMonthlyPay ? '...' : 'حفظ'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPayingStudentId(null);
+                                      setPayingAmount('');
+                                    }}
+                                    className="p-1 text-[#64748B] cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPayingStudentId(st.id);
+                                    const suggested =
+                                      monthlyDue > monthlyPaid
+                                        ? String(monthlyDue - monthlyPaid)
+                                        : '250';
+                                    setPayingAmount(suggested);
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-[#0D6E52] hover:underline cursor-pointer"
+                                >
+                                  <Wallet className="w-3 h-3" />
+                                  <span>+ سداد الشهر</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            {pct !== null && tier ? (
+                              <div className="w-24 space-y-1">
+                                <div className="flex items-center justify-between font-mono font-bold tabular-nums">
+                                  <span className={tier.colorClass}>{pct}%</span>
+                                  <span className="text-[10px] text-[#4A5568]">{tier.label}</span>
+                                </div>
+                                <div className="h-1.5 bg-[#E5E0D5] rounded-full overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full ${tier.barClass}`}
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-[#94A3B8]">—</span>
+                            )}
+                          </td>
+
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setScorecardSelectedMonth(selectedMonthName);
+                                  setScorecardStudentId(st.id);
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0B3B32] text-white text-[11px] font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+                              >
+                                <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
+                                <span>التقرير</span>
+                              </button>
+                              <a
+                                href={waHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#ECFDF5] border border-[#0D6E52]/30 text-[#0D6E52] text-[11px] font-bold rounded-lg hover:bg-[#D1FAE5]"
+                                title="إرسال تقرير الشهر لولي الأمر عبر واتساب"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                <span>واتساب</span>
+                              </a>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Search (with Instant Student Code Jump on Enter) & Status Filters */}
+          <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 flex flex-col lg:flex-row gap-3">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = search.trim().toLowerCase();
+                if (!q) return;
+                const exact = sheetStudents.find((s) => s.studentCode.trim().toLowerCase() === q);
+                if (exact) {
+                  setSelectedStudentId(exact.id);
+                  return;
+                }
+                if (filteredStudents.length === 1) {
+                  setSelectedStudentId(filteredStudents[0].id);
+                }
+              }}
+              className="relative flex-1"
+            >
+              <Search className="w-4 h-4 text-[#64748B] absolute right-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="بحث بالكود (101 + Enter لفتح الملف)، الاسم، رقم الطالب أو ولي الأمر..."
+                className="w-full pr-10 pl-4 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+              />
+            </form>
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+            >
+              <option value="الكل">كل الحالات الأكاديمية</option>
+              {ACADEMIC_STATUSES.map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                </option>
+              ))}
+            </select>
+            <select
+              value={tuitionFilter}
+              onChange={(e) => setTuitionFilter(e.target.value)}
+              className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+            >
+              <option value="الكل">كل حالات المصاريف</option>
+              {TUITION_STATUSES.map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Students Table + Optional Dossier Split */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+            <div className={selectedStudent ? 'xl:col-span-7' : 'xl:col-span-12'}>
+              {filteredStudents.length === 0 ? (
+                <div className="bg-white border border-[#E5E0D5] rounded-xl p-12 text-center space-y-3">
+                  <Users className="w-9 h-9 text-[#9E7221] mx-auto" />
+                  <h3 className="font-display text-lg font-bold text-[#0F1E2E]">
+                    لا يوجد طلاب مطابقون
+                  </h3>
+                  <p className="mt-1 text-sm text-[#64748B]">
+                    أضف طلاباً جدداً لبدء متابعة حالاتهم الأكاديمية وسجل المصاريف والشهور.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={openAdd}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0D6E52] text-white text-xs font-bold rounded-lg hover:bg-[#0B5942] cursor-pointer"
+                  >
+                    <UserPlus className="w-4 h-4 text-[#F5D08A]" />
+                    <span>تسجيل طالب جديد الآن</span>
+                  </button>
+                </div>
+              ) : (
             <div className="bg-white border border-[#E5E0D5] rounded-xl overflow-hidden">
               <div className="px-4 py-3 border-b border-[#E5E0D5] flex flex-wrap items-center justify-between gap-2 bg-[#FAF8F5]">
                 <span className="text-xs font-semibold text-[#4A5568] tabular-nums">
@@ -1907,15 +2630,18 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setScorecardStudentId(s.id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0B3B32] text-white text-[11px] font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer whitespace-nowrap"
-                                title="عرض التقرير الرقمي الشهري"
-                              >
-                                <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
-                                <span>التقرير الرقمي</span>
-                              </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setScorecardSelectedMonth(undefined);
+                                    setScorecardStudentId(s.id);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0B3B32] text-white text-[11px] font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer whitespace-nowrap"
+                                  title="عرض التقرير الرقمي الشهري"
+                                >
+                                  <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
+                                  <span>التقرير الرقمي</span>
+                                </button>
                               <button
                                 type="button"
                                 onClick={() => openEdit(s)}
@@ -2367,6 +3093,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs"
               />
 
+              {recordError && (
+                <div className="p-2.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[11px] font-semibold text-[#B91C1C]">
+                  {recordError}
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={savingRecord}
@@ -2497,7 +3229,9 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             </div>
           </div>
         )}
-      </div>
+          </div>
+        </>
+      )}
 
       {/* Monthly Digital Performance Scorecard Modal */}
       {scorecardStudentId && (() => {
@@ -2511,6 +3245,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           teacherProfiles,
           sessions,
           records,
+          selectedMonth: scorecardSelectedMonth,
         });
         return (
           <StudentDigitalScorecard
@@ -2519,7 +3254,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             sessions={adapted.sessions}
             term={adapted.term}
             monthLabel={adapted.monthLabel}
-            onClose={() => setScorecardStudentId(null)}
+            onClose={() => {
+              setScorecardStudentId(null);
+              setScorecardSelectedMonth(undefined);
+            }}
           />
         );
       })()}

@@ -119,6 +119,7 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
   onNavigate,
   onStartSessionFromSchedule,
   onOpenStudentById,
+  onOpenTeacherSheet,
   ownerId,
   auditActor,
 }) => {
@@ -761,7 +762,7 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
 
           <div className="overflow-x-auto">
             <table className="w-full text-right text-sm">
-              <thead>
+              <thead >
                 <tr className="bg-[#F7F4EE] border-b border-[#E5E0D5] text-xs font-semibold text-[#4A5568]">
                   <th className="py-3 px-4">المعلم</th>
                   <th className="py-3 px-4">المادة</th>
@@ -771,6 +772,7 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
                   <th className="py-3 px-4">المحصل (كلي / الشهر)</th>
                   <th className="py-3 px-4">المتبقي</th>
                   <th className="py-3 px-4">توزيع الصفوف</th>
+                  <th className="py-3 px-4">الشيت</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E5E0D5]">
@@ -814,6 +816,19 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
                         {stats.gradeBreakdown.length > 0
                           ? stats.gradeBreakdown.map((g) => `${g.grade} (${g.count})`).join(' · ')
                           : '—'}
+                      </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenTeacherSheet
+                              ? onOpenTeacherSheet(teacher.id)
+                              : onNavigate('students')
+                          }
+                          className="px-3 py-1.5 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+                        >
+                          فتح الشيت
+                        </button>
                       </td>
                     </tr>
                   );
