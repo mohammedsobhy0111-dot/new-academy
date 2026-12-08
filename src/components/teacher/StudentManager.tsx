@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import {
   Award,
@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Edit3,
+  ExternalLink,
   FilePlus2,
   FileSpreadsheet,
   FolderOpen,
@@ -69,7 +70,6 @@ import {
 } from '../../utils/registrationSync';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
 import { TableExportActions } from '../center/TableExportActions';
-import { StudentDigitalScorecard } from '../center/StudentDigitalScorecard';
 import {
   adaptFirestoreStudentToScorecard,
   inferTermForMonthLabel,
@@ -85,6 +85,13 @@ import {
   getCriterionLabel,
   type TeacherMethodologyConfig,
 } from '../../utils/methodologyConfig';
+import { buildPortalUrl } from '../../utils/portalUrls';
+import {
+  compileMonthlyReportsForStudents,
+  loadAutoMonthlyReportsEnabled,
+  queueMonthlyReportsToFirestore,
+  saveAutoMonthlyReportsEnabled,
+} from '../../utils/monthlyReportAutomation';
 import { MethodologySettingsPanel } from './MethodologySettingsPanel';
 
 interface StudentManagerProps {
@@ -210,11 +217,15 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   const [syncingSheet, setSyncingSheet] = useState(false);
   const [sheetNotice, setSheetNotice] = useState<string | null>(null);
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
-  const [scorecardStudentId, setScorecardStudentId] = useState<string | null>(null);
-  const [scorecardSelectedMonth, setScorecardSelectedMonth] = useState<string | undefined>(undefined);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [recordError, setRecordError] = useState<string | null>(null);
   const [yearSectionTab, setYearSectionTab] = useState<'roster' | 'months'>('months');
+  const [autoMonthlyEnabled, setAutoMonthlyEnabled] = useState<boolean>(() =>
+    loadAutoMonthlyReportsEnabled(scopedTeacher?.id || selectedSheetTeacherId || 'default')
+  );
+  const [syncingMonthlyReports, setSyncingMonthlyReports] = useState(false);
+  const [monthlyReportNotice, setMonthlyReportNotice] = useState<string | null>(null);
+  const lastAutoSyncKeyRef = useRef<string>('');
 
   const nowDate = new Date();
   const currentCalMonth = nowDate.getMonth() + 1;
@@ -282,6 +293,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
   useEffect(() => {
     setMethodologyOverride(null);
+    setAutoMonthlyEnabled(loadAutoMonthlyReportsEnabled(methodologyTargetTeacherId));
   }, [methodologyTargetTeacherId]);
 
   const sheetStudents = useMemo(() => {
@@ -655,6 +667,130 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     activeSheetTeacher,
     monthlyMetricsByStudentId,
   ]);
+
+  const compiledMonthlyReports = useMemo(() => {
+    return compileMonthlyReportsForStudents({
+      students: activeGradeStudents,
+      sessions,
+      records,
+      year: selectedMonthTargetYear,
+      monthNumber: selectedMonthNumber,
+      monthName: selectedMonthName,
+      teacher: activeSheetTeacher,
+      methodology,
+      existingAlerts: parentAlerts,
+      teacherId: methodologyTargetTeacherId,
+    });
+  }, [
+    activeGradeStudents,
+    sessions,
+    records,
+    selectedMonthTargetYear,
+    selectedMonthNumber,
+    selectedMonthName,
+    activeSheetTeacher,
+    methodology,
+    parentAlerts,
+    methodologyTargetTeacherId,
+  ]);
+
+  const activeMonthlyReportItems = useMemo(
+    () => compiledMonthlyReports.filter((item) => item.hasMonthActivity),
+    [compiledMonthlyReports]
+  );
+
+  const queuedMonthlyCount = useMemo(
+    () => activeMonthlyReportItems.filter((item) => Boolean(item.existingAlert)).length,
+    [activeMonthlyReportItems]
+  );
+
+  const pendingQueueMonthlyItems = useMemo(
+    () => activeMonthlyReportItems.filter((item) => !item.existingAlert),
+    [activeMonthlyReportItems]
+  );
+
+  useEffect(() => {
+    if (
+      yearSectionTab !== 'months' ||
+      !autoMonthlyEnabled ||
+      !ownerId ||
+      pendingQueueMonthlyItems.length === 0
+    ) {
+      return;
+    }
+
+    const sig = `${ownerId}_${methodologyTargetTeacherId}_${selectedMonthPrefix}_${pendingQueueMonthlyItems
+      .map((i) => i.alertId)
+      .join(',')}`;
+    if (lastAutoSyncKeyRef.current === sig) return;
+    lastAutoSyncKeyRef.current = sig;
+
+    let cancelled = false;
+    setSyncingMonthlyReports(true);
+    void queueMonthlyReportsToFirestore({
+      items: compiledMonthlyReports,
+      teacherId: methodologyTargetTeacherId,
+      ownerId,
+      onlyWithActivity: true,
+      overwriteExisting: false,
+    })
+      .then((res) => {
+        if (!cancelled && res.queuedCount > 0) {
+          setMonthlyReportNotice(
+            `تم توليد وإدراج ${res.queuedCount} تقرير شهري تلقائي لشهر ${selectedMonthName} في قائمة تنبيهات أولياء الأمور.`
+          );
+        }
+      })
+      .catch(() => {
+        // Silent failure on automatic background pass; user can re-trigger manually
+      })
+      .finally(() => {
+        if (!cancelled) setSyncingMonthlyReports(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    yearSectionTab,
+    autoMonthlyEnabled,
+    ownerId,
+    methodologyTargetTeacherId,
+    selectedMonthPrefix,
+    selectedMonthName,
+    pendingQueueMonthlyItems,
+    compiledMonthlyReports,
+  ]);
+
+  const handleToggleAutoMonthlyReports = (enabled: boolean) => {
+    setAutoMonthlyEnabled(enabled);
+    saveAutoMonthlyReportsEnabled(methodologyTargetTeacherId, enabled);
+    if (!enabled) {
+      setMonthlyReportNotice('تم إيقاف الإدراج التلقائي للتقارير الشهرية مؤقتاً.');
+    }
+  };
+
+  const handleManualSyncMonthlyReports = async () => {
+    if (!ownerId || activeMonthlyReportItems.length === 0) return;
+    setSyncingMonthlyReports(true);
+    setMonthlyReportNotice(null);
+    try {
+      const res = await queueMonthlyReportsToFirestore({
+        items: compiledMonthlyReports,
+        teacherId: methodologyTargetTeacherId,
+        ownerId,
+        onlyWithActivity: true,
+        overwriteExisting: true,
+      });
+      setMonthlyReportNotice(
+        `تم تحديث وإدراج ${res.queuedCount} تقرير شهري لشهر ${selectedMonthName} ${selectedMonthTargetYear} في تنبيهات أولياء الأمور.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'parent_alerts');
+    } finally {
+      setSyncingMonthlyReports(false);
+    }
+  };
 
   const selectedMetrics = useMemo(() => {
     if (!selectedStudentId) return null;
@@ -1783,14 +1919,24 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 </a>
               );
             })()}
-            <button
-              type="button"
-              onClick={() => setScorecardStudentId(dayOneCreatedBanner.student.id)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0F1E2E] text-white text-xs font-bold rounded-lg hover:bg-[#1A2F45] cursor-pointer"
+            <a
+              href={buildPortalUrl({
+                scorecard: dayOneCreatedBanner.student.id,
+                source: 'firestore',
+                month: selectedMonthName,
+                teacher:
+                  dayOneCreatedBanner.teacher?.id ||
+                  dayOneCreatedBanner.student.teacherId ||
+                  methodologyTargetTeacherId,
+              })}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0F1E2E] text-white text-xs font-bold rounded-lg hover:bg-[#1A2F45]"
             >
               <BarChart3 className="w-4 h-4 text-[#F5D08A]" />
               <span>عرض التقرير الرقمي الشهري</span>
-            </button>
+              <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+            </a>
           </div>
         </div>
       )}
@@ -2329,6 +2475,52 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             </div>
           </div>
 
+          {/* Automatic Monthly Parent Reports Status & Sync Panel */}
+          <div className="bg-[#FAF5EB] border border-[#9E7221]/35 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <BellRing className="w-4 h-4 text-[#9E7221]" />
+                <h4 className="font-display text-sm font-bold text-[#0F1E2E]">
+                  التقارير الشهرية التلقائية لشهر {selectedMonthName} {selectedMonthTargetYear}
+                </h4>
+              </div>
+              <p className="text-xs text-[#4A5568] tabular-nums">
+                طلاب لديهم نشاط بالشهر: <strong className="text-[#0F1E2E]">{activeMonthlyReportItems.length}</strong>{' '}
+                · مدرجة بالتنبيهات: <strong className="text-[#0D6E52]">{queuedMonthlyCount}</strong>{' '}
+                · بانتظار الإدراج: <strong className="text-[#9E7221]">{pendingQueueMonthlyItems.length}</strong>
+              </p>
+              {monthlyReportNotice && (
+                <p className="text-xs font-semibold text-[#0D6E52]">{monthlyReportNotice}</p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <label className="inline-flex items-center gap-2 px-3 py-1.5 bg-white border border-[#D8D1C4] rounded-lg text-xs font-semibold text-[#0F1E2E] cursor-pointer whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={autoMonthlyEnabled}
+                  onChange={(e) => handleToggleAutoMonthlyReports(e.target.checked)}
+                  className="accent-[#0D6E52] w-4 h-4"
+                />
+                <span>إدراج شهري تلقائي بالتنبيهات</span>
+              </label>
+
+              <button
+                type="button"
+                disabled={syncingMonthlyReports || activeMonthlyReportItems.length === 0}
+                onClick={() => void handleManualSyncMonthlyReports()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0F1E2E] text-white text-xs font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingMonthlyReports ? 'animate-spin' : ''}`} />
+                <span>
+                  {syncingMonthlyReports
+                    ? 'جاري تحديث التقارير...'
+                    : `تحديث وإدراج تقارير الشهر (${activeMonthlyReportItems.length})`}
+                </span>
+              </button>
+            </div>
+          </div>
+
           {/* Every Student Monthly Statistics Table */}
           {monthTabFilteredStudents.length === 0 ? (
             <div className="bg-white border border-[#E5E0D5] rounded-xl p-12 text-center space-y-3">
@@ -2571,17 +2763,23 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
                           <td className="py-3 px-3 whitespace-nowrap">
                             <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setScorecardSelectedMonth(selectedMonthName);
-                                  setScorecardStudentId(st.id);
-                                }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0B3B32] text-white text-[11px] font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+                              <a
+                                href={buildPortalUrl({
+                                  scorecard: st.id,
+                                  source: 'firestore',
+                                  month: selectedMonthName,
+                                  teacher:
+                                    teacherObj?.id || st.teacherId || methodologyTargetTeacherId,
+                                })}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0B3B32] text-white text-[11px] font-semibold rounded-lg hover:bg-[#134E42]"
+                                title="فتح التقرير الرقمي في صفحة جديدة"
                               >
                                 <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
                                 <span>التقرير</span>
-                              </button>
+                                <ExternalLink className="w-3 h-3 opacity-80" />
+                              </a>
                               <a
                                 href={waHref}
                                 target="_blank"
@@ -2815,18 +3013,21 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setScorecardSelectedMonth(undefined);
-                                    setScorecardStudentId(s.id);
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0B3B32] text-white text-[11px] font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer whitespace-nowrap"
-                                  title="عرض التقرير الرقمي الشهري"
+                                <a
+                                  href={buildPortalUrl({
+                                    scorecard: s.id,
+                                    source: 'firestore',
+                                    teacher: s.teacherId || methodologyTargetTeacherId,
+                                  })}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0B3B32] text-white text-[11px] font-semibold rounded-lg hover:bg-[#134E42] whitespace-nowrap"
+                                  title="فتح التقرير الرقمي في صفحة جديدة"
                                 >
                                   <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
                                   <span>التقرير الرقمي</span>
-                                </button>
+                                  <ExternalLink className="w-3 h-3 opacity-80" />
+                                </a>
                               <button
                                 type="button"
                                 onClick={() => openEdit(s)}
@@ -2877,14 +3078,20 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setScorecardStudentId(selectedStudent.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer whitespace-nowrap"
+                <a
+                  href={buildPortalUrl({
+                    scorecard: selectedStudent.id,
+                    source: 'firestore',
+                    teacher: selectedStudent.teacherId || methodologyTargetTeacherId,
+                  })}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] whitespace-nowrap"
                 >
                   <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
                   <span>عرض التقرير الرقمي الشهري</span>
-                </button>
+                  <ExternalLink className="w-3 h-3 opacity-80" />
+                </a>
                 <button
                   type="button"
                   onClick={openQuickHonorForm}
@@ -3424,34 +3631,6 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         </>
       )}
 
-      {/* Monthly Digital Performance Scorecard Modal */}
-      {scorecardStudentId && (() => {
-        const target = students.find((st) => st.id === scorecardStudentId);
-        if (!target) return null;
-        const matchedTeacher =
-          teacherProfiles.find((tp) => tp.id === target.teacherId) || activeSheetTeacher;
-        const adapted = adaptFirestoreStudentToScorecard({
-          student: target,
-          teacher: matchedTeacher,
-          teacherProfiles,
-          sessions,
-          records,
-          selectedMonth: scorecardSelectedMonth,
-        });
-        return (
-          <StudentDigitalScorecard
-            student={adapted.student}
-            teacher={adapted.teacher}
-            sessions={adapted.sessions}
-            term={adapted.term}
-            monthLabel={adapted.monthLabel}
-            onClose={() => {
-              setScorecardStudentId(null);
-              setScorecardSelectedMonth(undefined);
-            }}
-          />
-        );
-      })()}
     </div>
   );
 };

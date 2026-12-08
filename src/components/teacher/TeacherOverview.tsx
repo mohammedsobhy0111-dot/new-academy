@@ -8,6 +8,7 @@ import {
   ClipboardCheck,
   ClipboardList,
   Database,
+  ExternalLink,
   FileSpreadsheet,
   GraduationCap,
   Layers,
@@ -25,6 +26,7 @@ import {
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../firebase';
 import {
+  CALENDAR_MONTH_NAME_TO_NUMBER,
   createDocId,
   DEFAULT_TEACHER_PROFILES,
   emailToTeacherDocId,
@@ -52,6 +54,9 @@ import {
   type TeacherTask,
 } from '../../types';
 import { recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
+import { extractMethodologyFromPageTabs } from '../../utils/methodologyConfig';
+import { compileMonthlyReportsForStudents } from '../../utils/monthlyReportAutomation';
+import { buildPortalUrl } from '../../utils/portalUrls';
 import type { ContentSubTab } from './PortalContentManager';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
 import { TeacherVisualAnalytics } from './TeacherVisualAnalytics';
@@ -291,6 +296,36 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
     [parentAlerts]
   );
 
+  const currentMonthReportSummary = useMemo(() => {
+    const now = new Date();
+    const mNum = now.getMonth() + 1;
+    const yr = now.getFullYear();
+    const monthName =
+      Object.entries(CALENDAR_MONTH_NAME_TO_NUMBER).find(([, n]) => n === mNum)?.[0] || 'سبتمبر';
+    const targetTid = scopedTeacher?.id || mergedTeachers[0]?.id || 'default';
+    const methodCfg = extractMethodologyFromPageTabs(teacherPageTabs, targetTid);
+    const compiled = compileMonthlyReportsForStudents({
+      students,
+      sessions,
+      records,
+      year: yr,
+      monthNumber: mNum,
+      monthName,
+      teacher: mergedTeachers.find((t) => t.id === targetTid) || null,
+      methodology: methodCfg,
+      existingAlerts: parentAlerts,
+      teacherId: targetTid,
+    });
+    const active = compiled.filter((c) => c.hasMonthActivity);
+    const queued = active.filter((c) => Boolean(c.existingAlert));
+    return {
+      monthName,
+      year: yr,
+      activeCount: active.length,
+      queuedCount: queued.length,
+    };
+  }, [scopedTeacher?.id, mergedTeachers, teacherPageTabs, students, sessions, records, parentAlerts]);
+
   const sortedSchedules = useMemo(() => {
     const active = schedules.filter((s) => s.isActive);
     return [...active].sort((a, b) => {
@@ -495,6 +530,95 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
               {platformTotals.totalSessions.toLocaleString('en-US')}
             </p>
             <p className="text-[11px] text-[#64748B] mt-1">مسجلة بواسطة المعلمين</p>
+          </div>
+        </div>
+
+        {/* Sequential 01-05 Operational Flow & Monthly Auto-Reports Strip (Admin) */}
+        <div className="bg-white border border-[#E5E0D5] rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-sm font-bold text-[#0F1E2E]">
+                التسلسل التشغيلي للسنتر والتقارير الشهرية ({currentMonthReportSummary.monthName}{' '}
+                {currentMonthReportSummary.year})
+              </h2>
+              <p className="text-xs text-[#64748B] tabular-nums">
+                التقارير الشهرية الجاهزة هذا الشهر:{' '}
+                <strong className="text-[#0D6E52]">{currentMonthReportSummary.activeCount}</strong>{' '}
+                (مدرجة بالتنبيهات: {currentMonthReportSummary.queuedCount})
+              </p>
+            </div>
+            <a
+              href={buildPortalUrl({ page: 'teacher_portal', sec: 'parent_alerts' })}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FAF5EB] border border-[#9E7221]/40 text-[#8A641E] text-xs font-semibold rounded-lg hover:bg-[#F3ECD9]"
+            >
+              <span>فتح التنبيهات والتقارير في صفحة جديدة</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+            {[
+              {
+                num: '01',
+                title: 'المعلمون والشيتات',
+                desc: 'إضافة وتنظيم شيتات المعلمين',
+                sec: 'teachers' as const,
+              },
+              {
+                num: '02',
+                title: 'الحصص والغياب',
+                desc: 'تحضير يومي ومعايير فورية',
+                sec: 'sessions' as const,
+              },
+              {
+                num: '03',
+                title: 'تنبيهات ولي الأمر',
+                desc: `${openAlerts.length} تنبيه قيد المتابعة`,
+                sec: 'parent_alerts' as const,
+              },
+              {
+                num: '04',
+                title: 'التقارير الشهرية التلقائية',
+                desc: `${currentMonthReportSummary.activeCount} تقرير لشهر ${currentMonthReportSummary.monthName}`,
+                sec: 'students' as const,
+              },
+              {
+                num: '05',
+                title: 'المحتوى والمظهر',
+                desc: 'أقسام البوابة والصلاحيات',
+                sec: 'appearance' as const,
+              },
+            ].map((step) => (
+              <div
+                key={step.num}
+                className="p-3 rounded-xl border border-[#E5E0D5] bg-[#FAF8F5] flex flex-col justify-between gap-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-bold text-[#9E7221]">{step.num}</span>
+                  <a
+                    href={buildPortalUrl({ page: 'teacher_portal', sec: step.sec })}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="فتح في صفحة جديدة"
+                    className="p-1 text-[#64748B] hover:text-[#0B3B32]"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate(step.sec)}
+                  className="text-right cursor-pointer"
+                >
+                  <p className="text-xs font-bold text-[#0F1E2E] hover:text-[#0B3B32]">
+                    {step.title}
+                  </p>
+                  <p className="text-[11px] text-[#64748B] mt-0.5 tabular-nums">{step.desc}</p>
+                </button>
+              </div>
+            ))}
           </div>
         </div>
 
@@ -1163,128 +1287,121 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
         onNavigateAction={(target, tab) => onNavigate(target, tab)}
       />
 
-      {/* Ordered Sequential Teacher Workflow */}
-      <div className="space-y-2.5">
-        <p className="text-xs font-bold text-[#64748B]">خطوات العمل اليومية بالترتيب</p>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <button
-            type="button"
-            onClick={() => onNavigate('students')}
-            className="text-right bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between">
-              <Users className="w-5 h-5 text-[#0B3B32]" />
-              <span className="font-mono text-xs font-bold text-[#9E7221]">01</span>
-            </div>
-            <h3 className="font-display text-base font-bold text-[#0F1E2E]">الطلاب وتقسيم الصفوف</h3>
-            <p className="text-xs text-[#64748B]">
-              إضافة طالب بكود تلقائي (من 101 فأعلى)، إحصائيات الشهر والمصاريف لكل صف.
-            </p>
-          </button>
+      {/* Ordered Sequential 01-05 Core Teacher Workflow & Monthly Reports */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-bold text-[#64748B]">
+            مسار العمل المتسلسل (01 ← 05) والتقارير الشهرية التلقائية ({currentMonthReportSummary.monthName})
+          </p>
+          <span className="text-xs font-semibold text-[#0D6E52] tabular-nums">
+            تقارير جاهزة لشهر {currentMonthReportSummary.monthName}: {currentMonthReportSummary.activeCount} طالب
+          </span>
+        </div>
 
-          <button
-            type="button"
-            onClick={() => onNavigate('sessions')}
-            className="text-right bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between">
-              <ClipboardCheck className="w-5 h-5 text-[#8A641E]" />
-              <span className="font-mono text-xs font-bold text-[#9E7221]">02</span>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+          {[
+            {
+              num: '01',
+              icon: <Users className="w-5 h-5 text-[#0B3B32]" />,
+              title: 'الطلاب والشيت',
+              desc: 'تسجيل الطلاب بأكواد متسلسلة ومتابعة كل صف دراسي.',
+              sec: 'students' as const,
+            },
+            {
+              num: '02',
+              icon: <ClipboardCheck className="w-5 h-5 text-[#8A641E]" />,
+              title: 'الحصص والغياب والمعايير',
+              desc: 'تحضير الحصة وتنبيه غياب ومعايير التقييم فوراً.',
+              sec: 'sessions' as const,
+            },
+            {
+              num: '03',
+              icon: <BellRing className="w-5 h-5 text-[#B91C1C]" />,
+              title: 'تنبيهات ولي الأمر',
+              desc: `${openAlerts.length} تنبيه جاهز للإرسال المباشر عبر واتساب.`,
+              sec: 'parent_alerts' as const,
+            },
+            {
+              num: '04',
+              icon: <Calendar className="w-5 h-5 text-[#0D6E52]" />,
+              title: 'التقارير الشهرية التلقائية',
+              desc: `${currentMonthReportSummary.activeCount} تقرير شهري نشط (${currentMonthReportSummary.queuedCount} مدرج).`,
+              sec: 'parent_alerts' as const,
+            },
+            {
+              num: '05',
+              icon: <LayoutGrid className="w-5 h-5 text-[#0F1E2E]" />,
+              title: 'المحتوى والاستطلاعات',
+              desc: 'تنظيم التابات، الملخصات، المجموعات والفورم.',
+              sec: 'teacher_page_tabs' as const,
+            },
+          ].map((item) => (
+            <div
+              key={item.num}
+              className="bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-4 flex flex-col justify-between gap-2.5 transition-colors"
+            >
+              <div className="flex items-center justify-between gap-2">
+                {item.icon}
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs font-bold text-[#9E7221]">{item.num}</span>
+                  <a
+                    href={buildPortalUrl({ page: 'teacher_portal', sec: item.sec })}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="فتح في صفحة جديدة"
+                    className="p-1 text-[#64748B] hover:text-[#0B3B32]"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate(item.sec)}
+                className="text-right space-y-1 cursor-pointer"
+              >
+                <h3 className="font-display text-sm font-bold text-[#0F1E2E]">{item.title}</h3>
+                <p className="text-xs text-[#64748B] leading-relaxed">{item.desc}</p>
+              </button>
             </div>
-            <h3 className="font-display text-base font-bold text-[#0F1E2E]">الحضور والامتحانات</h3>
-            <p className="text-xs text-[#64748B]">
-              تحضير سريع بالكود وتقييم التسميع والواجب وقواعد التنبيه التلقائي.
-            </p>
-          </button>
+          ))}
+        </div>
 
-          <button
-            type="button"
-            onClick={() => onNavigate('parent_alerts')}
-            className="text-right bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between">
-              <BellRing className="w-5 h-5 text-[#B91C1C]" />
-              <span className="font-mono text-xs font-bold text-[#9E7221]">03</span>
-            </div>
-            <h3 className="font-display text-base font-bold text-[#0F1E2E]">تنبيهات أولياء الأمور</h3>
-            <p className="text-xs text-[#64748B]">
-              إرسال رسائل الغياب والدرجات والمصاريف الجاهزة عبر الواتساب.
-            </p>
-          </button>
-
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
           <button
             type="button"
             onClick={() => onNavigate('manual')}
-            className="text-right bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
+            className="text-right bg-[#FAF8F5] border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-4 flex items-center justify-between gap-3 cursor-pointer"
           >
-            <div className="flex items-center justify-between">
-              <Wallet className="w-5 h-5 text-[#0D6E52]" />
-              <span className="font-mono text-xs font-bold text-[#9E7221]">04</span>
+            <div>
+              <h4 className="font-display text-sm font-bold text-[#0F1E2E]">المصاريف والدرجات اليدوية</h4>
+              <p className="text-[11px] text-[#64748B]">تسجيل دفعات أو درجات إضافية</p>
             </div>
-            <h3 className="font-display text-base font-bold text-[#0F1E2E]">المصاريف والدرجات اليدوية</h3>
-            <p className="text-xs text-[#64748B]">
-              تسجيل دفعات المصاريف أو أي درجات وملاحظات إضافية يدوياً.
-            </p>
+            <Wallet className="w-4 h-4 text-[#0D6E52] shrink-0" />
           </button>
 
           <button
             type="button"
             onClick={() => onNavigate('groups')}
-            className="text-right bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
+            className="text-right bg-[#FAF8F5] border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-4 flex items-center justify-between gap-3 cursor-pointer"
           >
-            <div className="flex items-center justify-between">
-              <Layers className="w-5 h-5 text-[#0D6E52]" />
-              <span className="font-mono text-xs font-bold text-[#9E7221]">05</span>
+            <div>
+              <h4 className="font-display text-sm font-bold text-[#0F1E2E]">المجموعات والمواعيد</h4>
+              <p className="text-[11px] text-[#64748B]">تنظيم القاعات وتسكين الطلاب</p>
             </div>
-            <h3 className="font-display text-base font-bold text-[#0F1E2E]">المجموعات والمواعيد</h3>
-            <p className="text-xs text-[#64748B]">
-              تنظيم المجموعات لكل صف دراسي وتسكين الطلاب فيها.
-            </p>
+            <Layers className="w-4 h-4 text-[#0D6E52] shrink-0" />
           </button>
 
           <button
             type="button"
             onClick={() => onNavigate('surveys')}
-            className="text-right bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
+            className="text-right bg-[#FAF8F5] border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-4 flex items-center justify-between gap-3 cursor-pointer"
           >
-            <div className="flex items-center justify-between">
-              <ClipboardList className="w-5 h-5 text-[#0B3B32]" />
-              <span className="font-mono text-xs font-bold text-[#9E7221]">06</span>
+            <div>
+              <h4 className="font-display text-sm font-bold text-[#0F1E2E]">الفورم ورسائل الدعم</h4>
+              <p className="text-[11px] text-[#64748B]">متابعة استطلاعات الطلاب والاستفسارات</p>
             </div>
-            <h3 className="font-display text-base font-bold text-[#0F1E2E]">الفورم والاستطلاعات</h3>
-            <p className="text-xs text-[#64748B]">
-              إنشاء استبيانات ونماذج خاصة بطلابك ومتابعة الردود مباشرة.
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onNavigate('support_inbox')}
-            className="text-right bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between">
-              <MessageSquare className="w-5 h-5 text-[#8A641E]" />
-              <span className="font-mono text-xs font-bold text-[#9E7221]">07</span>
-            </div>
-            <h3 className="font-display text-base font-bold text-[#0F1E2E]">رسائل الدعم والتواصل</h3>
-            <p className="text-xs text-[#64748B]">
-              استفسارات الطلاب وأولياء الأمور الموجهة إليك والرد عليهم.
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onNavigate('teacher_page_tabs')}
-            className="text-right bg-white border border-[#E5E0D5] hover:border-[#0B3B32] rounded-xl p-5 space-y-2 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between">
-              <LayoutGrid className="w-5 h-5 text-[#0F1E2E]" />
-              <span className="font-mono text-xs font-bold text-[#9E7221]">08</span>
-            </div>
-            <h3 className="font-display text-base font-bold text-[#0F1E2E]">تابات وشهور صفحتي</h3>
-            <p className="text-xs text-[#64748B]">
-              ترتيب شهور المنهج والملخصات وتخصيص ما يظهر في صفحة مادتك.
-            </p>
+            <ClipboardList className="w-4 h-4 text-[#0B3B32] shrink-0" />
           </button>
         </div>
       </div>

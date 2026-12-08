@@ -19,6 +19,7 @@ import {
   ChevronUp,
   ClipboardCheck,
   Copy,
+  ExternalLink,
   GraduationCap,
   KeyRound,
   LayoutDashboard,
@@ -77,6 +78,7 @@ import {
 } from '../types';
 import type { AuditActorContext } from '../utils/auditLog';
 import { isSystemConfigTab } from '../utils/methodologyConfig';
+import { buildPortalUrl } from '../utils/portalUrls';
 import { syncRegistrationsToTeacherSheets } from '../utils/registrationSync';
 import { AppearanceCustomizer } from './teacher/AppearanceCustomizer';
 import { AuthorizedTeachersManager } from './teacher/AuthorizedTeachersManager';
@@ -115,12 +117,44 @@ type TeacherSection =
 interface TeacherDashboardProps {
   user: User | null;
   authReady: boolean;
+  initialSection?: string | null;
   onPreviewForm: (formId: string) => void;
+}
+
+const UNLOCKED_SESSION_KEY = 'na_unlocked_teacher_session_v1';
+
+function readStoredUnlockedTeachers(uid?: string): Record<string, string> {
+  if (!uid || typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(UNLOCKED_SESSION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as { uid?: string; unlocked?: Record<string, string> };
+    if (parsed?.uid === uid && parsed?.unlocked && typeof parsed.unlocked === 'object') {
+      return parsed.unlocked;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return {};
+}
+
+function writeStoredUnlockedTeachers(uid: string | undefined, unlocked: Record<string, string>) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!uid || Object.keys(unlocked).length === 0) {
+      window.localStorage.removeItem(UNLOCKED_SESSION_KEY);
+    } else {
+      window.localStorage.setItem(UNLOCKED_SESSION_KEY, JSON.stringify({ uid, unlocked }));
+    }
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   user,
   authReady,
+  initialSection = null,
   onPreviewForm,
 }) => {
   const [section, setSection] = useState<TeacherSection>('students');
@@ -187,11 +221,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [dbSyncError, setDbSyncError] = useState<string | null>(null);
   const [accessCheckNonce, setAccessCheckNonce] = useState(0);
 
-  // Per-teacher profile selection + memory-only passcode unlock
+  // Per-teacher profile selection + cross-tab passcode unlock synced per signed-in uid
   const [configuredPasscodeIds, setConfiguredPasscodeIds] = useState<string[]>([]);
   const [passcodeStatusLoaded, setPasscodeStatusLoaded] = useState(false);
   const [activeTeacherId, setActiveTeacherId] = useState<string | null>(null);
-  const [unlockedTeacherIds, setUnlockedTeacherIds] = useState<Record<string, string>>({});
+  const [unlockedTeacherIds, setUnlockedTeacherIds] = useState<Record<string, string>>(() =>
+    readStoredUnlockedTeachers(user?.uid)
+  );
   const [showProfilePicker, setShowProfilePicker] = useState(false);
   const [promptTeacherId, setPromptTeacherId] = useState<string | null>(null);
   const [passcodeInput, setPasscodeInput] = useState('');
@@ -259,12 +295,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       setAuthRecord(null);
       setActiveTeacherId(null);
       setUnlockedTeacherIds({});
+      writeStoredUnlockedTeachers(undefined, {});
       setConfiguredPasscodeIds([]);
       setPasscodeStatusLoaded(false);
       setAccessError(null);
       setDbSyncError(null);
       setCheckingAccess(false);
       return;
+    }
+
+    const cachedUnlock = readStoredUnlockedTeachers(user.uid);
+    if (Object.keys(cachedUnlock).length > 0) {
+      setUnlockedTeacherIds(cachedUnlock);
     }
 
     let cancelled = false;
@@ -312,8 +354,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setActiveTeacherId(null);
         setSelectedSheetTeacherId(null);
         setAccessError(null);
-        setSection('overview');
-        setOverviewSubTab('summary');
+        if (initialSection) {
+          navigateToSection(initialSection);
+        } else {
+          setSection('overview');
+          setOverviewSubTab('summary');
+        }
         setCheckingAccess(false);
         return;
       }
@@ -332,12 +378,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           if (data.isActive && !hasAdminRole && data.teacherProfileId) {
             setActiveTeacherId(data.teacherProfileId);
             setSelectedSheetTeacherId(data.teacherProfileId);
-            setSection('students');
+            if (initialSection) {
+              navigateToSection(initialSection);
+            } else {
+              setSection('students');
+            }
           } else {
             setActiveTeacherId(null);
             setSelectedSheetTeacherId(null);
-            setSection('overview');
-            setOverviewSubTab('summary');
+            if (initialSection) {
+              navigateToSection(initialSection);
+            } else {
+              setSection('overview');
+              setOverviewSubTab('summary');
+            }
           }
         } else {
           setAuthRecord(null);
@@ -784,6 +838,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const handleLogout = async () => {
     setActiveTeacherId(null);
     setUnlockedTeacherIds({});
+    writeStoredUnlockedTeachers(undefined, {});
     setConfiguredPasscodeIds([]);
     setPasscodeStatusLoaded(false);
     setPromptTeacherId(null);
@@ -1018,7 +1073,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setPasscodeError(data.error || 'كلمة المرور غير صحيحة.');
         return;
       }
-      setUnlockedTeacherIds((prev) => ({ ...prev, [targetId]: data.token! }));
+      setUnlockedTeacherIds((prev) => {
+        const next = { ...prev, [targetId]: data.token! };
+        writeStoredUnlockedTeachers(user?.uid, next);
+        return next;
+      });
       setActiveTeacherId(targetId);
       setPromptTeacherId(null);
       setPasscodeInput('');
@@ -1073,7 +1132,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       } else {
         setConfiguredPasscodeIds((prev) => Array.from(new Set([...prev, targetId])));
       }
-      setUnlockedTeacherIds((prev) => ({ ...prev, [targetId]: data.token! }));
+      setUnlockedTeacherIds((prev) => {
+        const next = { ...prev, [targetId]: data.token! };
+        writeStoredUnlockedTeachers(user?.uid, next);
+        return next;
+      });
       setActiveTeacherId(targetId);
       setNewPasscode('');
       setConfirmPasscode('');
@@ -1253,25 +1316,54 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             <div className="p-3.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#B91C1C] space-y-2.5 text-right">
               <p className="leading-relaxed">{authError}</p>
               {unauthorizedHost && (
-                <div className="bg-white border border-[#FECACA] rounded-lg p-2.5 flex items-center justify-between gap-2">
-                  <code
-                    dir="ltr"
-                    className="font-mono text-[11px] text-[#0F1E2E] select-all break-all text-left"
-                  >
-                    {unauthorizedHost}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(unauthorizedHost);
-                      setCopiedHost(true);
-                      setTimeout(() => setCopiedHost(false), 2000);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#0B3B32] text-white text-[11px] font-semibold shrink-0 cursor-pointer"
-                  >
-                    {copiedHost ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedHost ? 'تم النسخ' : 'نسخ النطاق'}</span>
-                  </button>
+                <div className="space-y-2">
+                  <div className="bg-white border border-[#FECACA] rounded-lg p-2.5 flex items-center justify-between gap-2">
+                    <code
+                      dir="ltr"
+                      className="font-mono text-[11px] text-[#0F1E2E] select-all break-all text-left"
+                    >
+                      {unauthorizedHost}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(unauthorizedHost);
+                        setCopiedHost(true);
+                        setTimeout(() => setCopiedHost(false), 2000);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#0B3B32] text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                    >
+                      {copiedHost ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedHost ? 'تم النسخ' : 'نسخ النطاق'}</span>
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7F1D1D]">
+                    <span>
+                      المشروع النشط:{' '}
+                      <code dir="ltr" className="font-mono font-semibold">
+                        {auth.app.options.projectId || 'unknown'}
+                      </code>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {auth.app.options.projectId && (
+                        <a
+                          href={`https://console.firebase.google.com/project/${auth.app.options.projectId}/authentication/settings`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2.5 py-1 rounded bg-[#0B3B32] text-white font-semibold hover:bg-[#134E42]"
+                        >
+                          فتح إعدادات النطاقات
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => window.location.reload()}
+                        className="px-2.5 py-1 rounded border border-[#FECACA] bg-white text-[#991B1B] font-semibold hover:bg-[#FEF2F2] cursor-pointer"
+                      >
+                        تحديث الصفحة
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -1598,7 +1690,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     ? [
         {
           groupId: 'admin_core',
-          groupTitle: '1. الإدارة والتقارير والرسومات البيانية',
+          groupTitle: '01. الإدارة العامة والتقارير الشهرية',
           items: [
             {
               id: 'overview',
@@ -1616,24 +1708,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         },
         {
           groupId: 'daily',
-          groupTitle: '2. متابعة الشيتات والحصص والغياب (للعرض)',
+          groupTitle: '02. الشيتات والحصص والغياب',
           items: [
             {
               id: 'students',
               label: `شيتات المعلمين والطلاب (${students.length})`,
-              subtitle: 'عرض الشهور والصفوف بدون إضافة طلاب',
+              subtitle: 'الشهور والتقارير الشهرية التلقائية',
               icon: <Users className="w-5 h-5" />,
             },
             {
               id: 'sessions',
-              label: `سجل الحصص والامتحانات (${sessions.length})`,
-              subtitle: 'متابعة الحضور والدرجات والبنود',
+              label: `سجل الحصص والغياب والمعايير (${sessions.length})`,
+              subtitle: 'متابعة الحضور والدرجات والتنبيهات الفورية',
               icon: <ClipboardCheck className="w-5 h-5" />,
             },
             {
               id: 'parent_alerts',
-              label: 'تنبيهات ولي الأمر والغياب',
-              subtitle: 'مراقبة الغياب وتنبيهات الواتساب',
+              label: 'تنبيهات ولي الأمر والتقارير الآلية',
+              subtitle: 'إشعارات الغياب والمعايير والتقارير الشهرية',
               icon: <BellRing className="w-5 h-5" />,
               badgeCount: pendingParentAlertsCount,
             },
@@ -1641,7 +1733,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         },
         {
           groupId: 'portal',
-          groupTitle: '3. البوابة والطلبات والمحتوى',
+          groupTitle: '03. البوابة والطلبات والمحتوى',
           items: [
             {
               id: 'registrations',
@@ -1661,8 +1753,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       ]
     : [
         {
-          groupId: 'daily',
-          groupTitle: '1. متابعة الطلاب والشغل اليومي',
+          groupId: 'step_students',
+          groupTitle: '01. الطلاب والشيت والشهور',
           items: [
             {
               id: 'students',
@@ -1670,24 +1762,36 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               subtitle: 'إضافة طالب · الشهور · ملفات الطلاب',
               icon: <Users className="w-5 h-5" />,
             },
+          ],
+        },
+        {
+          groupId: 'step_sessions',
+          groupTitle: '02. رصد الحصص والغياب والمعايير',
+          items: [
             {
               id: 'sessions',
               label: `الحصص والغياب والامتحانات (${scopedOverviewSessions.length})`,
-              subtitle: 'رصد الحضور · الدرجات · البنود المفتوحة',
+              subtitle: 'رصد الغياب · معايير التنبيه الفوري · الدرجات',
               icon: <ClipboardCheck className="w-5 h-5" />,
             },
+          ],
+        },
+        {
+          groupId: 'step_alerts',
+          groupTitle: '03. تنبيهات ولي الأمر الفورية والآلية',
+          items: [
             {
               id: 'parent_alerts',
               label: 'تنبيهات ولي الأمر والغياب',
-              subtitle: 'ربط الغياب · واتساب · بنود التقرير',
+              subtitle: 'إرسال فوري بالواتساب · تقارير الشهر التلقائية',
               icon: <BellRing className="w-5 h-5" />,
               badgeCount: pendingParentAlertsCount,
             },
           ],
         },
         {
-          groupId: 'reports_inbox',
-          groupTitle: '2. الرسومات البيانية والتقارير والطلبات',
+          groupId: 'step_reports',
+          groupTitle: '04. التقارير الشهرية والمالية',
           items: [
             {
               id: 'overview',
@@ -1695,6 +1799,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               subtitle: `إحصائياتك البصرية · ${scopedGroups.length} مجموعة · المالية`,
               icon: <LayoutDashboard className="w-5 h-5" />,
             },
+          ],
+        },
+        {
+          groupId: 'step_portal',
+          groupTitle: '05. الطلبات والمحتوى وإعدادات المعلم',
+          items: [
             {
               id: 'registrations',
               label: 'الطلبات ورسائل الدعم',
@@ -1702,24 +1812,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               icon: <UserPlus className="w-5 h-5" />,
               badgeCount: pendingRegistrationsCount + unreadSupportCount,
             },
-          ],
-        },
-        {
-          groupId: 'portal',
-          groupTitle: '3. البوابة ومحتوى الطلاب',
-          items: [
             {
               id: 'content',
               label: 'محتوى البوابة والأوائل والفورم',
               subtitle: `المواعيد · الأوائل (${scopedHonors.length}) · التابات · الفورم`,
               icon: <BookOpen className="w-5 h-5" />,
             },
-          ],
-        },
-        {
-          groupId: 'settings',
-          groupTitle: '4. الإعدادات والحسابات',
-          items: [
             {
               id: 'teachers',
               label: 'ملفي وكلمة المرور',
@@ -1928,22 +2026,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         const active = section === item.id;
                         const hasBadge = (item.badgeCount ?? 0) > 0;
                         return (
-                          <button
+                          <div
                             key={item.id}
-                            type="button"
-                            onClick={() => {
-                              if (item.id === 'parent_alerts') {
-                                setAlertsInitialFilter('all');
-                              }
-                              setSection(item.id);
-                            }}
-                            className={`w-full min-w-[235px] lg:min-w-0 flex items-center justify-between gap-3 p-3 rounded-xl border text-right transition-all cursor-pointer shrink-0 ${
+                            className={`w-full min-w-[245px] lg:min-w-0 flex items-center justify-between gap-2 p-2.5 rounded-xl border transition-all shrink-0 ${
                               active
                                 ? 'bg-[#0B3B32] border-[#0B3B32] text-white shadow-sm'
                                 : 'bg-white border-[#E5E0D5] text-[#0F1E2E] hover:border-[#9E7221]/60'
                             }`}
                           >
-                            <div className="flex items-center gap-3 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (item.id === 'parent_alerts') {
+                                  setAlertsInitialFilter('all');
+                                }
+                                setSection(item.id);
+                              }}
+                              className="flex-1 min-w-0 flex items-center gap-3 text-right cursor-pointer"
+                            >
                               <div
                                 className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
                                   active
@@ -1965,20 +2065,36 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                   {item.subtitle}
                                 </p>
                               </div>
-                            </div>
+                            </button>
 
-                            {hasBadge && (
-                              <span
-                                className={`inline-flex items-center justify-center min-w-[24px] h-6 px-2 rounded-full font-mono text-xs font-bold tabular-nums shrink-0 ${
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {hasBadge && (
+                                <span
+                                  className={`inline-flex items-center justify-center min-w-[24px] h-6 px-2 rounded-lg font-mono text-xs font-bold tabular-nums shrink-0 ${
+                                    active
+                                      ? 'bg-[#F5D08A] text-[#0B3B32]'
+                                      : 'bg-[#B91C1C] text-white'
+                                  }`}
+                                >
+                                  {item.badgeCount}
+                                </span>
+                              )}
+                              <a
+                                href={buildPortalUrl({ page: 'teacher_portal', sec: item.id })}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="فتح هذا القسم في صفحة جديدة"
+                                aria-label={`فتح ${item.label} في صفحة جديدة`}
+                                className={`p-1.5 rounded-lg border transition-colors ${
                                   active
-                                    ? 'bg-[#F5D08A] text-[#0B3B32]'
-                                    : 'bg-[#B91C1C] text-white'
+                                    ? 'border-white/25 text-[#F5D08A] hover:bg-white/10'
+                                    : 'border-[#E5E0D5] text-[#64748B] hover:text-[#0B3B32] hover:bg-[#FAF8F5]'
                                 }`}
                               >
-                                {item.badgeCount}
-                              </span>
-                            )}
-                          </button>
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                            </div>
+                          </div>
                         );
                       })}
                     </div>

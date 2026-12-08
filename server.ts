@@ -390,6 +390,13 @@ async function bootstrap() {
     res.json(snapshot);
   });
 
+  app.use((req, res, next) => {
+    if (req.path === '/' || req.path === '/index.html' || req.path.includes('firebase-applet-config.json')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    }
+    next();
+  });
+
   if (!IS_PROD) {
     const vite = await createViteServer({
       server: {

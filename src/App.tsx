@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, doc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { GraduationCap, LogIn } from 'lucide-react';
@@ -10,10 +10,14 @@ import {
   resolvePortalAppearance,
   type Accomplishment,
   type Announcement,
+  type ClassSession,
+  type EnrollmentCard,
   type Honor,
   type LessonSummary,
   type ScheduleItem,
   type SiteAppearance,
+  type Student,
+  type StudentRecord,
   type SubjectTab,
   type SurveyForm,
   type TeacherPageTab,
@@ -25,23 +29,24 @@ import { StudentPortal } from './components/StudentPortal';
 import { TeacherDashboard } from './components/TeacherDashboard';
 import { PublicSurveyView } from './components/PublicSurveyView';
 import { StudentDigitalScorecard } from './components/center/StudentDigitalScorecard';
+import {
+  adaptEnrollmentCardToScorecard,
+  adaptFirestoreStudentToScorecard,
+} from './utils/firestoreScorecardAdapter';
+import { buildPortalUrl, readPortalQueryParams } from './utils/portalUrls';
 
 type AppRoute = 'home' | 'teacher_portal';
-
-function readFormIdFromUrl(): string | null {
-  if (typeof window === 'undefined') return null;
-  const params = new URLSearchParams(window.location.search);
-  return params.get('form');
-}
 
 const UnifiedNewAcademyApp: React.FC = () => {
   const { state, activeScorecardTarget, closeScorecard } = useCenterStore();
 
-  const [route, setRoute] = useState<AppRoute>('home');
-  const [portalHomeSignal, setPortalHomeSignal] = useState(0);
-  const [activeSurveyFormId, setActiveSurveyFormId] = useState<string | null>(readFormIdFromUrl);
+  const initialQuery = useMemo(() => readPortalQueryParams(), []);
 
-  // Firebase Auth state for TeacherDashboard
+  const [route, setRoute] = useState<AppRoute>(initialQuery.page);
+  const [portalHomeSignal, setPortalHomeSignal] = useState(0);
+  const [activeSurveyFormId, setActiveSurveyFormId] = useState<string | null>(initialQuery.form);
+
+  // Firebase Auth state for TeacherDashboard & Firestore scorecard new-tab mode
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
@@ -57,6 +62,15 @@ const UnifiedNewAcademyApp: React.FC = () => {
   const [portalForms, setPortalForms] = useState<SurveyForm[]>([]);
   const [appearance, setAppearance] = useState<SiteAppearance>(DEFAULT_SITE_APPEARANCE);
   const [portalLoading, setPortalLoading] = useState(true);
+
+  // Direct standalone scorecard state when opened in a new tab with ?scorecard=...&source=card|firestore
+  const [cardScorecardData, setCardScorecardData] = useState<EnrollmentCard | null>(null);
+  const [fsScorecardStudent, setFsScorecardStudent] = useState<Student | null>(null);
+  const [fsScorecardSessions, setFsScorecardSessions] = useState<ClassSession[]>([]);
+  const [fsScorecardRecords, setFsScorecardRecords] = useState<StudentRecord[]>([]);
+  const [fsScorecardLoading, setFsScorecardLoading] = useState(
+    Boolean(initialQuery.scorecard && initialQuery.source !== 'center')
+  );
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
@@ -215,6 +229,91 @@ const UnifiedNewAcademyApp: React.FC = () => {
     };
   }, []);
 
+  // Load Firestore / Enrollment Card standalone scorecard when opened in a new tab
+  useEffect(() => {
+    const scId = initialQuery.scorecard;
+    const scSource = initialQuery.source;
+    if (!scId || scSource === 'center') {
+      setFsScorecardLoading(false);
+      return;
+    }
+
+    const unsubs: (() => void)[] = [];
+
+    if (scSource === 'card') {
+      setFsScorecardLoading(true);
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'enrollment_cards', scId),
+          (snap) => {
+            if (snap.exists()) {
+              setCardScorecardData({
+                id: snap.id,
+                ...(snap.data() as Omit<EnrollmentCard, 'id'>),
+              });
+            }
+            setFsScorecardLoading(false);
+          },
+          () => setFsScorecardLoading(false)
+        )
+      );
+      return () => unsubs.forEach((u) => u());
+    }
+
+    if (scSource === 'firestore') {
+      if (!authReady) return;
+      if (!user) {
+        setFsScorecardLoading(false);
+        return;
+      }
+      setFsScorecardLoading(true);
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'students', scId),
+          (snap) => {
+            if (snap.exists()) {
+              setFsScorecardStudent({
+                id: snap.id,
+                ...(snap.data() as Omit<Student, 'id'>),
+              });
+            }
+            setFsScorecardLoading(false);
+          },
+          () => setFsScorecardLoading(false)
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          initialQuery.teacher
+            ? query(
+                collection(db, 'class_sessions'),
+                where('teacherId', '==', initialQuery.teacher),
+                limit(120)
+              )
+            : query(collection(db, 'class_sessions'), limit(120)),
+          (snap) => {
+            setFsScorecardSessions(
+              snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ClassSession, 'id'>) }))
+            );
+          },
+          () => {}
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'student_records'), where('studentId', '==', scId), limit(80)),
+          (snap) => {
+            setFsScorecardRecords(
+              snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentRecord, 'id'>) }))
+            );
+          },
+          () => {}
+        )
+      );
+      return () => unsubs.forEach((u) => u());
+    }
+  }, [initialQuery.scorecard, initialQuery.source, initialQuery.teacher, authReady, user]);
+
   const handleOpenSurvey = (formId: string) => {
     setActiveSurveyFormId(formId);
     if (typeof window !== 'undefined') {
@@ -227,9 +326,7 @@ const UnifiedNewAcademyApp: React.FC = () => {
   const handleCloseSurvey = () => {
     setActiveSurveyFormId(null);
     if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      url.searchParams.delete('form');
-      window.history.replaceState({}, '', url.toString());
+      window.location.href = buildPortalUrl({});
     }
   };
 
@@ -249,18 +346,155 @@ const UnifiedNewAcademyApp: React.FC = () => {
     );
   }
 
+  // Standalone new-tab Digital Scorecard (?scorecard=...&source=card|firestore)
+  if (initialQuery.scorecard && initialQuery.source === 'card') {
+    if (fsScorecardLoading && !cardScorecardData) {
+      return (
+        <div
+          dir="rtl"
+          className="min-h-screen flex items-center justify-center p-6 text-sm text-[#64748B]"
+          style={{ backgroundColor: canvasColor }}
+        >
+          جاري تحميل بطاقة الأداء الرقمية...
+        </div>
+      );
+    }
+    if (cardScorecardData) {
+      const adapted = adaptEnrollmentCardToScorecard(
+        {
+          cardId: cardScorecardData.id,
+          studentName: cardScorecardData.displayLabel || 'الطالب',
+          studentCode: cardScorecardData.studentCode,
+          parentName: 'ولي الأمر',
+          gradeLevel: cardScorecardData.gradeLevel,
+          subjectName: cardScorecardData.subjectName,
+          teacherId: cardScorecardData.teacherId,
+          teacherName: cardScorecardData.teacherName,
+          academicStatus: cardScorecardData.academicStatus,
+          overallLevelPercent: cardScorecardData.overallLevelPercent,
+          attendancePercent: cardScorecardData.attendancePercent,
+          attendedCount: cardScorecardData.attendedCount,
+          totalSessions: cardScorecardData.totalSessions,
+          homeworkPercent: cardScorecardData.homeworkPercent,
+          examAvgPercent: cardScorecardData.examAvgPercent,
+          latestExamTitle: cardScorecardData.latestExamTitle,
+          latestExamPercent: cardScorecardData.latestExamPercent,
+          latestExamDate: cardScorecardData.latestExamDate,
+          teacherFeedbackNote: cardScorecardData.teacherFeedbackNote,
+          monthlyDue: cardScorecardData.monthlyDue,
+          monthlyPaid: cardScorecardData.monthlyPaid,
+          tuitionStatus: cardScorecardData.tuitionStatus,
+          dayOneAttendance: cardScorecardData.dayOneAttendance,
+          dayOneEngagement: cardScorecardData.dayOneEngagement,
+          dayOneFocusTopic: cardScorecardData.dayOneFocusTopic,
+          dayOneWelcomeNote: cardScorecardData.dayOneWelcomeNote,
+          dayOneRecordedDate: cardScorecardData.dayOneRecordedDate,
+        },
+        teacherProfiles
+      );
+      return (
+        <div dir="rtl" className="min-h-screen" style={{ backgroundColor: canvasColor }}>
+          <StudentDigitalScorecard
+            student={adapted.student}
+            teacher={adapted.teacher}
+            sessions={adapted.sessions}
+            term={adapted.term}
+            monthLabel={initialQuery.month || adapted.monthLabel}
+            onClose={() => {
+              window.location.href = buildPortalUrl({});
+            }}
+            closeLabel="الانتقال إلى الرئيسية"
+          />
+        </div>
+      );
+    }
+  }
+
+  if (initialQuery.scorecard && initialQuery.source === 'firestore') {
+    if (fsScorecardLoading || !authReady) {
+      return (
+        <div
+          dir="rtl"
+          className="min-h-screen flex items-center justify-center p-6 text-sm text-[#64748B]"
+          style={{ backgroundColor: canvasColor }}
+        >
+          جاري تحميل التقرير الرقمي للطالب...
+        </div>
+      );
+    }
+    if (!user) {
+      return (
+        <div
+          dir="rtl"
+          className="min-h-screen flex items-center justify-center p-6"
+          style={{ backgroundColor: canvasColor }}
+        >
+          <div className="bg-white border border-[#E5E0D5] rounded-2xl max-w-md w-full p-8 text-center space-y-4">
+            <h2 className="font-display text-xl font-bold text-[#0F1E2E]">
+              يرجى تسجيل الدخول لعرض التقرير الكامل للطالب
+            </h2>
+            <p className="text-xs text-[#64748B]">
+              التقرير التفصيلي من شيت المعلم متاح بعد تسجيل الدخول بحساب المعلم.
+            </p>
+            <a
+              href={buildPortalUrl({ page: 'teacher_portal' })}
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-white text-xs font-bold rounded-lg"
+              style={{ backgroundColor: primary }}
+            >
+              <LogIn className="w-4 h-4 text-[#F5D08A]" />
+              <span>الدخول إلى بوابة المعلم</span>
+            </a>
+          </div>
+        </div>
+      );
+    }
+    if (fsScorecardStudent) {
+      const adapted = adaptFirestoreStudentToScorecard({
+        student: fsScorecardStudent,
+        teacher:
+          teacherProfiles.find(
+            (t) => t.id === (initialQuery.teacher || fsScorecardStudent.teacherId)
+          ) || null,
+        teacherProfiles,
+        sessions: fsScorecardSessions,
+        records: fsScorecardRecords,
+        selectedMonth: initialQuery.month || undefined,
+      });
+      return (
+        <div dir="rtl" className="min-h-screen" style={{ backgroundColor: canvasColor }}>
+          <StudentDigitalScorecard
+            student={adapted.student}
+            teacher={adapted.teacher}
+            sessions={adapted.sessions}
+            term={adapted.term}
+            monthLabel={adapted.monthLabel}
+            onClose={() => {
+              window.location.href = buildPortalUrl({ page: 'teacher_portal', sec: 'students' });
+            }}
+            closeLabel="العودة إلى لوحة المعلم"
+          />
+        </div>
+      );
+    }
+  }
+
   return (
     <div dir="rtl" className="min-h-screen text-[#0F1E2E]" style={{ backgroundColor: canvasColor }}>
-      {/* Clean Public Top Bar: الرئيسية + تسجيل كمعلم فقط */}
+      {/* Clean Public Top Bar: الرئيسية + تسجيل كمعلم (كل صفحة في نافذة جديدة) */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-sm border-b border-[#E5E0D5] print:hidden">
         <div className="max-w-[1380px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
           {/* Brand Identity + الرئيسية */}
           <div className="flex items-center gap-4 sm:gap-6">
-            <button
-              type="button"
-              onClick={() => {
-                setRoute('home');
-                setPortalHomeSignal((s) => s + 1);
+            <a
+              href={buildPortalUrl({})}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => {
+                if (route === 'home' && !initialQuery.subject && !initialQuery.teacher) {
+                  e.preventDefault();
+                  setPortalHomeSignal((s) => s + 1);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }
               }}
               className="flex items-center gap-2.5 shrink-0 cursor-pointer"
             >
@@ -276,14 +510,19 @@ const UnifiedNewAcademyApp: React.FC = () => {
               >
                 {appearance.brandName || 'نيو أكاديمي'}
               </span>
-            </button>
+            </a>
 
             <nav aria-label="التنقل الرئيسي" className="flex items-center">
-              <button
-                type="button"
-                onClick={() => {
-                  setRoute('home');
-                  setPortalHomeSignal((s) => s + 1);
+              <a
+                href={buildPortalUrl({})}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  if (route === 'home' && !initialQuery.subject && !initialQuery.teacher) {
+                    e.preventDefault();
+                    setPortalHomeSignal((s) => s + 1);
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }
                 }}
                 className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   route === 'home'
@@ -292,21 +531,35 @@ const UnifiedNewAcademyApp: React.FC = () => {
                 }`}
               >
                 الرئيسية
-              </button>
+              </a>
             </nav>
           </div>
 
-          {/* Teacher Login / Workspace Button */}
+          {/* Teacher Login / Workspace Button (opens in new tab) */}
           <div className="shrink-0">
-            <button
-              type="button"
-              onClick={() => setRoute(route === 'teacher_portal' ? 'home' : 'teacher_portal')}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-white text-xs font-bold transition-opacity hover:opacity-95 whitespace-nowrap shrink-0 cursor-pointer"
-              style={{ backgroundColor: primary }}
-            >
-              <LogIn className="w-4 h-4 shrink-0 text-[#F5D08A]" />
-              {route === 'teacher_portal' ? 'العودة للرئيسية' : 'تسجيل كمعلم'}
-            </button>
+            {route === 'teacher_portal' ? (
+              <a
+                href={buildPortalUrl({})}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-white text-xs font-bold transition-opacity hover:opacity-95 whitespace-nowrap shrink-0 cursor-pointer"
+                style={{ backgroundColor: primary }}
+              >
+                <LogIn className="w-4 h-4 shrink-0 text-[#F5D08A]" />
+                <span>فتح الرئيسية في صفحة جديدة</span>
+              </a>
+            ) : (
+              <a
+                href={buildPortalUrl({ page: 'teacher_portal' })}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-white text-xs font-bold transition-opacity hover:opacity-95 whitespace-nowrap shrink-0 cursor-pointer"
+                style={{ backgroundColor: primary }}
+              >
+                <LogIn className="w-4 h-4 shrink-0 text-[#F5D08A]" />
+                <span>تسجيل كمعلم</span>
+              </a>
+            )}
           </div>
         </div>
       </header>
@@ -327,6 +580,7 @@ const UnifiedNewAcademyApp: React.FC = () => {
             onOpenForm={handleOpenSurvey}
             appearance={appearance}
             portalHomeSignal={portalHomeSignal}
+            initialParams={initialQuery}
             loading={portalLoading}
           />
         </div>
@@ -337,6 +591,7 @@ const UnifiedNewAcademyApp: React.FC = () => {
           <TeacherDashboard
             user={user}
             authReady={authReady}
+            initialSection={initialQuery.sec}
             onPreviewForm={handleOpenSurvey}
           />
         </div>

@@ -93,12 +93,20 @@ import {
   stripCustomRatingsFromNotes,
   type TeacherMethodologyConfig,
 } from '../../utils/methodologyConfig';
+import {
+  loadExtendedAlertRules,
+  saveExtendedAlertRules,
+  type CustomCriteriaAlertRule,
+  type ExtendedTeacherAlertRules,
+} from '../../utils/monthlyReportAutomation';
 import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
 import {
   attachTaskToBatch,
   buildRuleTriggeredAlertFields,
   evaluateEntryAlertReasons,
+  evaluateStudentLiveInstantAlert,
   getSessionPrepConditionInfo,
+  type LiveStudentInstantAlert,
 } from '../../utils/teacherAutomation';
 import { MethodologySettingsPanel } from './MethodologySettingsPanel';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
@@ -218,7 +226,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   const [sessionDate, setSessionDate] = useState(todayIsoDate());
   const [sessionNotes, setSessionNotes] = useState('');
   const [syncTuitionToStudent, setSyncTuitionToStudent] = useState(true);
-  const [prepConfirmed, setPrepConfirmed] = useState(false);
+  const [prepConfirmed, setPrepConfirmed] = useState(true);
 
   const initialTeacherRules = useMemo(() => {
     const tId = scopedTeacher?.id || teacherProfiles[0]?.id;
@@ -248,6 +256,17 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   );
 
   const [alertRules, setAlertRules] = useState<TeacherAlertRules>(initialTeacherRules);
+  const [extendedAlertRules, setExtendedAlertRules] = useState<ExtendedTeacherAlertRules>(() =>
+    loadExtendedAlertRules(targetMethodTeacherId)
+  );
+  React.useEffect(() => {
+    setExtendedAlertRules(loadExtendedAlertRules(targetMethodTeacherId));
+  }, [targetMethodTeacherId]);
+
+  const [showQuickRulesPanel, setShowQuickRulesPanel] = useState(false);
+  const [quickPersistedAlerts, setQuickPersistedAlerts] = useState<
+    Record<string, 'جديد' | 'تم الإرسال'>
+  >({});
   const [savingDefaultRules, setSavingDefaultRules] = useState(false);
   const [savedDefaultRulesNotice, setSavedDefaultRulesNotice] = useState(false);
   const [automationBanner, setAutomationBanner] = useState<string | null>(null);
@@ -277,8 +296,8 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Auto-save controls (debounced, quota-safe via change signature)
-  const [autoSaveEnabled, setAutoSaveEnabled] = useState(false);
+  // Auto-save controls (debounced, enabled by default for zero-delay tracking)
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState(true);
   const [autoSaveState, setAutoSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [autoSavedAtLabel, setAutoSavedAtLabel] = useState('');
   const lastAutoSavedSigRef = React.useRef('');
@@ -378,7 +397,8 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
     setSessionDate(initialDate);
     setSessionNotes('');
     setSyncTuitionToStudent(true);
-    setPrepConfirmed(false);
+    setPrepConfirmed(true);
+    setQuickPersistedAlerts({});
     const loadedRules = resolveTeacherAlertRules(matchedTeacher?.alertRules);
     if (chosenType === 'امتحان شامل' || chosenType === 'امتحان حصة') {
       setAlertRules({ ...loadedRules, examRule: loadedRules.examRule === 'off' ? 'below_threshold' : loadedRules.examRule });
@@ -616,8 +636,13 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   const handleSaveDefaultAlertRules = async () => {
     const targetTeacherId =
       scopedTeacher?.id || (editorTeacherId !== 'all' ? editorTeacherId : '');
+    saveExtendedAlertRules(targetTeacherId || targetMethodTeacherId, extendedAlertRules);
     const tp = teacherProfiles.find((t) => t.id === targetTeacherId);
-    if (!targetTeacherId || !tp) return;
+    if (!targetTeacherId || !tp) {
+      setSavedDefaultRulesNotice(true);
+      window.setTimeout(() => setSavedDefaultRulesNotice(false), 3000);
+      return;
+    }
     setSavingDefaultRules(true);
     setSavedDefaultRulesNotice(false);
     const ref = doc(db, 'teacher_profiles', targetTeacherId);
@@ -653,6 +678,28 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
       handleFirestoreError(err, OperationType.UPDATE, `teacher_profiles/${targetTeacherId}`);
     } finally {
       setSavingDefaultRules(false);
+    }
+  };
+
+  const handleQuickPersistSingleAlert = async (
+    liveAlert: LiveStudentInstantAlert,
+    status: 'جديد' | 'تم الإرسال'
+  ) => {
+    if (!ownerId) return;
+    setQuickPersistedAlerts((prev) => ({
+      ...prev,
+      [liveAlert.payload.studentId]: status,
+    }));
+    const path = `parent_alerts/${liveAlert.alertId}`;
+    try {
+      await setDoc(doc(db, 'parent_alerts', liveAlert.alertId), {
+        ...liveAlert.payload,
+        status,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   };
 
@@ -959,6 +1006,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
           examMaxScore: effectiveMaxScore,
           rules: alertRules,
           methodology: resolvedMethodology,
+          extendedRules: extendedAlertRules,
         });
 
         if (!evaluation.shouldNotify) return;
@@ -979,6 +1027,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
           rules: alertRules,
           evaluation,
           methodology: resolvedMethodology,
+          extendedRules: extendedAlertRules,
           teacherId: resolvedTeacherId,
           ownerId,
         });
@@ -2257,6 +2306,224 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
             )}
           </div>
 
+          {/* Instant Absence & Teacher-Defined Alert Criteria Quick Strip */}
+          {(() => {
+            const resolvedTeacherIdForLive = (
+              editingSession?.teacherId ||
+              scopedTeacher?.id ||
+              (editorTeacherId !== 'all' ? editorTeacherId : '') ||
+              teacherProfiles.find((tp) => tp.name === instructorName)?.id ||
+              ''
+            ).slice(0, 128);
+
+            const flaggedCount = visibleStudents.reduce((acc, st) => {
+              const en = entriesMap[st.id] || buildDefaultEntry(st);
+              const ev = evaluateEntryAlertReasons({
+                entry: en,
+                enabledCriteria,
+                examMaxScore: effectiveMaxScore,
+                rules: alertRules,
+                methodology: resolvedMethodology,
+                extendedRules: extendedAlertRules,
+              });
+              return acc + (ev.shouldNotify ? 1 : 0);
+            }, 0);
+
+            return (
+              <div className="bg-white border border-[#9E7221]/40 rounded-xl p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <BellRing className="w-4 h-4 text-[#B91C1C] shrink-0" />
+                    <div>
+                      <p className="text-xs font-bold text-[#0F1E2E]">
+                        تنبيهات ولي الأمر الفورية أثناء الحصة (الغياب + معاييرك المخصصة)
+                      </p>
+                      <p className="text-[11px] text-[#4A5568]">
+                        بمجرد تسجيل غياب طالب أو مخالفة معيار، يظهر زر «إرسال واتساب الآن» جاهزاً في نفس السطر للإرسال الفوري.{' '}
+                        <strong className="text-[#B91C1C] tabular-nums">
+                          ({flaggedCount} طالب ينطبق عليه التنبيه حالياً)
+                        </strong>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowQuickRulesPanel((prev) => !prev)}
+                      className="px-3 py-1.5 bg-[#FAF5EB] border border-[#9E7221]/50 text-[#8A641E] text-[11px] font-bold rounded-lg hover:bg-[#F3E9D2] cursor-pointer whitespace-nowrap"
+                    >
+                      {showQuickRulesPanel ? 'إخفاء معايير التنبيه' : 'تخصيص معايير التنبيه الآن'}
+                    </button>
+                    {resolvedTeacherIdForLive && savedDefaultRulesNotice && (
+                      <span className="text-[11px] font-bold text-[#0D6E52]">✓ تم الحفظ</span>
+                    )}
+                  </div>
+                </div>
+
+                {showQuickRulesPanel && (
+                  <div className="pt-3 border-t border-[#E5E0D5] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    <div className="p-2 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg space-y-1">
+                      <label className="block text-[10px] font-bold text-[#334155]">
+                        تنبيه الغياب الفوري
+                      </label>
+                      <select
+                        value={alertRules.attendanceRule}
+                        onChange={(e) =>
+                          setAlertRules({
+                            ...alertRules,
+                            attendanceRule: e.target.value as AlertAttendanceRule,
+                          })
+                        }
+                        className="w-full px-2 py-1 bg-white border border-[#D8D1C4] rounded text-[11px] font-semibold"
+                      >
+                        <option value="absent_only">عند الغياب (لم يحضر)</option>
+                        <option value="absent_or_excused">الغياب أو الاعتذار</option>
+                        <option value="off">إيقاف</option>
+                      </select>
+                    </div>
+
+                    <div className="p-2 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg space-y-1">
+                      <label className="block text-[10px] font-bold text-[#334155]">
+                        حد درجة الامتحان (%)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <select
+                          value={alertRules.examRule}
+                          onChange={(e) =>
+                            setAlertRules({
+                              ...alertRules,
+                              examRule: e.target.value as AlertExamRule,
+                            })
+                          }
+                          className="flex-1 px-2 py-1 bg-white border border-[#D8D1C4] rounded text-[11px] font-semibold"
+                        >
+                          <option value="below_threshold">أقل من %</option>
+                          <option value="all_scored">كل الدرجات</option>
+                          <option value="off">إيقاف</option>
+                        </select>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={alertRules.examThresholdPercent}
+                          onChange={(e) =>
+                            setAlertRules({
+                              ...alertRules,
+                              examThresholdPercent: Math.min(
+                                100,
+                                Math.max(1, Number(e.target.value) || 60)
+                              ),
+                            })
+                          }
+                          className="w-12 px-1 py-1 bg-white border border-[#D8D1C4] rounded text-[11px] font-mono font-bold text-center"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="p-2 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg space-y-1">
+                      <label className="block text-[10px] font-bold text-[#334155]">
+                        تنبيه الواجب / التسميع
+                      </label>
+                      <div className="grid grid-cols-2 gap-1">
+                        <select
+                          value={alertRules.homeworkRule}
+                          onChange={(e) =>
+                            setAlertRules({
+                              ...alertRules,
+                              homeworkRule: e.target.value as AlertHomeworkRule,
+                            })
+                          }
+                          className="px-1.5 py-1 bg-white border border-[#D8D1C4] rounded text-[10px] font-semibold"
+                        >
+                          <option value="not_done_only">الواجب: لم يُعمل</option>
+                          <option value="incomplete_or_below">الواجب: غير مكتمل</option>
+                          <option value="off">الواجب: إيقاف</option>
+                        </select>
+                        <select
+                          value={alertRules.recitationRule}
+                          onChange={(e) =>
+                            setAlertRules({
+                              ...alertRules,
+                              recitationRule: e.target.value as AlertRecitationRule,
+                            })
+                          }
+                          className="px-1.5 py-1 bg-white border border-[#D8D1C4] rounded text-[10px] font-semibold"
+                        >
+                          <option value="failed_only">تسميع: لم يُسمّع</option>
+                          <option value="medium_or_below">تسميع: متوسط أو أقل</option>
+                          <option value="off">تسميع: إيقاف</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="p-2 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg space-y-1">
+                      <label className="block text-[10px] font-bold text-[#0D6E52]">
+                        معاييرك المخصصة (أقل من %)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <select
+                          value={extendedAlertRules.customCriteriaRule}
+                          onChange={(e) =>
+                            setExtendedAlertRules({
+                              ...extendedAlertRules,
+                              customCriteriaRule: e.target.value as CustomCriteriaAlertRule,
+                            })
+                          }
+                          className="flex-1 px-2 py-1 bg-white border border-[#D8D1C4] rounded text-[11px] font-semibold"
+                        >
+                          <option value="below_threshold">تنبيه لأقل من %</option>
+                          <option value="off">إيقاف</option>
+                        </select>
+                        <input
+                          type="number"
+                          min={10}
+                          max={100}
+                          value={extendedAlertRules.customCriteriaThreshold}
+                          onChange={(e) =>
+                            setExtendedAlertRules({
+                              ...extendedAlertRules,
+                              customCriteriaThreshold: Math.min(
+                                100,
+                                Math.max(10, Number(e.target.value) || 70)
+                              ),
+                            })
+                          }
+                          className="w-12 px-1 py-1 bg-white border border-[#D8D1C4] rounded text-[11px] font-mono font-bold text-center"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="sm:col-span-2 lg:col-span-3">
+                      <input
+                        type="text"
+                        maxLength={140}
+                        value={extendedAlertRules.customAlertPrefix}
+                        onChange={(e) =>
+                          setExtendedAlertRules({
+                            ...extendedAlertRules,
+                            customAlertPrefix: e.target.value,
+                          })
+                        }
+                        placeholder="مقدمة ثابتة مخصصة لرسائل التنبيه الفوري (اختياري — مثال: تنبيه هام من مستر ...)..."
+                        className="w-full px-3 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center justify-end">
+                      <button
+                        type="button"
+                        disabled={savingDefaultRules}
+                        onClick={() => void handleSaveDefaultAlertRules()}
+                        className="w-full py-1.5 px-3 bg-[#0B3B32] text-white text-xs font-bold rounded-lg hover:bg-[#134E42] cursor-pointer"
+                      >
+                        {savingDefaultRules ? 'جاري الحفظ...' : 'حفظ المعايير في ملفي'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Per-Student Organized Sheet Table OR Detailed Cards */}
           {visibleStudents.length === 0 ? (
             <div className="p-8 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl text-center space-y-2">
@@ -2323,6 +2590,31 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                           : null;
                       const isAbsent = hasCriterion('attendance') && entry.attendance === 'غاب';
                       const isExcused = hasCriterion('attendance') && entry.attendance === 'اعتذر';
+                      const resolvedRowTeacherId = (
+                        editingSession?.teacherId ||
+                        scopedTeacher?.id ||
+                        (editorTeacherId !== 'all' ? editorTeacherId : '') ||
+                        teacherProfiles.find((tp) => tp.name === instructorName)?.id ||
+                        ''
+                      ).slice(0, 128);
+                      const liveAlert = evaluateStudentLiveInstantAlert({
+                        sessionId: editingSession?.id || `live_${sessionDate}`,
+                        entry,
+                        parentPhone: student.parentPhone,
+                        sessionTitle: title.trim() || assessmentType,
+                        assessmentType,
+                        gradeLevel,
+                        sessionDate,
+                        enabledCriteria,
+                        examMaxScore: effectiveMaxScore,
+                        rules: alertRules,
+                        methodology: resolvedMethodology,
+                        extendedRules: extendedAlertRules,
+                        whatsAppConfig,
+                        teacherId: resolvedRowTeacherId,
+                        ownerId,
+                      });
+                      const persistedStatus = quickPersistedAlerts[student.id];
 
                       return (
                         <tr
@@ -2345,6 +2637,35 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                             <div className="text-[11px] text-[#64748B] font-mono tabular-nums">
                               {student.studentCode} · {student.gradeLevel}
                             </div>
+                            {liveAlert.evaluation.shouldNotify && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                <a
+                                  href={liveAlert.waUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={() =>
+                                    void handleQuickPersistSingleAlert(liveAlert, 'تم الإرسال')
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 bg-[#16A34A] text-white text-[10px] font-bold rounded hover:bg-[#15803D] whitespace-nowrap"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>
+                                    {persistedStatus === 'تم الإرسال'
+                                      ? 'أُرسل (إعادة إرسال)'
+                                      : 'إرسال واتساب الآن'}
+                                  </span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleQuickPersistSingleAlert(liveAlert, 'جديد')
+                                  }
+                                  className="px-2 py-1 bg-white border border-[#9E7221]/50 text-[#8A641E] text-[10px] font-semibold rounded hover:bg-[#FAF5EB] cursor-pointer whitespace-nowrap"
+                                >
+                                  {persistedStatus ? `✓ ${persistedStatus}` : 'حفظ بالقائمة'}
+                                </button>
+                              </div>
+                            )}
                           </td>
 
                           {hasCriterion('attendance') && (
@@ -2425,9 +2746,9 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                                       </button>
                                     ))}
                                   </div>
-                                  {isAbsent && alertRules.attendanceRule !== 'off' && (
+                                  {liveAlert.evaluation.reasons.length > 0 && (
                                     <p className="text-[10px] font-bold text-[#B91C1C]">
-                                      تنبيه غياب تلقائي لولي الأمر فور الحفظ
+                                      {liveAlert.evaluation.reasons.join(' · ')}
                                     </p>
                                   )}
                                 </div>
@@ -2775,6 +3096,31 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                   livePct !== null
                     ? getPercentageTierLabel(livePct, resolvedMethodology.thresholds)
                     : null;
+                const resolvedCardTeacherId = (
+                  editingSession?.teacherId ||
+                  scopedTeacher?.id ||
+                  (editorTeacherId !== 'all' ? editorTeacherId : '') ||
+                  teacherProfiles.find((tp) => tp.name === instructorName)?.id ||
+                  ''
+                ).slice(0, 128);
+                const liveAlert = evaluateStudentLiveInstantAlert({
+                  sessionId: editingSession?.id || `live_${sessionDate}`,
+                  entry,
+                  parentPhone: student.parentPhone,
+                  sessionTitle: title.trim() || assessmentType,
+                  assessmentType,
+                  gradeLevel,
+                  sessionDate,
+                  enabledCriteria,
+                  examMaxScore: effectiveMaxScore,
+                  rules: alertRules,
+                  methodology: resolvedMethodology,
+                  extendedRules: extendedAlertRules,
+                  whatsAppConfig,
+                  teacherId: resolvedCardTeacherId,
+                  ownerId,
+                });
+                const persistedStatus = quickPersistedAlerts[student.id];
 
                 return (
                   <div
@@ -3222,6 +3568,47 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                         className="w-full px-3 py-1.5 bg-white border border-[#D8D1C4] rounded-lg text-xs"
                       />
                     </div>
+
+                    {/* Instant Parent Alert Bar directly inside Card */}
+                    {liveAlert.evaluation.shouldNotify && (
+                      <div className="p-3 bg-white border border-[#9E7221]/50 rounded-lg flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[11px] text-[#0F1E2E] min-w-0 flex-1">
+                          <span className="font-bold text-[#B91C1C]">سبب التنبيه الجاهز: </span>
+                          <span>
+                            {liveAlert.evaluation.reasons.length > 0
+                              ? liveAlert.evaluation.reasons.join(' · ')
+                              : 'تقرير الحصة اليومي الشامل'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <a
+                            href={liveAlert.waUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() =>
+                              void handleQuickPersistSingleAlert(liveAlert, 'تم الإرسال')
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#16A34A] text-white text-xs font-bold rounded-lg hover:bg-[#15803D] whitespace-nowrap"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>
+                              {persistedStatus === 'تم الإرسال'
+                                ? 'أُرسل (إعادة إرسال)'
+                                : 'إرسال تنبيه واتساب الآن'}
+                            </span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleQuickPersistSingleAlert(liveAlert, 'جديد')
+                            }
+                            className="px-3 py-1.5 bg-[#FAF5EB] border border-[#9E7221]/50 text-[#8A641E] text-xs font-semibold rounded-lg hover:bg-[#F3E9D2] cursor-pointer whitespace-nowrap"
+                          >
+                            {persistedStatus ? `✓ ${persistedStatus}` : 'حفظ بالقائمة'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -3434,6 +3821,64 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                       <option value="inactive_only">عند «لم يشارك» فقط</option>
                       <option value="limited_or_below">لم يشارك أو مشاركة محدودة</option>
                     </select>
+                  </div>
+
+                  {/* Teacher Custom Criteria Rule */}
+                  <div className="p-2.5 bg-[#ECFDF5]/60 border border-[#0D6E52]/30 rounded-lg space-y-1">
+                    <label className="block text-[11px] font-bold text-[#0D6E52]">
+                      معايير المعلم المخصصة (أقل من %)
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={extendedAlertRules.customCriteriaRule}
+                        onChange={(e) =>
+                          setExtendedAlertRules({
+                            ...extendedAlertRules,
+                            customCriteriaRule: e.target.value as CustomCriteriaAlertRule,
+                          })
+                        }
+                        className="flex-1 px-2 py-1.5 bg-white border border-[#D8D1C4] rounded-md text-xs font-semibold"
+                      >
+                        <option value="below_threshold">تنبيه لأقل من %</option>
+                        <option value="off">إيقاف</option>
+                      </select>
+                      <input
+                        type="number"
+                        min={10}
+                        max={100}
+                        value={extendedAlertRules.customCriteriaThreshold}
+                        onChange={(e) =>
+                          setExtendedAlertRules({
+                            ...extendedAlertRules,
+                            customCriteriaThreshold: Math.min(
+                              100,
+                              Math.max(10, Number(e.target.value) || 70)
+                            ),
+                          })
+                        }
+                        className="w-14 px-2 py-1.5 bg-white border border-[#D8D1C4] rounded-md text-xs font-mono font-bold tabular-nums text-center"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Custom Prefix for Alerts */}
+                  <div className="md:col-span-2 p-2.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg space-y-1">
+                    <label className="block text-[11px] font-bold text-[#334155]">
+                      مقدمة مخصصة لرسائل التنبيه الفوري لولي الأمر (اختياري)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={140}
+                      value={extendedAlertRules.customAlertPrefix}
+                      onChange={(e) =>
+                        setExtendedAlertRules({
+                          ...extendedAlertRules,
+                          customAlertPrefix: e.target.value,
+                        })
+                      }
+                      placeholder="مثال: تنبيه متابعة عاجل من مستر..."
+                      className="w-full px-2.5 py-1.5 bg-white border border-[#D8D1C4] rounded-md text-xs"
+                    />
                   </div>
                 </div>
 

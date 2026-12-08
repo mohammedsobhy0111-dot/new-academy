@@ -785,7 +785,7 @@ export const DEFAULT_HERO_IMAGE = '/src/assets/images/hero_new_academy_179639630
 export const DEFAULT_SUMMARY_IMAGE = '/src/assets/images/lesson_summary_cover_1796396307576.jpg';
 export const DEFAULT_ACCOMPLISH_IMAGE = '/src/assets/images/accomplishment_emblem_1796396307600.jpg';
 
-export const PORTAL_LAYOUT_REVISION = 2;
+export const PORTAL_LAYOUT_REVISION = 3;
 
 export const DEFAULT_SITE_APPEARANCE: SiteAppearance = {
   brandName: 'نيو أكاديمي',
@@ -811,11 +811,11 @@ export const DEFAULT_SITE_APPEARANCE: SiteAppearance = {
   teacherPhotoUrl: '',
   layoutRevision: PORTAL_LAYOUT_REVISION,
   sections: [
-    { id: 'teachers', label: 'معلمو السنتر (يظهر أولاً — يفتح صفحة المعلم)', visible: true, size: 'normal' },
-    { id: 'honors', label: 'أوائل الطلاب ولوحة الشرف', visible: true, size: 'normal' },
-    { id: 'subject_tabs', label: 'المواد الدراسية (تفتح صفحة المادة ثم المدرس)', visible: true, size: 'normal' },
-    { id: 'announcements', label: 'حاجات تهمك (نصايح، دورات، فيديوهات وحملات)', visible: true, size: 'normal' },
-    { id: 'why_academy', label: 'ليه تنضم لينا؟ (مزايا المنصة)', visible: true, size: 'normal' },
+    { id: 'subject_tabs', label: '01. المواد الدراسية (تفتح المادة ثم المعلم في صفحة مستقلة)', visible: true, size: 'normal' },
+    { id: 'teachers', label: '02. معلمو السنتر (فتح صفحة كل معلم في صفحة مستقلة)', visible: true, size: 'normal' },
+    { id: 'honors', label: '03. أوائل الطلاب ولوحة الشرف', visible: true, size: 'normal' },
+    { id: 'announcements', label: '04. حاجات تهمك (نصايح، دورات، فيديوهات وحملات)', visible: true, size: 'normal' },
+    { id: 'why_academy', label: '05. ليه تنضم لينا؟ (مزايا المنصة)', visible: true, size: 'normal' },
     { id: 'surveys', label: 'الاستبيان والفورم التفاعلي', visible: false, size: 'normal' },
     { id: 'comprehensive_exams', label: 'قسم الامتحان الشامل العام (خارج صفحة المعلم)', visible: false, size: 'normal' },
     { id: 'support_contact', label: 'قسم الدعم الكبير في الصفحة (الزر الجانبي يظل ظاهراً)', visible: false, size: 'normal' },

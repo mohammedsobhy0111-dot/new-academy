@@ -1,12 +1,15 @@
 import { doc, serverTimestamp, setDoc, type WriteBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
+  buildWhatsAppUrl,
   calcExamPercentage,
   createDocId,
+  DEFAULT_WHATSAPP_CONFIG,
   FIELD_LIMITS,
   todayIsoDate,
   type AlertPriority,
   type AssessmentType,
+  type CenterWhatsAppConfig,
   type SessionCriteriaKey,
   type SessionStudentEntry,
   type TaskCategory,
@@ -18,6 +21,7 @@ import {
   stripCustomRatingsFromNotes,
   type TeacherMethodologyConfig,
 } from './methodologyConfig';
+import type { ExtendedTeacherAlertRules } from './monthlyReportAutomation';
 
 export interface PrepPlanDescriptor {
   title: string;
@@ -313,8 +317,9 @@ export function evaluateEntryAlertReasons(params: {
   examMaxScore: number;
   rules: TeacherAlertRules;
   methodology?: TeacherMethodologyConfig;
+  extendedRules?: ExtendedTeacherAlertRules;
 }): EntryAlertEvaluation {
-  const { entry, enabledCriteria, examMaxScore, rules, methodology } = params;
+  const { entry, enabledCriteria, examMaxScore, rules, methodology, extendedRules } = params;
   const effectiveThreshold = methodology?.thresholds?.examPassPercent ?? rules.examThresholdPercent;
   const has = (k: SessionCriteriaKey) => {
     if (!enabledCriteria.includes(k)) return false;
@@ -408,6 +413,24 @@ export function evaluateEntryAlertReasons(params: {
     }
   }
 
+  // 7. Teacher Custom Criteria rule (evaluated from custom ratings embedded in notes)
+  if (
+    isPresent &&
+    methodology &&
+    (!extendedRules || extendedRules.customCriteriaRule !== 'off')
+  ) {
+    const threshold = extendedRules?.customCriteriaThreshold ?? 70;
+    const customRatings = extractCustomRatingsFromNotes(entry.notes);
+    methodology.criteria
+      .filter((c) => c.isCustom && c.enabled)
+      .forEach((c) => {
+        const val = customRatings[c.key];
+        if (val !== undefined && val < threshold) {
+          reasons.push(`${c.label}: أقل من المطلوب (${val}% / الحد ${threshold}%)`);
+        }
+      });
+  }
+
   const shouldNotify = reasons.length > 0 || (rules.includeFullDailyReport && isPresent);
   const priority: AlertPriority =
     hasAbsenceIssue && !entry.absenceReason?.trim()
@@ -445,10 +468,12 @@ export function buildRuleTriggeredAlertFields(params: {
   rules: TeacherAlertRules;
   evaluation: EntryAlertEvaluation;
   methodology?: TeacherMethodologyConfig;
+  extendedRules?: ExtendedTeacherAlertRules;
   teacherId: string;
   ownerId: string;
 }) {
-  const { entry, evaluation, enabledCriteria, examMaxScore, rules, methodology } = params;
+  const { entry, evaluation, enabledCriteria, examMaxScore, rules, methodology, extendedRules } =
+    params;
   const has = (k: SessionCriteriaKey) => enabledCriteria.includes(k);
   const canReportCrit = (key: string, reportOpt = true) => {
     if (!methodology) return true;
@@ -473,6 +498,9 @@ export function buildRuleTriggeredAlertFields(params: {
   }
 
   const lines: string[] = [];
+  if (extendedRules?.customAlertPrefix?.trim()) {
+    lines.push(extendedRules.customAlertPrefix.trim());
+  }
   if (methodology?.reportOptions?.customIntroText?.trim()) {
     lines.push(methodology.reportOptions.customIntroText.trim());
   }
@@ -581,5 +609,73 @@ export function buildRuleTriggeredAlertFields(params: {
     ownerId: params.ownerId,
   };
 }
+
+export interface LiveStudentInstantAlert {
+  alertId: string;
+  evaluation: EntryAlertEvaluation;
+  payload: ReturnType<typeof buildRuleTriggeredAlertFields>;
+  waUrl: string;
+}
+
+export function evaluateStudentLiveInstantAlert(params: {
+  sessionId: string;
+  entry: SessionStudentEntry;
+  parentPhone?: string;
+  sessionTitle: string;
+  assessmentType: AssessmentType;
+  gradeLevel: string;
+  sessionDate: string;
+  enabledCriteria: SessionCriteriaKey[];
+  examMaxScore: number;
+  rules: TeacherAlertRules;
+  methodology?: TeacherMethodologyConfig;
+  extendedRules?: ExtendedTeacherAlertRules;
+  whatsAppConfig?: CenterWhatsAppConfig;
+  teacherId: string;
+  ownerId: string;
+}): LiveStudentInstantAlert {
+  const evaluation = evaluateEntryAlertReasons({
+    entry: params.entry,
+    enabledCriteria: params.enabledCriteria,
+    examMaxScore: params.examMaxScore,
+    rules: params.rules,
+    methodology: params.methodology,
+    extendedRules: params.extendedRules,
+  });
+
+  const payload = buildRuleTriggeredAlertFields({
+    entry: params.entry,
+    parentPhone: params.parentPhone,
+    sessionTitle: params.sessionTitle,
+    assessmentType: params.assessmentType,
+    gradeLevel: params.gradeLevel,
+    sessionDate: params.sessionDate,
+    enabledCriteria: params.enabledCriteria,
+    examMaxScore: params.examMaxScore,
+    rules: params.rules,
+    evaluation,
+    methodology: params.methodology,
+    extendedRules: params.extendedRules,
+    teacherId: params.teacherId,
+    ownerId: params.ownerId,
+  });
+
+  const safeSession = (params.sessionId || 'live').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeStudent = params.entry.studentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const alertId = `palert_auto_${safeSession}_${safeStudent}`.slice(0, 128);
+  const waUrl = buildWhatsAppUrl(
+    params.parentPhone,
+    payload.message,
+    params.whatsAppConfig || DEFAULT_WHATSAPP_CONFIG
+  );
+
+  return {
+    alertId,
+    evaluation,
+    payload,
+    waUrl,
+  };
+}
+
 
 

@@ -78,6 +78,7 @@ import {
 } from '../types';
 import { StudentDigitalScorecard } from './center/StudentDigitalScorecard';
 import { adaptEnrollmentCardToScorecard } from '../utils/firestoreScorecardAdapter';
+import { buildPortalUrl, type ParsedPortalUrlParams } from '../utils/portalUrls';
 
 interface StudentPortalProps {
   schedules: ScheduleItem[];
@@ -92,6 +93,7 @@ interface StudentPortalProps {
   onOpenForm?: (formId: string) => void;
   appearance?: SiteAppearance;
   portalHomeSignal?: number;
+  initialParams?: ParsedPortalUrlParams;
   loading: boolean;
 }
 
@@ -332,6 +334,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   onOpenForm,
   appearance = DEFAULT_SITE_APPEARANCE,
   portalHomeSignal = 0,
+  initialParams,
   loading,
 }) => {
   const v = useMemo(() => resolvePortalVisibility(appearance), [appearance]);
@@ -397,12 +400,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const [accomplishImgFailed, setAccomplishImgFailed] = useState(false);
 
   // Dedicated App-Style Navigation View ('home' | 'subject' | 'teacher')
-  const [portalView, setPortalView] = useState<'home' | 'subject' | 'teacher'>('home');
+  const [portalView, setPortalView] = useState<'home' | 'subject' | 'teacher'>(() => {
+    if (initialParams?.teacher) return 'teacher';
+    if (initialParams?.subject) return 'subject';
+    return 'home';
+  });
   const [activeSubjectTabId, setActiveSubjectTabId] = useState<string>(
-    () => subjectTabs[0]?.id || ''
+    () => initialParams?.subject || subjectTabs[0]?.id || ''
   );
-  const [activeSubjectTeacherId, setActiveSubjectTeacherId] = useState<string>('');
-  const [activeTeacherGrade, setActiveTeacherGrade] = useState<string>('');
+  const [activeSubjectTeacherId, setActiveSubjectTeacherId] = useState<string>(
+    () => initialParams?.teacher || ''
+  );
+  const [activeTeacherGrade, setActiveTeacherGrade] = useState<string>(
+    () => initialParams?.grade || ''
+  );
   const [teacherInnerView, setTeacherInnerView] = useState<string>('schedules');
   const [activeTeacherMonth, setActiveTeacherMonth] = useState<string>('');
   const [summaryMonthFilter, setSummaryMonthFilter] = useState<string>('الكل');
@@ -435,13 +446,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
   useEffect(() => {
     if (subjectTabs.length === 0) {
-      if (activeSubjectTabId) setActiveSubjectTabId('');
+      if (activeSubjectTabId && !initialParams?.subject) setActiveSubjectTabId('');
       return;
     }
-    if (!subjectTabs.some((t) => t.id === activeSubjectTabId)) {
+    if (portalView !== 'teacher' && !subjectTabs.some((t) => t.id === activeSubjectTabId)) {
       setActiveSubjectTabId(subjectTabs[0].id);
     }
-  }, [subjectTabs, activeSubjectTabId]);
+  }, [subjectTabs, activeSubjectTabId, portalView, initialParams?.subject]);
 
   const openSubjectPage = (tabId: string) => {
     setActiveSubjectTabId(tabId);
@@ -1365,10 +1376,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 ).length;
 
                 return (
-                  <button
+                  <a
                     key={tab.id}
-                    type="button"
-                    onClick={() => openSubjectPage(tab.id)}
+                    href={buildPortalUrl({ subject: tab.id })}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className={`group text-right bg-white ${outerRadiusClass} border border-[#E5E0D5] hover:border-[#0B3B32] overflow-hidden transition-all hover:-translate-y-0.5 hover:shadow-md cursor-pointer flex flex-col`}
                   >
                     <div className="aspect-[16/9] w-full bg-[#F3F0EA] relative overflow-hidden">
@@ -1413,10 +1425,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                         style={{ color: primary }}
                       >
                         <span>دخول المادة</span>
-                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <ExternalLink className="w-3.5 h-3.5" />
                       </span>
                     </div>
-                  </button>
+                  </a>
                 );
               })}
             </div>
@@ -1493,19 +1505,16 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       )}
                     </div>
                     <div className="pt-2 border-t border-[#E5E0D5] flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveSubjectTabId(tab.id);
-                          document
-                            .querySelector('#subject-tabs')
-                            ?.scrollIntoView({ behavior: 'smooth' });
-                        }}
-                        className="text-xs font-bold hover:underline cursor-pointer"
+                      <a
+                        href={buildPortalUrl({ subject: tab.id })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs font-bold hover:underline cursor-pointer inline-flex items-center gap-1"
                         style={{ color: primary }}
                       >
-                        افتح تبويب {tab.subjectName} للملخصات والمواعيد
-                      </button>
+                        <span>افتح صفحة {tab.subjectName} للملخصات والمواعيد</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
                       <button
                         type="button"
                         onClick={() =>
@@ -1615,15 +1624,17 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onOpenForm?.(form.id)}
+                  <a
+                    href={buildPortalUrl({ form: form.id })}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="w-full py-2.5 px-4 text-white text-xs font-bold rounded-lg hover:opacity-90 cursor-pointer flex items-center justify-center gap-1.5"
                     style={{ backgroundColor: primary }}
                   >
                     <ClipboardList className="w-4 h-4" />
-                    <span>فتح وملء الفورم</span>
-                  </button>
+                    <span>فتح وملء الفورم في صفحة جديدة</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
                 </div>
               ))
             )}
@@ -1874,10 +1885,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 key={teacher.id}
                 className={`min-w-[265px] w-[275px] md:w-auto shrink-0 snap-start bg-white border border-[#E5E0D5] ${outerRadiusClass} overflow-hidden flex flex-col justify-between transition-transform duration-200 hover:-translate-y-0.5 hover:border-[#C7BFA9]`}
               >
-                <button
-                  type="button"
-                  onClick={() => openTeacherPage(teacher)}
-                  className="text-right cursor-pointer group focus:outline-none"
+                <a
+                  href={buildPortalUrl({ teacher: teacher.id })}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-right cursor-pointer group focus:outline-none block"
                 >
                   <div className="aspect-[4/3] w-full bg-[#F3F0EA] relative overflow-hidden">
                     {teacher.photoUrl ? (
@@ -1918,18 +1930,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       </p>
                     )}
                   </div>
-                </button>
+                </a>
 
                 {v.teacherCardButtons && (
                   <div className="px-5 pb-5 pt-3 border-t border-[#E5E0D5]/70 flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openTeacherPage(teacher)}
-                      className="flex-1 py-2 px-3 text-white text-xs font-semibold rounded-lg hover:opacity-90 cursor-pointer whitespace-nowrap"
+                    <a
+                      href={buildPortalUrl({ teacher: teacher.id })}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 py-2 px-3 text-white text-xs font-semibold rounded-lg hover:opacity-90 cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-1"
                       style={{ backgroundColor: primary }}
                     >
-                      {c.teacherViewBtn}
-                    </button>
+                      <span>{c.teacherViewBtn}</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
                     <button
                       type="button"
                       onClick={() => setSelectedTeacherModal(teacher)}
@@ -2846,15 +2860,16 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       return (
         <section className="max-w-4xl mx-auto px-4 sm:px-6 py-12 text-center space-y-4">
           <p className="text-sm text-[#64748B]">لم يتم العثور على هذه المادة.</p>
-          <button
-            type="button"
-            onClick={() => setPortalView('home')}
+          <a
+            href={buildPortalUrl({})}
+            target="_blank"
+            rel="noopener noreferrer"
             className="inline-flex items-center gap-2 px-5 py-2.5 text-white text-xs font-bold rounded-lg cursor-pointer"
             style={{ backgroundColor: primary }}
           >
             <ArrowRight className="w-4 h-4" />
             <span>العودة للرئيسية</span>
-          </button>
+          </a>
         </section>
       );
     }
@@ -2894,15 +2909,16 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           {/* Top Navigation Bar & Breadcrumb */}
           <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-[#E5E0D5] rounded-xl px-4 py-3">
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => setPortalView('home')}
+              <a
+                href={buildPortalUrl({})}
+                target="_blank"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 font-bold hover:underline cursor-pointer"
                 style={{ color: primary }}
               >
                 <ArrowRight className="w-4 h-4" />
                 <span>الرئيسية</span>
-              </button>
+              </a>
               <ChevronLeft className="w-3.5 h-3.5 text-[#94A3B8]" />
               <span className="font-bold" style={{ color: accent }}>
                 مادة {effectiveTab.title}
@@ -2978,10 +2994,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {tabTeachers.map((t) => (
-                <button
+                <a
                   key={t.id}
-                  type="button"
-                  onClick={() => openTeacherPage(t, effectiveTab.id)}
+                  href={buildPortalUrl({ subject: effectiveTab.id, teacher: t.id })}
+                  target="_blank"
+                  rel="noopener noreferrer"
                   className={`text-right bg-white p-5 ${outerRadiusClass} border-2 border-[#E5E0D5] hover:border-[#0B3B32] transition-all hover:-translate-y-0.5 hover:shadow-sm cursor-pointer flex items-center gap-4`}
                 >
                   {t.photoUrl ? (
@@ -3011,10 +3028,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                     )}
                     <p className="mt-2 text-xs font-bold inline-flex items-center gap-1" style={{ color: primary }}>
                       <span>دخول صفحة المعلم</span>
-                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <ExternalLink className="w-3.5 h-3.5" />
                     </p>
                   </div>
-                </button>
+                </a>
               ))}
             </div>
           </div>
@@ -3243,26 +3260,28 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         {/* Top Mobile-Friendly Back & Breadcrumb Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-[#E5E0D5] rounded-xl px-4 py-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <button
-              type="button"
-              onClick={() => setPortalView('home')}
+            <a
+              href={buildPortalUrl({})}
+              target="_blank"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1 font-bold hover:underline cursor-pointer"
               style={{ color: primary }}
             >
               <ArrowRight className="w-4 h-4" />
               <span>الرئيسية</span>
-            </button>
+            </a>
             {hasRealSubjectTab && (
               <>
                 <ChevronLeft className="w-3.5 h-3.5 text-[#94A3B8]" />
-                <button
-                  type="button"
-                  onClick={() => openSubjectPage(effectiveTab.id)}
+                <a
+                  href={buildPortalUrl({ subject: effectiveTab.id })}
+                  target="_blank"
+                  rel="noopener noreferrer"
                   className="font-semibold hover:underline cursor-pointer"
                   style={{ color: accent }}
                 >
                   {effectiveTab.title}
-                </button>
+                </a>
               </>
             )}
             <ChevronLeft className="w-3.5 h-3.5 text-[#94A3B8]" />
@@ -3270,15 +3289,19 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           </div>
 
           {resolvedGrade && (
-            <button
-              type="button"
-              onClick={() => setActiveTeacherGrade('')}
+            <a
+              href={buildPortalUrl({
+                subject: hasRealSubjectTab ? effectiveTab.id : undefined,
+                teacher: selectedTeacher.id,
+              })}
+              target="_blank"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-xs font-bold cursor-pointer hover:bg-[#F3F0EA]"
               style={{ color: primary }}
             >
               <ArrowRight className="w-3.5 h-3.5" />
               <span>تغيير السنة الدراسية</span>
-            </button>
+            </a>
           )}
         </div>
 
@@ -3352,20 +3375,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTeacherGrade('الكل');
-                    setActiveTeacherMonth('');
-                    setSummaryMonthFilter('الكل');
-                    const firstTab = visibleTabs[0]?.id || 'schedules';
-                    setTeacherInnerView(firstTab);
-                  }}
-                  className="px-3.5 py-2 text-xs font-bold rounded-lg border bg-[#FAF8F5] border-[#D8D1C4] hover:border-[#0B3B32] cursor-pointer whitespace-nowrap"
+                <a
+                  href={buildPortalUrl({
+                    subject: hasRealSubjectTab ? effectiveTab.id : undefined,
+                    teacher: selectedTeacher.id,
+                    grade: 'الكل',
+                  })}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-lg border bg-[#FAF8F5] border-[#D8D1C4] hover:border-[#0B3B32] cursor-pointer whitespace-nowrap"
                   style={{ color: primary }}
                 >
-                  عرض كل السنوات معاً
-                </button>
+                  <span>عرض كل السنوات معاً</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
                 <button
                   type="button"
                   onClick={() => setShowAllGradeCards((prev) => !prev)}
@@ -3378,20 +3401,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {visibleGradeCards.map((gStat) => (
-                <button
+                <a
                   key={gStat.grade}
-                  type="button"
-                  onClick={() => {
-                    setActiveTeacherGrade(gStat.grade);
-                    setOpenTabSummaryId(null);
-                    setActiveTeacherMonth('');
-                    setSummaryMonthFilter('الكل');
-                    const firstOpen =
-                      (['schedules', 'months', 'summaries', 'exams_honors'] as TeacherBuiltInTabId[]).find(
-                        (id) => !hiddenBuiltInSet.has(id)
-                      ) || 'schedules';
-                    setTeacherInnerView(firstOpen);
-                  }}
+                  href={buildPortalUrl({
+                    subject: hasRealSubjectTab ? effectiveTab.id : undefined,
+                    teacher: selectedTeacher.id,
+                    grade: gStat.grade,
+                  })}
+                  target="_blank"
+                  rel="noopener noreferrer"
                   className="p-4 sm:p-5 rounded-xl border-2 border-[#E5E0D5] hover:border-[#0B3B32] bg-[#FAF8F5] hover:bg-white text-right transition-all cursor-pointer flex items-center justify-between gap-3"
                 >
                   <div className="min-w-0">
@@ -3413,7 +3431,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                   >
                     <GraduationCap className="w-5 h-5" />
                   </div>
-                </button>
+                </a>
               ))}
             </div>
           </div>
@@ -4499,6 +4517,33 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
             </div>
           </section>
 
+          {/* Sequential Portal Map Strip (01 -> 05) */}
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
+            <div className="bg-white border border-[#E5E0D5] rounded-2xl p-3 sm:p-4 grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              {[
+                { num: '01', label: 'المواد الدراسية', href: '#subject-tabs' },
+                { num: '02', label: 'معلمو السنتر', href: '#teachers' },
+                { num: '03', label: 'أوائل الطلاب', href: '#honors' },
+                { num: '04', label: 'حاجات تهمك', href: '#announcements' },
+                { num: '05', label: 'مزايا السنتر', href: '#why-academy' },
+              ].map((step) => (
+                <a
+                  key={step.num}
+                  href={step.href}
+                  className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-[#FAF8F5] border border-[#E5E0D5] hover:border-[#0B3B32] transition-colors"
+                >
+                  <span
+                    className="w-7 h-7 rounded-lg text-white font-mono text-xs font-bold flex items-center justify-center shrink-0 tabular-nums"
+                    style={{ backgroundColor: primary }}
+                  >
+                    {step.num}
+                  </span>
+                  <span className="text-xs font-bold text-[#0F1E2E] truncate">{step.label}</span>
+                </a>
+              ))}
+            </div>
+          </div>
+
           {/* Open Academic Sections rendered in exact configured order */}
           {orderedSections
             .filter((sec) => sec.visible)
@@ -5122,14 +5167,19 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 self-start md:self-center">
-                      <button
-                        type="button"
-                        onClick={() => setScorecardModalCard(activeSubjectCard)}
+                      <a
+                        href={buildPortalUrl({
+                          scorecard: activeSubjectCard.cardId,
+                          source: 'card',
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer whitespace-nowrap"
                       >
                         <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
                         <span>عرض التقرير الرقمي الشهري</span>
-                      </button>
+                        <ExternalLink className="w-3.5 h-3.5 text-[#F5D08A]" />
+                      </a>
                       {matchedTeacher && (
                         <button
                           type="button"
@@ -6073,14 +6123,16 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 >
                   إغلاق
                 </button>
-                <button
-                  type="button"
-                  onClick={() => openTeacherPage(selectedTeacherModal)}
-                  className="px-4 py-2 bg-[#FAF8F5] border border-[#0B3B32] text-sm font-semibold rounded-lg cursor-pointer"
+                <a
+                  href={buildPortalUrl({ teacher: selectedTeacherModal.id })}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#FAF8F5] border border-[#0B3B32] text-sm font-semibold rounded-lg cursor-pointer"
                   style={{ color: primary }}
                 >
-                  دخول صفحة المعلم والسنين
-                </button>
+                  <span>دخول صفحة المعلم والسنين</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
                 <button
                   type="button"
                   onClick={() => startEnrollmentWithTeacher(selectedTeacherModal)}

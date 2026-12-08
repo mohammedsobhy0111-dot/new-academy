@@ -23,6 +23,7 @@ import {
   type SurveyForm,
   type SurveyQuestion,
 } from '../../types';
+import { buildPortalUrl } from '../../utils/portalUrls';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
 
 interface SurveyBuilderManagerProps {
@@ -352,7 +353,7 @@ export const SurveyBuilderManager: React.FC<SurveyBuilderManagerProps> = ({
   };
 
   const getShareUrl = (formId: string) => {
-    return `${window.location.origin}/?form=${formId}`;
+    return buildPortalUrl({ form: formId });
   };
 
   const copyShareUrl = async (formId: string) => {
@@ -695,14 +696,15 @@ export const SurveyBuilderManager: React.FC<SurveyBuilderManagerProps> = ({
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => onPreviewForm(form.id)}
+                    <a
+                      href={getShareUrl(form.id)}
+                      target="_blank"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-xs font-medium rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
-                      <span>معاينة</span>
-                    </button>
+                      <span>معاينة في صفحة جديدة</span>
+                    </a>
 
                     <button
                       type="button"

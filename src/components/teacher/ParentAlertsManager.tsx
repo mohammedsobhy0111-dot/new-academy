@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
+  BarChart3,
   BellRing,
   BookOpen,
+  Calendar,
   Check,
   ClipboardCheck,
   Copy,
@@ -26,7 +28,9 @@ import {
 import QRCode from 'qrcode';
 import { auth, db, handleFirestoreError, OperationType } from '../../firebase';
 import {
+  ACADEMIC_MONTH_OPTIONS,
   buildWhatsAppUrl,
+  CALENDAR_MONTH_NAME_TO_NUMBER,
   createDocId,
   DEFAULT_TEACHER_PROFILES,
   DEFAULT_WHATSAPP_CONFIG,
@@ -49,6 +53,14 @@ import {
   extractMethodologyFromPageTabs,
   type TeacherMethodologyConfig,
 } from '../../utils/methodologyConfig';
+import { buildPortalUrl } from '../../utils/portalUrls';
+import {
+  compileMonthlyReportsForStudents,
+  loadAutoMonthlyReportsEnabled,
+  queueMonthlyReportsToFirestore,
+  resolveMonthNumberFromLabel,
+  type CompiledMonthlyReportItem,
+} from '../../utils/monthlyReportAutomation';
 import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
 import { MethodologySettingsPanel } from './MethodologySettingsPanel';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
@@ -173,6 +185,19 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   const [showAbsenceLinkPanel, setShowAbsenceLinkPanel] = useState(true);
   const [creatingAbsenceKey, setCreatingAbsenceKey] = useState<string | null>(null);
   const [batchUpdating, setBatchUpdating] = useState(false);
+
+  const initialArabicMonth = useMemo(() => {
+    const mNum = new Date().getMonth() + 1;
+    return (
+      Object.entries(CALENDAR_MONTH_NAME_TO_NUMBER).find(([, n]) => n === mNum)?.[0] || 'سبتمبر'
+    );
+  }, []);
+  const [reportMonthName, setReportMonthName] = useState<string>(initialArabicMonth);
+  const [reportTargetYear, setReportTargetYear] = useState<number>(() => new Date().getFullYear());
+  const [showMonthlyReportsPanel, setShowMonthlyReportsPanel] = useState<boolean>(true);
+  const [syncingMonthlyBatch, setSyncingMonthlyBatch] = useState<boolean>(false);
+  const [monthlyQueueFeedback, setMonthlyQueueFeedback] = useState<string | null>(null);
+  const autoSyncedMonthlyRef = useRef<string>('');
 
   useEffect(() => {
     setAlertFilter(initialFilter);
@@ -793,6 +818,142 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
     }
   };
 
+  const resolvedReportMonthNumber = resolveMonthNumberFromLabel(reportMonthName);
+  const activeReportTeacher = useMemo(
+    () =>
+      teacherProfiles.find((tp) => tp.id === targetMethodTeacherId) ||
+      (scopedTeacher
+        ? {
+            id: scopedTeacher.id,
+            name: scopedTeacher.name,
+            subject: scopedTeacher.subject,
+            displayOrder: 1,
+            isVisible: true,
+          }
+        : null),
+    [teacherProfiles, targetMethodTeacherId, scopedTeacher]
+  );
+
+  const compiledMonthlyReports = useMemo(() => {
+    return compileMonthlyReportsForStudents({
+      students,
+      sessions,
+      records,
+      year: reportTargetYear,
+      monthNumber: resolvedReportMonthNumber,
+      monthName: reportMonthName,
+      teacher: activeReportTeacher,
+      methodology: resolvedMethodology,
+      existingAlerts: alerts,
+      teacherId: targetMethodTeacherId,
+    });
+  }, [
+    students,
+    sessions,
+    records,
+    reportTargetYear,
+    resolvedReportMonthNumber,
+    reportMonthName,
+    activeReportTeacher,
+    resolvedMethodology,
+    alerts,
+    targetMethodTeacherId,
+  ]);
+
+  const activeMonthlyReports = useMemo(
+    () => compiledMonthlyReports.filter((item) => item.hasMonthActivity),
+    [compiledMonthlyReports]
+  );
+
+  const missingMonthlyReports = useMemo(
+    () => activeMonthlyReports.filter((item) => !item.existingAlert),
+    [activeMonthlyReports]
+  );
+
+  useEffect(() => {
+    const enabled = loadAutoMonthlyReportsEnabled(targetMethodTeacherId);
+    if (!enabled || !ownerId || missingMonthlyReports.length === 0) return;
+
+    const sig = `${ownerId}_${targetMethodTeacherId}_${reportTargetYear}_${resolvedReportMonthNumber}_${missingMonthlyReports
+      .map((m) => m.alertId)
+      .join(',')}`;
+    if (autoSyncedMonthlyRef.current === sig) return;
+    autoSyncedMonthlyRef.current = sig;
+
+    let cancelled = false;
+    void queueMonthlyReportsToFirestore({
+      items: compiledMonthlyReports,
+      teacherId: targetMethodTeacherId,
+      ownerId,
+      onlyWithActivity: true,
+      overwriteExisting: false,
+    })
+      .then((res) => {
+        if (!cancelled && res.queuedCount > 0) {
+          setMonthlyQueueFeedback(
+            `تم إدراج ${res.queuedCount} تقرير شهري تلقائي لشهر ${reportMonthName} في القائمة الجاهزة للإرسال.`
+          );
+        }
+      })
+      .catch(() => {
+        // Safe background ignore
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    targetMethodTeacherId,
+    ownerId,
+    reportTargetYear,
+    resolvedReportMonthNumber,
+    reportMonthName,
+    missingMonthlyReports,
+    compiledMonthlyReports,
+  ]);
+
+  const handleQueueAllMonthlyReports = async () => {
+    if (!ownerId || activeMonthlyReports.length === 0) return;
+    setSyncingMonthlyBatch(true);
+    setMonthlyQueueFeedback(null);
+    try {
+      const res = await queueMonthlyReportsToFirestore({
+        items: compiledMonthlyReports,
+        teacherId: targetMethodTeacherId,
+        ownerId,
+        onlyWithActivity: true,
+        overwriteExisting: true,
+      });
+      setMonthlyQueueFeedback(
+        `تم تحديث وإدراج ${res.queuedCount} تقرير شهري لشهر ${reportMonthName} ${reportTargetYear} بنجاح.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'parent_alerts');
+    } finally {
+      setSyncingMonthlyBatch(false);
+    }
+  };
+
+  const ensureMonthlyReportAlertAndMarkSent = async (item: CompiledMonthlyReportItem) => {
+    try {
+      await setDoc(doc(db, 'parent_alerts', item.alertId), {
+        studentId: item.student.id.slice(0, 128),
+        studentName: item.student.fullName.slice(0, FIELD_LIMITS.fullNameMax),
+        parentPhone: (item.student.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
+        title: item.title,
+        message: item.message,
+        priority: item.priority,
+        status: 'تم الإرسال' as const,
+        teacherId: (item.student.teacherId || targetMethodTeacherId || '').slice(0, 128),
+        ownerId,
+        createdAt: item.existingAlert?.createdAt || serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `parent_alerts/${item.alertId}`);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1112,6 +1273,154 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                             <span>ملف الطالب</span>
                           </button>
                         )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Automatic Monthly Parent Reports Queue & 1-Click Send */}
+      <div className="bg-white border border-[#9E7221]/40 rounded-2xl overflow-hidden">
+        <div className="p-4 bg-[#FAF5EB] border-b border-[#E5E0D5] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-white border border-[#9E7221]/40 text-[#8A641E] flex items-center justify-center shrink-0">
+              <Calendar className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-display text-base font-bold text-[#0F1E2E]">
+                التقارير الشهرية التلقائية الجاهزة للإرسال ({activeMonthlyReports.length} طالب نشط)
+              </h3>
+              <p className="text-xs text-[#4A5568]">
+                يُعدّ النظام تقرير كل طالب شهرياً تلقائياً مع نسبة الحضور والامتحانات والمستوى العام ورابط التقرير الرقمي.
+              </p>
+              {monthlyQueueFeedback && (
+                <p className="text-xs font-semibold text-[#0D6E52] mt-1">{monthlyQueueFeedback}</p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              value={reportMonthName}
+              onChange={(e) => setReportMonthName(e.target.value)}
+              className="px-3 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs font-bold text-[#0F1E2E]"
+            >
+              {ACADEMIC_MONTH_OPTIONS.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <select
+              value={reportTargetYear}
+              onChange={(e) => setReportTargetYear(Number(e.target.value))}
+              className="px-2.5 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs font-mono font-bold text-[#0F1E2E]"
+            >
+              {[new Date().getFullYear() - 1, new Date().getFullYear(), new Date().getFullYear() + 1].map(
+                (yr) => (
+                  <option key={yr} value={yr}>
+                    {yr}
+                  </option>
+                )
+              )}
+            </select>
+            <button
+              type="button"
+              disabled={syncingMonthlyBatch || activeMonthlyReports.length === 0}
+              onClick={() => void handleQueueAllMonthlyReports()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0F1E2E] text-white text-xs font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingMonthlyBatch ? 'animate-spin' : ''}`} />
+              <span>تحديث وإدراج ({activeMonthlyReports.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowMonthlyReportsPanel((v) => !v)}
+              className="px-3 py-2 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-xs font-semibold rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+            >
+              {showMonthlyReportsPanel ? 'طي التقارير الشهرية' : 'عرض التقارير الشهرية'}
+            </button>
+          </div>
+        </div>
+
+        {showMonthlyReportsPanel && (
+          <div className="p-4">
+            {activeMonthlyReports.length === 0 ? (
+              <p className="text-xs text-[#64748B] text-center py-4">
+                لا توجد حصص أو درجات مسجلة للطلاب خلال شهر {reportMonthName} {reportTargetYear} حتى الآن.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-[340px] overflow-y-auto pl-1">
+                {activeMonthlyReports.map((item) => {
+                  const waHref = buildWhatsAppUrl(
+                    item.student.parentPhone,
+                    item.message,
+                    activeConfig
+                  );
+                  const scorecardLink = buildPortalUrl({
+                    scorecard: item.student.id,
+                    source: 'firestore',
+                    month: reportMonthName,
+                    teacher: item.student.teacherId || targetMethodTeacherId,
+                  });
+                  const statusText = !item.existingAlert
+                    ? 'غير مدرج بعد'
+                    : item.existingAlert.status === 'جديد'
+                    ? 'جاهز للإرسال'
+                    : item.existingAlert.status;
+                  const statusCls = !item.existingAlert
+                    ? 'bg-[#FAF8F5] text-[#64748B] border-[#D8D1C4]'
+                    : item.existingAlert.status === 'جديد'
+                    ? 'bg-[#FEF3C7] text-[#9E7221] border-[#FDE68A]'
+                    : 'bg-[#ECFDF5] text-[#0D6E52] border-[#A7F3D0]';
+
+                  return (
+                    <div
+                      key={item.alertId}
+                      className="p-3 rounded-xl border border-[#E5E0D5] bg-[#FAF8F5] flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-mono font-bold text-[#8A641E] bg-white border border-[#E5E0D5] px-1.5 py-0.5 rounded tabular-nums">
+                            #{item.student.studentCode}
+                          </span>
+                          <span className="font-bold text-[#0F1E2E]">{item.student.fullName}</span>
+                          <span className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${statusCls}`}>
+                            {statusText}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#4A5568] tabular-nums">
+                          الحضور: <strong className="text-[#0D6E52]">{item.metrics.attendancePercent ?? '—'}%</strong> ·{' '}
+                          الامتحانات: <strong className="text-[#8A641E]">{item.metrics.examAvgPercent ?? '—'}%</strong> ·{' '}
+                          المستوى العام: <strong className="text-[#0F1E2E]">{item.metrics.overallLevelPercent ?? '—'}%</strong>
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <a
+                          href={scorecardLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-semibold rounded-lg hover:border-[#0B3B32]"
+                        >
+                          <BarChart3 className="w-3.5 h-3.5 text-[#8A641E]" />
+                          <span>التقرير الرقمي</span>
+                          <ExternalLink className="w-3 h-3 opacity-70" />
+                        </a>
+                        <a
+                          href={waHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => void ensureMonthlyReportAlertAndMarkSent(item)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-semibold rounded-lg hover:opacity-90"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>إرسال تقرير الشهر واتساب</span>
+                        </a>
                       </div>
                     </div>
                   );
