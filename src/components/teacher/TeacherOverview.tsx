@@ -24,7 +24,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../../firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../../firebase';
 import {
   CALENDAR_MONTH_NAME_TO_NUMBER,
   createDocId,
@@ -170,6 +170,7 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
   const [newCustomSubject, setNewCustomSubject] = useState('');
   const [newPhone, setNewPhone] = useState('');
   const [newEmail, setNewEmail] = useState('');
+  const [newTeacherPassword, setNewTeacherPassword] = useState('');
   const [newBio, setNewBio] = useState('');
   const [newVisible, setNewVisible] = useState(true);
   const [savingTeacher, setSavingTeacher] = useState(false);
@@ -369,6 +370,11 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
       setAddError('صيغة البريد الإلكتروني غير صحيحة.');
       return;
     }
+    const trimmedPass = newTeacherPassword.trim();
+    if (normalizedEmail && trimmedPass.length > 0 && trimmedPass.length < 6) {
+      setAddError('كلمة مرور الأمان للمعلم يجب أن تكون 6 أحرف أو أرقام على الأقل.');
+      return;
+    }
 
     setSavingTeacher(true);
     const id = createDocId('tch');
@@ -406,6 +412,33 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
           updatedAt: serverTimestamp(),
         });
 
+        if (trimmedPass.length >= 6 && auth.currentUser) {
+          const idToken = await auth.currentUser.getIdToken();
+          const hashResp = await fetch('/api/teachers/hash-password', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ password: trimmedPass }),
+          });
+          if (hashResp.ok) {
+            const { salt, passwordHash } = (await hashResp.json()) as {
+              salt: string;
+              passwordHash: string;
+            };
+            await setDoc(doc(db, 'teacher_passcodes', authDocId), {
+              email: normalizedEmail,
+              salt,
+              passwordHash,
+              isEnabled: true,
+              updatedBy: ownerId,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
         await recordAuditLog(auditActor, {
           action: 'permission_update',
           targetType: 'authorized_teacher',
@@ -422,6 +455,7 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
       setNewCustomSubject('');
       setNewPhone('');
       setNewEmail('');
+      setNewTeacherPassword('');
       setNewBio('');
       setNewVisible(true);
       setShowAddTeacherForm(false);
@@ -799,20 +833,38 @@ export const TeacherOverview: React.FC<TeacherOverviewProps> = ({
               </div>
 
               {isPrimaryOwner && (
-                <div>
-                  <label className="block text-xs font-semibold text-[#334155] mb-1.5">
-                    جيميل دخول المعلم (اختياري)
-                  </label>
-                  <input
-                    type="email"
-                    maxLength={FIELD_LIMITS.emailMax}
-                    value={newEmail}
-                    onChange={(e) => setNewEmail(e.target.value)}
-                    placeholder="teacher@gmail.com"
-                    dir="ltr"
-                    className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono text-left"
-                  />
-                </div>
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                      جيميل دخول المعلم (اختياري)
+                    </label>
+                    <input
+                      type="email"
+                      maxLength={FIELD_LIMITS.emailMax}
+                      value={newEmail}
+                      onChange={(e) => setNewEmail(e.target.value)}
+                      placeholder="teacher@gmail.com"
+                      dir="ltr"
+                      className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono text-left"
+                    />
+                  </div>
+                  {newEmail.trim() && (
+                    <div>
+                      <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                        كلمة مرور الأمان للمعلم (اختياري - 6 أحرف+)
+                      </label>
+                      <input
+                        type="password"
+                        maxLength={128}
+                        value={newTeacherPassword}
+                        onChange={(e) => setNewTeacherPassword(e.target.value)}
+                        placeholder="باسوورد إضافي بعد جوجل..."
+                        dir="ltr"
+                        className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono text-left"
+                      />
+                    </div>
+                  )}
+                </>
               )}
             </div>
 

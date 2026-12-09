@@ -5,17 +5,14 @@ import {
   Eye,
   EyeOff,
   GraduationCap,
-  KeyRound,
-  Lock,
   Plus,
   Sparkles,
   Trash2,
-  Unlock,
   Upload,
   UserCircle2,
   X,
 } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../../firebase';
+import { db, handleFirestoreError, OperationType } from '../../firebase';
 import {
   createDocId,
   DEFAULT_TEACHER_PROFILES,
@@ -33,10 +30,7 @@ export interface ScopedTeacherContext {
 interface TeachersRosterManagerProps {
   profiles: TeacherProfile[];
   ownerId: string;
-  isPrimaryOwner?: boolean;
   scopedTeacherId?: string | null;
-  configuredPasscodeIds?: string[];
-  onRefreshPasscodes?: () => void;
 }
 
 async function compressAvatarFile(file: File): Promise<string> {
@@ -83,10 +77,7 @@ async function compressAvatarFile(file: File): Promise<string> {
 export const TeachersRosterManager: React.FC<TeachersRosterManagerProps> = ({
   profiles,
   ownerId,
-  isPrimaryOwner = false,
   scopedTeacherId = null,
-  configuredPasscodeIds = [],
-  onRefreshPasscodes,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -105,13 +96,6 @@ export const TeachersRosterManager: React.FC<TeachersRosterManagerProps> = ({
   const [seedingDefaults, setSeedingDefaults] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Per-teacher passcode editor state (Primary Owner for all, Scoped teacher for self-service)
-  const [passcodeEditorId, setPasscodeEditorId] = useState<string | null>(null);
-  const [currentPasscodeInput, setCurrentPasscodeInput] = useState('');
-  const [passcodeInput, setPasscodeInput] = useState('');
-  const [passcodeSaving, setPasscodeSaving] = useState(false);
-  const [passcodeFeedback, setPasscodeFeedback] = useState<string | null>(null);
-
   // Merge Firestore profiles with the 3 core teachers so they always show cleanly
   const mergedTeachers = useMemo(() => {
     const byId = new Map<string, TeacherProfile>();
@@ -125,7 +109,6 @@ export const TeachersRosterManager: React.FC<TeachersRosterManagerProps> = ({
   }, [profiles, scopedTeacherId]);
 
   const savedIds = useMemo(() => new Set(profiles.map((p) => p.id)), [profiles]);
-  const configuredSet = useMemo(() => new Set(configuredPasscodeIds), [configuredPasscodeIds]);
 
   const applySubjectToForm = (rawSub: string) => {
     const trimmed = rawSub.trim();
@@ -298,81 +281,6 @@ export const TeachersRosterManager: React.FC<TeachersRosterManagerProps> = ({
     }
   };
 
-  const handleSavePasscode = async (teacherId: string) => {
-    if (passcodeInput.trim().length < 4) {
-      setPasscodeFeedback('يجب أن تتكون كلمة المرور الجديدة من 4 أحرف أو أرقام على الأقل.');
-      return;
-    }
-    const isSelfUpdate = !isPrimaryOwner && configuredSet.has(teacherId);
-    if (isSelfUpdate && !currentPasscodeInput.trim()) {
-      setPasscodeFeedback('يرجى إدخال كلمة المرور الحالية أولاً.');
-      return;
-    }
-    const currentUser = auth.currentUser;
-    if (!currentUser) return;
-    setPasscodeSaving(true);
-    setPasscodeFeedback(null);
-    try {
-      const token = await currentUser.getIdToken();
-      const resp = await fetch('/api/teachers/set-passcode', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          teacherId,
-          password: passcodeInput.trim(),
-          ...(isSelfUpdate ? { currentPassword: currentPasscodeInput.trim() } : {}),
-        }),
-      });
-      const data = (await resp.json()) as { error?: string };
-      if (!resp.ok) {
-        setPasscodeFeedback(data.error || 'تعذر حفظ كلمة المرور.');
-        return;
-      }
-      setPasscodeEditorId(null);
-      setCurrentPasscodeInput('');
-      setPasscodeInput('');
-      setPasscodeFeedback('تم حفظ كلمة مرور ملفك بنجاح.');
-      onRefreshPasscodes?.();
-    } catch {
-      setPasscodeFeedback('حدث خطأ في الاتصال بالخادم.');
-    } finally {
-      setPasscodeSaving(false);
-    }
-  };
-
-  const handleRemovePasscode = async (teacherId: string) => {
-    const currentUser = auth.currentUser;
-    if (!currentUser) return;
-    setPasscodeSaving(true);
-    setPasscodeFeedback(null);
-    try {
-      const token = await currentUser.getIdToken();
-      const resp = await fetch('/api/teachers/remove-passcode', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ teacherId }),
-      });
-      const data = (await resp.json()) as { error?: string };
-      if (!resp.ok) {
-        setPasscodeFeedback(data.error || 'تعذر إزالة كلمة المرور.');
-        return;
-      }
-      setPasscodeEditorId(null);
-      setPasscodeInput('');
-      onRefreshPasscodes?.();
-    } catch {
-      setPasscodeFeedback('حدث خطأ في الاتصال بالخادم.');
-    } finally {
-      setPasscodeSaving(false);
-    }
-  };
-
   const missingCoreDefaults =
     !scopedTeacherId && DEFAULT_TEACHER_PROFILES.some((d) => !savedIds.has(d.id));
 
@@ -381,12 +289,12 @@ export const TeachersRosterManager: React.FC<TeachersRosterManagerProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
-            {scopedTeacherId ? 'ملفي الشخصي والنبذة التعريفية' : 'فريق معلمي نيو أكاديمي وكلمات مرور الملفات'}
+            {scopedTeacherId ? 'ملفي الشخصي والنبذة التعريفية' : 'فريق معلمي نيو أكاديمي'}
           </h2>
           <p className="text-sm text-[#4A5568]">
             {scopedTeacherId
               ? 'حدّث بياناتك وصورتك ونبذتك التعريفية لتظهر بوضوح في واجهة السنتر الرئيسية.'
-              : 'كل معلم يختار مادته ويكتب نبذته التعريفية، ويمكن لمشرف السنتر تعيين كلمة مرور خاصة لملف كل معلم.'}
+              : 'كل معلم يختار مادته ويكتب نبذته التعريفية، ويدخل مباشرة بحساب Google المعتمد له.'}
           </p>
         </div>
 
@@ -414,15 +322,6 @@ export const TeachersRosterManager: React.FC<TeachersRosterManagerProps> = ({
           </div>
         )}
       </div>
-
-      {passcodeFeedback && (
-        <div className="p-3 rounded-lg bg-[#FAF5EB] border border-[#9E7221]/30 text-xs font-semibold text-[#8A641E] flex items-center justify-between">
-          <span>{passcodeFeedback}</span>
-          <button type="button" onClick={() => setPasscodeFeedback(null)} className="cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
 
       {showForm && (
         <form
@@ -642,8 +541,6 @@ export const TeachersRosterManager: React.FC<TeachersRosterManagerProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
         {mergedTeachers.map((teacher) => {
           const isSaved = savedIds.has(teacher.id);
-          const hasPasscode = configuredSet.has(teacher.id);
-          const editingPasscodeHere = passcodeEditorId === teacher.id;
 
           return (
             <div
@@ -688,81 +585,6 @@ export const TeachersRosterManager: React.FC<TeachersRosterManagerProps> = ({
                   <p className="text-xs text-[#0D6E52] font-medium pt-1">
                     {teacher.highlights}
                   </p>
-                )}
-
-                {(isPrimaryOwner || scopedTeacherId === teacher.id) && (
-                  <div className="pt-2 border-t border-[#E5E0D5]/70 space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <span
-                        className={`inline-flex items-center gap-1 font-semibold ${
-                          hasPasscode ? 'text-[#0D6E52]' : 'text-[#64748B]'
-                        }`}
-                      >
-                        {hasPasscode ? (
-                          <Lock className="w-3.5 h-3.5" />
-                        ) : (
-                          <Unlock className="w-3.5 h-3.5" />
-                        )}
-                        <span>
-                          {hasPasscode ? 'محمي بكلمة مرور خاصة' : 'بدون كلمة مرور للملف'}
-                        </span>
-                      </span>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPasscodeEditorId(editingPasscodeHere ? null : teacher.id);
-                          setCurrentPasscodeInput('');
-                          setPasscodeInput('');
-                        }}
-                        className="inline-flex items-center gap-1 text-[#8A641E] font-semibold hover:underline cursor-pointer"
-                      >
-                        <KeyRound className="w-3.5 h-3.5" />
-                        <span>{hasPasscode ? 'تغيير الباسورد' : 'تعيين باسورد'}</span>
-                      </button>
-                    </div>
-
-                    {editingPasscodeHere && (
-                      <div className="p-2.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg space-y-2">
-                        {!isPrimaryOwner && hasPasscode && (
-                          <input
-                            type="password"
-                            value={currentPasscodeInput}
-                            onChange={(e) => setCurrentPasscodeInput(e.target.value)}
-                            placeholder="كلمة المرور الحالية..."
-                            className="w-full px-2.5 py-1.5 bg-white border border-[#D8D1C4] rounded text-xs"
-                          />
-                        )}
-                        <input
-                          type="password"
-                          value={passcodeInput}
-                          onChange={(e) => setPasscodeInput(e.target.value)}
-                          placeholder="أدخل كلمة مرور جديدة (4 أحرف/أرقام+)..."
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#D8D1C4] rounded text-xs"
-                        />
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={passcodeSaving}
-                            onClick={() => handleSavePasscode(teacher.id)}
-                            className="flex-1 py-1.5 bg-[#0F1E2E] text-white text-xs font-semibold rounded cursor-pointer disabled:opacity-50"
-                          >
-                            {passcodeSaving ? 'حفظ...' : 'حفظ الباسورد'}
-                          </button>
-                          {isPrimaryOwner && hasPasscode && (
-                            <button
-                              type="button"
-                              disabled={passcodeSaving}
-                              onClick={() => handleRemovePasscode(teacher.id)}
-                              className="px-2.5 py-1.5 border border-[#FECACA] text-[#B91C1C] text-xs font-semibold rounded cursor-pointer hover:bg-[#FEF2F2]"
-                            >
-                              إزالة
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
                 )}
               </div>
 

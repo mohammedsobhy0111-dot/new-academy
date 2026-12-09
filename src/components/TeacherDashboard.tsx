@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { signInWithPopup, signOut, type User } from 'firebase/auth';
+import { signInWithPopup, signInWithRedirect, signOut, type User } from 'firebase/auth';
 import {
   collection,
   doc,
@@ -8,6 +8,7 @@ import {
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -20,13 +21,15 @@ import {
   ClipboardCheck,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   GraduationCap,
   KeyRound,
   LayoutDashboard,
-  Lock,
   LogIn,
   LogOut,
   Palette,
+  RefreshCw,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -38,6 +41,7 @@ import {
   ADMIN_EMAIL,
   auth,
   db,
+  FIREBASE_PROJECT_ID,
   googleProvider,
   handleFirestoreError,
   isBootstrapAdminEmail,
@@ -59,6 +63,7 @@ import {
   type CenterWhatsAppConfig,
   type ClassGroup,
   type ClassSession,
+  type EnrollmentCard,
   type FormResponse,
   type Honor,
   type LessonSummary,
@@ -67,6 +72,7 @@ import {
   type ScheduleItem,
   type SiteAppearance,
   type Student,
+  type StudentAnalysisRecord,
   type StudentRecord,
   type StudentTeacherLink,
   type SubjectTab,
@@ -118,43 +124,17 @@ interface TeacherDashboardProps {
   user: User | null;
   authReady: boolean;
   initialSection?: string | null;
+  redirectAuthError?: unknown;
+  onClearRedirectError?: () => void;
   onPreviewForm: (formId: string) => void;
-}
-
-const UNLOCKED_SESSION_KEY = 'na_unlocked_teacher_session_v1';
-
-function readStoredUnlockedTeachers(uid?: string): Record<string, string> {
-  if (!uid || typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(UNLOCKED_SESSION_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as { uid?: string; unlocked?: Record<string, string> };
-    if (parsed?.uid === uid && parsed?.unlocked && typeof parsed.unlocked === 'object') {
-      return parsed.unlocked;
-    }
-  } catch {
-    // Ignore storage read errors
-  }
-  return {};
-}
-
-function writeStoredUnlockedTeachers(uid: string | undefined, unlocked: Record<string, string>) {
-  if (typeof window === 'undefined') return;
-  try {
-    if (!uid || Object.keys(unlocked).length === 0) {
-      window.localStorage.removeItem(UNLOCKED_SESSION_KEY);
-    } else {
-      window.localStorage.setItem(UNLOCKED_SESSION_KEY, JSON.stringify({ uid, unlocked }));
-    }
-  } catch {
-    // Ignore storage errors
-  }
 }
 
 export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   user,
   authReady,
   initialSection = null,
+  redirectAuthError = null,
+  onClearRedirectError,
   onPreviewForm,
 }) => {
   const [section, setSection] = useState<TeacherSection>('students');
@@ -174,7 +154,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [signingIn, setSigningIn] = useState(false);
   const [seeding, setSeeding] = useState(false);
 
-  const [students, setStudents] = useState<Student[]>([]);
+  const [primaryStudents, setPrimaryStudents] = useState<Student[]>([]);
+  const [linkedStudents, setLinkedStudents] = useState<Student[]>([]);
   const [studentsLoaded, setStudentsLoaded] = useState(false);
   const [records, setRecords] = useState<StudentRecord[]>([]);
   const [parentAlerts, setParentAlerts] = useState<ParentAlert[]>([]);
@@ -192,7 +173,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [linksLoaded, setLinksLoaded] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [teacherProfiles, setTeacherProfiles] = useState<TeacherProfile[]>([]);
+  const [teacherProfilesLoaded, setTeacherProfilesLoaded] = useState(false);
   const [teacherTasks, setTeacherTasks] = useState<TeacherTask[]>([]);
+  const [enrollmentCards, setEnrollmentCards] = useState<EnrollmentCard[]>([]);
+  const [studentAnalyses, setStudentAnalyses] = useState<StudentAnalysisRecord[]>([]);
   const [subjectTabs, setSubjectTabs] = useState<SubjectTab[]>([]);
   const [teacherPageTabs, setTeacherPageTabs] = useState<TeacherPageTab[]>([]);
   const [supportMessages, setSupportMessages] = useState<SupportMessage[]>([]);
@@ -212,6 +196,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [appearance, setAppearance] = useState<SiteAppearance>(DEFAULT_SITE_APPEARANCE);
   const [whatsAppConfig, setWhatsAppConfig] = useState<CenterWhatsAppConfig>(DEFAULT_WHATSAPP_CONFIG);
   const [authorizedTeachers, setAuthorizedTeachers] = useState<AuthorizedTeacher[]>([]);
+  const [passwordConfiguredIds, setPasswordConfiguredIds] = useState<Set<string>>(new Set());
   const [authRecord, setAuthRecord] = useState<AuthorizedTeacher | null>(null);
   const [isAllowlistedTeacher, setIsAllowlistedTeacher] = useState(false);
   const [isTopOwner, setIsTopOwner] = useState(false);
@@ -220,23 +205,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [accessError, setAccessError] = useState<string | null>(null);
   const [dbSyncError, setDbSyncError] = useState<string | null>(null);
   const [accessCheckNonce, setAccessCheckNonce] = useState(0);
+  const [copiedEmail, setCopiedEmail] = useState(false);
 
-  // Per-teacher profile selection + cross-tab passcode unlock synced per signed-in uid
-  const [configuredPasscodeIds, setConfiguredPasscodeIds] = useState<string[]>([]);
-  const [passcodeStatusLoaded, setPasscodeStatusLoaded] = useState(false);
+  // Server-verified extra security password gate (stored strictly in React memory)
+  const [passwordGate, setPasswordGate] = useState<
+    'idle' | 'checking' | 'required' | 'verified' | 'error'
+  >('idle');
+  const [verifiedSessionKey, setVerifiedSessionKey] = useState<string | null>(null);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [showPasswordInput, setShowPasswordInput] = useState(false);
+  const [passwordGateError, setPasswordGateError] = useState<string | null>(null);
+  const [verifyingPassword, setVerifyingPassword] = useState(false);
+
   const [activeTeacherId, setActiveTeacherId] = useState<string | null>(null);
-  const [unlockedTeacherIds, setUnlockedTeacherIds] = useState<Record<string, string>>(() =>
-    readStoredUnlockedTeachers(user?.uid)
-  );
   const [showProfilePicker, setShowProfilePicker] = useState(false);
-  const [promptTeacherId, setPromptTeacherId] = useState<string | null>(null);
-  const [passcodeInput, setPasscodeInput] = useState('');
-  const [verifyingPasscode, setVerifyingPasscode] = useState(false);
-  const [passcodeError, setPasscodeError] = useState<string | null>(null);
-  const [newPasscode, setNewPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
-  const [creatingPasscode, setCreatingPasscode] = useState(false);
-  const [createPasscodeError, setCreatePasscodeError] = useState<string | null>(null);
 
   const isPrimaryOwner = isTopOwner;
   const isAuthorizedTeacher = isPrimaryOwner || isAllowlistedTeacher;
@@ -251,25 +233,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   );
 
   const boundProfileId = !isCenterAdmin ? authRecord?.teacherProfileId || null : null;
-
-  const refreshPasscodeStatus = useCallback(async () => {
-    const current = auth.currentUser;
-    if (!current || !isAuthorizedTeacher) return;
-    try {
-      const token = await current.getIdToken();
-      const resp = await fetch('/api/teachers/passcode-status', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as { configuredIds?: string[] };
-        setConfiguredPasscodeIds(Array.isArray(data.configuredIds) ? data.configuredIds : []);
-      }
-    } catch {
-      // Ignore transient network hiccup when checking passcode status
-    } finally {
-      setPasscodeStatusLoaded(true);
-    }
-  }, [isAuthorizedTeacher]);
 
   const reportListenerError = useCallback(
     (err: unknown, op: OperationType, path: string) => {
@@ -294,26 +257,56 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       setIsAllowlistedTeacher(false);
       setAuthRecord(null);
       setActiveTeacherId(null);
-      setUnlockedTeacherIds({});
-      writeStoredUnlockedTeachers(undefined, {});
-      setConfiguredPasscodeIds([]);
-      setPasscodeStatusLoaded(false);
       setAccessError(null);
       setDbSyncError(null);
+      setPasswordGate('idle');
+      setPasswordGateError(null);
+      setPasswordInput('');
       setCheckingAccess(false);
       return;
     }
 
-    const cachedUnlock = readStoredUnlockedTeachers(user.uid);
-    if (Object.keys(cachedUnlock).length > 0) {
-      setUnlockedTeacherIds(cachedUnlock);
-    }
-
     let cancelled = false;
     setCheckingAccess(true);
-    setPasscodeStatusLoaded(false);
     setAccessError(null);
     setDbSyncError(null);
+    setPasswordGate('checking');
+    setPasswordGateError(null);
+
+    const checkExtraPasswordStatus = async (normalizedEmail: string): Promise<void> => {
+      const sessionKey = `${user.uid}:${normalizedEmail}`;
+      if (verifiedSessionKey === sessionKey) {
+        if (!cancelled) setPasswordGate('verified');
+        return;
+      }
+      try {
+        const idToken = await user.getIdToken();
+        const resp = await fetch('/api/teachers/password-status', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (cancelled) return;
+        if (!resp.ok) {
+          const payload = (await resp.json().catch(() => ({}))) as { error?: string };
+          setPasswordGate('error');
+          setPasswordGateError(
+            payload.error || 'تعذر التحقق من كلمة مرور الأمان الإضافية. يرجى إعادة المحاولة.'
+          );
+          return;
+        }
+        const data = (await resp.json()) as { required?: boolean };
+        if (data.required) {
+          setPasswordGate('required');
+        } else {
+          setVerifiedSessionKey(sessionKey);
+          setPasswordGate('verified');
+        }
+      } catch {
+        if (!cancelled) {
+          setPasswordGate('error');
+          setPasswordGateError('تعذر الاتصال بالخادم للتحقق من كلمة مرور الأمان الإضافية.');
+        }
+      }
+    };
 
     const resolveAccess = async () => {
       const normalizedUserEmail = user.email!.trim().toLowerCase();
@@ -335,10 +328,19 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         } else if (isBootstrapAdminEmail(normalizedUserEmail)) {
           activeTopEmail = normalizedUserEmail;
           matchedTop = true;
+          // Lock the single Top Admin email in Firestore on first bootstrap sign-in
+          try {
+            await setDoc(doc(db, 'center_settings', 'top_admin'), {
+              topAdminEmail: normalizedUserEmail,
+              updatedBy: user.uid,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-blocking if transient
+          }
         }
       } catch (err) {
         const code = (err as { code?: string })?.code || '';
-        // Permission denied is expected when a non-top-admin checks center_settings/top_admin
         matchedTop = false;
         if (code && code !== 'permission-denied') {
           topCheckFailure = `تعذر الاتصال بقاعدة البيانات للتحقق من الصلاحيات (${code}).`;
@@ -360,7 +362,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           setSection('overview');
           setOverviewSubTab('summary');
         }
-        setCheckingAccess(false);
+        await checkExtraPasswordStatus(normalizedUserEmail);
+        if (!cancelled) setCheckingAccess(false);
         return;
       }
 
@@ -375,27 +378,57 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           setIsAllowlistedTeacher(Boolean(data.isActive === true));
           const hasAdminRole =
             data.accessRole === 'center_admin' || (!data.accessRole && !data.teacherProfileId);
-          if (data.isActive && !hasAdminRole && data.teacherProfileId) {
-            setActiveTeacherId(data.teacherProfileId);
-            setSelectedSheetTeacherId(data.teacherProfileId);
-            if (initialSection) {
-              navigateToSection(initialSection);
+          if (data.isActive) {
+            if (!hasAdminRole && data.teacherProfileId) {
+              setActiveTeacherId(data.teacherProfileId);
+              setSelectedSheetTeacherId(data.teacherProfileId);
+              if (initialSection) {
+                navigateToSection(initialSection);
+              } else {
+                setSection('students');
+              }
             } else {
-              setSection('students');
+              setActiveTeacherId(null);
+              setSelectedSheetTeacherId(null);
+              if (initialSection) {
+                navigateToSection(initialSection);
+              } else {
+                setSection('overview');
+                setOverviewSubTab('summary');
+              }
             }
+            await checkExtraPasswordStatus(normalizedUserEmail);
           } else {
-            setActiveTeacherId(null);
-            setSelectedSheetTeacherId(null);
-            if (initialSection) {
-              navigateToSection(initialSection);
-            } else {
-              setSection('overview');
-              setOverviewSubTab('summary');
-            }
+            setPasswordGate('idle');
           }
         } else {
+          // Fallback verification against backend /api/teachers/me in case client cache/network lagged
+          try {
+            const idToken = await user.getIdToken();
+            const meResp = await fetch('/api/teachers/me', {
+              headers: { Authorization: `Bearer ${idToken}` },
+            });
+            if (!cancelled && meResp.ok) {
+              const meData = (await meResp.json()) as {
+                isPrimaryOwner?: boolean;
+                isCenterAdmin?: boolean;
+                boundTeacherProfileId?: string | null;
+              };
+              if (meData.isPrimaryOwner) {
+                setIsTopOwner(true);
+                setIsAllowlistedTeacher(true);
+                setAuthRecord(null);
+                setSection(initialSection ? (initialSection as TeacherSection) : 'overview');
+                await checkExtraPasswordStatus(normalizedUserEmail);
+                return;
+              }
+            }
+          } catch {
+            // Non-blocking fallback check
+          }
           setAuthRecord(null);
           setIsAllowlistedTeacher(false);
+          setPasswordGate('idle');
           if (topCheckFailure) setAccessError(topCheckFailure);
         }
       } catch (err) {
@@ -408,10 +441,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           }
           setAuthRecord(null);
           setIsAllowlistedTeacher(false);
+          setPasswordGate('idle');
           setAccessError(
             topCheckFailure ||
               (code === 'permission-denied'
-                ? 'تم رفض قراءة سجل الصلاحيات من قاعدة البيانات (تأكد من نشر قواعد Firestore وصلاحية الحساب).'
+                ? 'تم رفض قراءة سجل الصلاحيات من قاعدة البيانات (تأكد من تفعيل الحساب في قائمة المعلمين المصرح لهم).'
                 : `تعذر التحقق من سجل الصلاحيات في قاعدة البيانات${code ? ` (${code})` : ''}.`)
           );
         }
@@ -427,31 +461,29 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     };
   }, [authReady, user, accessCheckNonce]);
 
+  // Scoped Zero-Trust Firestore listeners: ONLY attach after Google Auth + Allowlist + Extra Password Gate pass
   useEffect(() => {
-    if (authReady && !checkingAccess && isAuthorizedTeacher) {
-      void refreshPasscodeStatus();
-    }
-  }, [authReady, checkingAccess, isAuthorizedTeacher, refreshPasscodeStatus]);
-
-  // Scoped Zero-Trust Firestore listeners: Center Admin reads center-wide; scoped teacher queries strictly by caller teacherId
-  useEffect(() => {
-    if (!authReady || checkingAccess || !isAuthorizedTeacher) return;
+    if (!authReady || checkingAccess || !isAuthorizedTeacher || passwordGate !== 'verified') return;
     if (!isCenterAdmin && !boundProfileId) return;
 
     const studentsQuery = isCenterAdmin
-      ? collection(db, 'students')
-      : query(collection(db, 'students'), where('assignedTeacherIds', 'array-contains', boundProfileId));
+      ? query(collection(db, 'students'), limit(500))
+      : query(
+          collection(db, 'students'),
+          where('teacherId', '==', boundProfileId),
+          limit(500)
+        );
 
-    const byTeacherQuery = (colName: string) =>
+    const byTeacherQuery = (colName: string, maxDocs = 300) =>
       isCenterAdmin
-        ? collection(db, colName)
-        : query(collection(db, colName), where('teacherId', '==', boundProfileId));
+        ? query(collection(db, colName), limit(maxDocs))
+        : query(collection(db, colName), where('teacherId', '==', boundProfileId), limit(maxDocs));
 
     const unsubs = [
       onSnapshot(
         studentsQuery,
         (snap) => {
-          setStudents(
+          setPrimaryStudents(
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Student, 'id'>) }))
           );
           setStudentsLoaded(true);
@@ -459,7 +491,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'students')
       ),
       onSnapshot(
-        byTeacherQuery('student_records'),
+        byTeacherQuery('student_records', 500),
         (snap) => {
           const list = snap.docs.map((d) => ({
             id: d.id,
@@ -471,7 +503,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'student_records')
       ),
       onSnapshot(
-        byTeacherQuery('parent_alerts'),
+        byTeacherQuery('parent_alerts', 500),
         (snap) => {
           setParentAlerts(
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ParentAlert, 'id'>) }))
@@ -480,7 +512,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'parent_alerts')
       ),
       onSnapshot(
-        byTeacherQuery('schedules'),
+        byTeacherQuery('schedules', 200),
         (snap) => {
           setSchedules(
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ScheduleItem, 'id'>) }))
@@ -525,7 +557,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'honors')
       ),
       onSnapshot(
-        byTeacherQuery('portal_registrations'),
+        byTeacherQuery('portal_registrations', 250),
         (snap) => {
           const list = snap.docs.map((d) => ({
             id: d.id,
@@ -541,7 +573,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'portal_registrations')
       ),
       onSnapshot(
-        byTeacherQuery('class_sessions'),
+        byTeacherQuery('class_sessions', 400),
         (snap) => {
           const list = snap.docs.map((d) => ({
             id: d.id,
@@ -553,7 +585,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'class_sessions')
       ),
       onSnapshot(
-        byTeacherQuery('groups_or_classes'),
+        byTeacherQuery('groups_or_classes', 150),
         (snap) => {
           setGroups(
             snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ClassGroup, 'id'>) }))
@@ -562,7 +594,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'groups_or_classes')
       ),
       onSnapshot(
-        byTeacherQuery('student_teacher'),
+        byTeacherQuery('student_teacher', 500),
         (snap) => {
           setStudentLinks(
             snap.docs.map((d) => ({
@@ -575,7 +607,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'student_teacher')
       ),
       onSnapshot(
-        byTeacherQuery('teacher_tasks'),
+        byTeacherQuery('teacher_tasks', 200),
         (snap) => {
           const list = snap.docs.map((d) => ({
             id: d.id,
@@ -587,7 +619,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'teacher_tasks')
       ),
       onSnapshot(
-        byTeacherQuery('audit_logs'),
+        byTeacherQuery('audit_logs', 300),
         (snap) => {
           const list = snap.docs.map((d) => ({
             id: d.id,
@@ -601,6 +633,42 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           setAuditLogs(list);
         },
         (err) => reportListenerError(err, OperationType.LIST, 'audit_logs')
+      ),
+      onSnapshot(
+        isCenterAdmin
+          ? query(collection(db, 'enrollment_cards'), limit(500))
+          : query(
+              collection(db, 'enrollment_cards'),
+              where('teacherId', '==', boundProfileId),
+              limit(500)
+            ),
+        (snap) => {
+          setEnrollmentCards(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<EnrollmentCard, 'id'>),
+            }))
+          );
+        },
+        (err) => reportListenerError(err, OperationType.LIST, 'enrollment_cards')
+      ),
+      onSnapshot(
+        byTeacherQuery('student_analysis', 300),
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<StudentAnalysisRecord, 'id'>),
+          }));
+          list.sort((a, b) => {
+            const byDate = (b.date || '').localeCompare(a.date || '');
+            if (byDate !== 0) return byDate;
+            const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
+            const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
+            return tb - ta;
+          });
+          setStudentAnalyses(list);
+        },
+        (err) => reportListenerError(err, OperationType.LIST, 'student_analysis')
       ),
       onSnapshot(
         isCenterAdmin
@@ -664,7 +732,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       ...(isCenterAdmin
         ? [
             onSnapshot(
-              collection(db, 'teacher_profiles'),
+              query(collection(db, 'teacher_profiles'), limit(100)),
               (snap) => {
                 const list = snap.docs.map((d) => ({
                   id: d.id,
@@ -672,6 +740,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 }));
                 list.sort((a, b) => a.displayOrder - b.displayOrder);
                 setTeacherProfiles(list);
+                setTeacherProfilesLoaded(true);
               },
               (err) => reportListenerError(err, OperationType.LIST, 'teacher_profiles')
             ),
@@ -721,6 +790,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 } else {
                   setTeacherProfiles([]);
                 }
+                setTeacherProfilesLoaded(true);
               },
               (err) =>
                 reportListenerError(
@@ -750,7 +820,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               (err) => reportListenerError(err, OperationType.LIST, 'support_messages')
             ),
             onSnapshot(
-              query(collection(db, 'forms'), where('teacherId', '==', boundProfileId)),
+              query(collection(db, 'forms'), where('teacherId', '==', boundProfileId), limit(100)),
               (snap) => {
                 setForms(
                   snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SurveyForm, 'id'>) }))
@@ -759,7 +829,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               (err) => reportListenerError(err, OperationType.LIST, 'forms')
             ),
             onSnapshot(
-              query(collection(db, 'form_responses'), where('teacherId', '==', boundProfileId)),
+              query(
+                collection(db, 'form_responses'),
+                where('teacherId', '==', boundProfileId),
+                limit(200)
+              ),
               (snap) => {
                 setResponses(
                   snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FormResponse, 'id'>) }))
@@ -773,7 +847,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     if (isPrimaryOwner) {
       unsubs.push(
         onSnapshot(
-          collection(db, 'authorized_teachers'),
+          query(collection(db, 'authorized_teachers'), limit(200)),
           (snap) => {
             setAuthorizedTeachers(
               snap.docs.map((d) => ({
@@ -783,6 +857,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             );
           },
           (err) => reportListenerError(err, OperationType.LIST, 'authorized_teachers')
+        ),
+        onSnapshot(
+          query(collection(db, 'teacher_passcodes'), limit(200)),
+          (snap) => {
+            const configured = new Set<string>();
+            snap.docs.forEach((d) => {
+              const data = d.data() as { isEnabled?: boolean };
+              if (data.isEnabled !== false) configured.add(d.id);
+            });
+            setPasswordConfiguredIds(configured);
+          },
+          (err) => reportListenerError(err, OperationType.LIST, 'teacher_passcodes')
         )
       );
     }
@@ -790,64 +876,195 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return () => {
       setStudentsLoaded(false);
       setLinksLoaded(false);
+      setTeacherProfilesLoaded(false);
+      setLinkedStudents([]);
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, checkingAccess, isAuthorizedTeacher, isPrimaryOwner, isCenterAdmin, boundProfileId, reportListenerError, accessCheckNonce]);
+  }, [authReady, checkingAccess, isAuthorizedTeacher, passwordGate, isPrimaryOwner, isCenterAdmin, boundProfileId, reportListenerError, accessCheckNonce]);
 
-  const handleLogin = async () => {
+  useEffect(() => {
+    if (
+      !authReady ||
+      checkingAccess ||
+      !isAuthorizedTeacher ||
+      passwordGate !== 'verified' ||
+      isCenterAdmin ||
+      !boundProfileId ||
+      !linksLoaded
+    ) {
+      setLinkedStudents([]);
+      return;
+    }
+
+    const ownedIds = new Set(primaryStudents.map((s) => s.id));
+    const missingLinkIds = Array.from(
+      new Set(
+        studentLinks
+          .filter(
+            (l) =>
+              l.teacherId === boundProfileId &&
+              l.status === 'نشط' &&
+              l.studentId &&
+              !ownedIds.has(l.studentId)
+          )
+          .map((l) => l.studentId)
+      )
+    ).slice(0, 100);
+
+    if (missingLinkIds.length === 0) {
+      setLinkedStudents([]);
+      return;
+    }
+
+    let cancelled = false;
+    void Promise.all(
+      missingLinkIds.map(async (sid) => {
+        try {
+          const snap = await getDoc(doc(db, 'students', sid));
+          if (!snap.exists()) return null;
+          return { id: snap.id, ...(snap.data() as Omit<Student, 'id'>) };
+        } catch {
+          return null;
+        }
+      })
+    ).then((items) => {
+      if (!cancelled) {
+        setLinkedStudents(items.filter((x): x is Student => Boolean(x)));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authReady,
+    checkingAccess,
+    isAuthorizedTeacher,
+    passwordGate,
+    isCenterAdmin,
+    boundProfileId,
+    linksLoaded,
+    primaryStudents,
+    studentLinks,
+  ]);
+
+  const students = useMemo(() => {
+    if (isCenterAdmin || linkedStudents.length === 0) return primaryStudents;
+    const byId = new Map<string, Student>();
+    primaryStudents.forEach((s) => byId.set(s.id, s));
+    linkedStudents.forEach((s) => {
+      if (!byId.has(s.id)) byId.set(s.id, s);
+    });
+    return Array.from(byId.values());
+  }, [isCenterAdmin, primaryStudents, linkedStudents]);
+
+  const applyFormattedAuthError = useCallback((err: unknown) => {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      setAuthError(
+        'تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية. يمكنك المحاولة مجدداً أو استخدام «الدخول عبر إعادة التوجيه» بالأسفل.'
+      );
+    } else if (code === 'auth/popup-blocked') {
+      setAuthError(
+        'قام المتصفح بحظر النافذة المنبثقة. اضغط على «الدخول عبر إعادة التوجيه» بالأسفل لإتمام تسجيل الدخول بسلاسة.'
+      );
+    } else if (code === 'auth/unauthorized-domain') {
+      const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+      setUnauthorizedHost(currentHost || null);
+      setAuthError(
+        'هذا النطاق غير مضاف في قائمة النطاقات المصرح بها (Authorized Domains) بمشروع المصادقة الحالي. انسخ النطاق وأضفه في إعدادات المصادقة قبل التجربة على هذا الرابط.'
+      );
+    } else if (code === 'auth/network-request-failed') {
+      setAuthError(
+        'تعذر الاتصال بخادم التحقق من حساب جوجل. تأكد من الاتصال بالإنترنت وتعطيل مانع الإعلانات أو الإضافات التي تحجب نوافذ جوجل ثم أعد المحاولة.'
+      );
+    } else if (code === 'auth/operation-not-allowed') {
+      setAuthError('تسجيل الدخول بحساب جوجل غير مفعّل في إعدادات المصادقة الحالية.');
+    } else if (code === 'auth/user-disabled') {
+      setAuthError('تم تعطيل حساب المستخدم هذا في نظام المصادقة.');
+    } else if (code === 'auth/too-many-requests') {
+      setAuthError('تم إرسال محاولات دخول متكررة خلال وقت قصير. يرجى الانتظار دقيقة والمحاولة مجدداً.');
+    } else if (code === 'auth/internal-error' || code === 'auth/web-storage-unsupported') {
+      setAuthError(
+        'حظر المتصفح التخزين المؤقت أو ملفات الارتباط أثناء التحقق من جوجل. افتح الموقع في متصفح عادي غير متخفٍ، واسمح بملفات الارتباط، أو جرّب «الدخول عبر إعادة التوجيه».'
+      );
+    } else {
+      setAuthError(
+        `تعذر إتمام تسجيل الدخول بحساب جوجل${code ? ` (${code})` : ''}. تأكد من إضافة نطاق الموقع في Authorized Domains وجرّب إعادة التوجيه.`
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    if (redirectAuthError) {
+      applyFormattedAuthError(redirectAuthError);
+      onClearRedirectError?.();
+    }
+  }, [redirectAuthError, applyFormattedAuthError, onClearRedirectError]);
+
+  const handleLogin = async (method: 'popup' | 'redirect' = 'popup') => {
     setAuthError(null);
     setUnauthorizedHost(null);
     setCopiedHost(false);
     setSigningIn(true);
     try {
+      if (method === 'redirect') {
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      }
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setAuthError(
-          'تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية. يرجى الضغط مجدداً والسماح بفتح النوافذ المنبثقة (Popups) في المتصفح.'
-        );
-      } else if (code === 'auth/popup-blocked') {
-        setAuthError(
-          'قام المتصفح بحظر نافذة تسجيل الدخول المنبثقة. يرجى السماح بالنوافذ المنبثقة لهذا الموقع ثم المحاولة مرة أخرى.'
-        );
-      } else if (code === 'auth/unauthorized-domain') {
-        const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
-        setUnauthorizedHost(currentHost || null);
-        setAuthError(
-          'هذا النطاق غير مضاف (أو مضاف بحرف مختلف) في قائمة النطاقات المصرح بها داخل إعدادات Firebase Authentication للمشروع الحالي.'
-        );
-      } else if (code === 'auth/network-request-failed') {
-        setAuthError(
-          'تعذر الوصول إلى خادم التحقق من حساب جوجل (Firebase Auth). إذا كان المتصفح يحجب النوافذ المنبثقة أو الإضافات تمنع الاتصال بجوجل، يرجى تعطيل مانع الإعلانات والمحاولة مرة أخرى.'
-        );
-      } else if (code === 'auth/operation-not-allowed') {
-        setAuthError(
-          'تسجيل الدخول بحساب جوجل غير مفعّل في مشروع Firebase الحالي.'
-        );
-      } else {
-        setAuthError(
-          `تعذر إتمام تسجيل الدخول بحساب جوجل${code ? ` (${code})` : ''}. يرجى المحاولة مرة أخرى.`
-        );
-      }
+      applyFormattedAuthError(err);
     } finally {
       setSigningIn(false);
     }
   };
 
+  const handleVerifySecurityPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !user.email || !passwordInput) return;
+    setPasswordGateError(null);
+    setVerifyingPassword(true);
+    try {
+      const idToken = await user.getIdToken();
+      const resp = await fetch('/api/teachers/verify-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ password: passwordInput }),
+      });
+      const payload = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!resp.ok || !payload.ok) {
+        setPasswordGateError(payload.error || 'كلمة مرور الأمان غير صحيحة.');
+        return;
+      }
+      const normalized = user.email.trim().toLowerCase();
+      setVerifiedSessionKey(`${user.uid}:${normalized}`);
+      setPasswordInput('');
+      setPasswordGate('verified');
+    } catch {
+      setPasswordGateError('تعذر الاتصال بالخادم للتحقق من كلمة المرور. حاول مرة أخرى.');
+    } finally {
+      setVerifyingPassword(false);
+    }
+  };
+
   const handleLogout = async () => {
     setActiveTeacherId(null);
-    setUnlockedTeacherIds({});
-    writeStoredUnlockedTeachers(undefined, {});
-    setConfiguredPasscodeIds([]);
-    setPasscodeStatusLoaded(false);
-    setPromptTeacherId(null);
-    setPasscodeInput('');
-    setNewPasscode('');
-    setConfirmPasscode('');
-    setPasscodeError(null);
-    setCreatePasscodeError(null);
+    setAuthError(null);
+    setAccessError(null);
+    setVerifiedSessionKey(null);
+    setPasswordGate('idle');
+    setPasswordGateError(null);
+    setPasswordInput('');
     await signOut(auth);
+  };
+
+  const handleSwitchAccount = async () => {
+    await handleLogout();
+    await handleLogin('popup');
   };
 
   const mergedTeacherProfiles = useMemo(() => {
@@ -984,12 +1201,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return responses.filter((r) => !r.teacherId || r.teacherId === scopedTeacher.id);
   }, [responses, scopedTeacher]);
 
-  // Automatically route new portal registrations straight into the logged-in teacher's dedicated sheet (idempotent)
+  // Automatically route new portal registrations straight into the assigned teacher's sheet (idempotent)
   useEffect(() => {
     if (!user || !authReady || checkingAccess || !isAuthorizedTeacher) return;
-    if (isCenterAdmin) return;
-    if (!studentsLoaded || !linksLoaded) return;
-    if (!boundProfileId || !unlockedTeacherIds[boundProfileId]) return;
+    if (!studentsLoaded || !linksLoaded || !teacherProfilesLoaded) return;
+    if (!isCenterAdmin && !boundProfileId) return;
 
     const unsyncedNew = scopedOverviewRegistrations.filter(
       (r) => r.status === 'جديد' && !syncedRegIdsRef.current.has(r.id)
@@ -1018,9 +1234,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     isAuthorizedTeacher,
     studentsLoaded,
     linksLoaded,
+    teacherProfilesLoaded,
     isCenterAdmin,
     boundProfileId,
-    unlockedTeacherIds,
     scopedOverviewRegistrations,
     students,
     studentLinks,
@@ -1034,10 +1250,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     targetSection: TeacherSection = 'students'
   ) => {
     if (!isCenterAdmin) return;
-    setPasscodeError(null);
     if (!profileId) {
       setActiveTeacherId(null);
-      setPromptTeacherId(null);
       setShowProfilePicker(false);
       setSection('overview');
       return;
@@ -1046,105 +1260,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setActiveTeacherId(profileId);
     setSelectedSheetTeacherId(profileId);
     setShowProfilePicker(false);
-    setPromptTeacherId(null);
     setSection(targetSection);
-  };
-
-  const handleVerifyProfilePasscode = async (e: React.FormEvent, targetId: string) => {
-    e.preventDefault();
-    if (!user || !passcodeInput.trim()) return;
-    setVerifyingPasscode(true);
-    setPasscodeError(null);
-    try {
-      const idToken = await user.getIdToken();
-      const resp = await fetch('/api/teachers/verify-passcode', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          teacherId: targetId,
-          password: passcodeInput.trim(),
-        }),
-      });
-      const data = (await resp.json()) as { token?: string; error?: string };
-      if (!resp.ok || !data.token) {
-        setPasscodeError(data.error || 'كلمة المرور غير صحيحة.');
-        return;
-      }
-      setUnlockedTeacherIds((prev) => {
-        const next = { ...prev, [targetId]: data.token! };
-        writeStoredUnlockedTeachers(user?.uid, next);
-        return next;
-      });
-      setActiveTeacherId(targetId);
-      setPromptTeacherId(null);
-      setPasscodeInput('');
-      if (section === 'access' || section === 'appearance' || section === 'surveys') {
-        setSection('overview');
-      }
-    } catch {
-      setPasscodeError('تعذر التحقق من كلمة المرور حالياً.');
-    } finally {
-      setVerifyingPasscode(false);
-    }
-  };
-
-  const handleCreateInitialPasscode = async (e: React.FormEvent, targetId: string) => {
-    e.preventDefault();
-    if (!user) return;
-    const trimmed = newPasscode.trim();
-    if (trimmed.length < 4) {
-      setCreatePasscodeError('يجب أن تتكون كلمة المرور من 4 أحرف أو أرقام على الأقل.');
-      return;
-    }
-    if (trimmed !== confirmPasscode.trim()) {
-      setCreatePasscodeError('كلمتا المرور غير متطابقتين.');
-      return;
-    }
-    setCreatingPasscode(true);
-    setCreatePasscodeError(null);
-    try {
-      const idToken = await user.getIdToken();
-      const resp = await fetch('/api/teachers/set-passcode', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          teacherId: targetId,
-          password: trimmed,
-        }),
-      });
-      const data = (await resp.json()) as {
-        token?: string;
-        configuredIds?: string[];
-        error?: string;
-      };
-      if (!resp.ok || !data.token) {
-        setCreatePasscodeError(data.error || 'تعذر حفظ كلمة المرور.');
-        return;
-      }
-      if (Array.isArray(data.configuredIds)) {
-        setConfiguredPasscodeIds(data.configuredIds);
-      } else {
-        setConfiguredPasscodeIds((prev) => Array.from(new Set([...prev, targetId])));
-      }
-      setUnlockedTeacherIds((prev) => {
-        const next = { ...prev, [targetId]: data.token! };
-        writeStoredUnlockedTeachers(user?.uid, next);
-        return next;
-      });
-      setActiveTeacherId(targetId);
-      setNewPasscode('');
-      setConfirmPasscode('');
-    } catch {
-      setCreatePasscodeError('تعذر الاتصال بالخادم لحفظ كلمة المرور.');
-    } finally {
-      setCreatingPasscode(false);
-    }
   };
 
   const seedInitialData = async () => {
@@ -1283,15 +1399,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     }
   };
 
-  if (
-    !authReady ||
-    checkingAccess ||
-    (isAuthorizedTeacher && !isCenterAdmin && boundProfileId && !passcodeStatusLoaded)
-  ) {
+  if (!authReady || checkingAccess) {
     return (
       <div className="max-w-7xl mx-auto px-6 py-20 text-center">
         <div className="w-10 h-10 border-2 border-[#0B3B32] border-t-transparent rounded-full animate-spin mx-auto" />
-        <p className="mt-4 text-sm text-[#4A5568]">جاري التحقق من صلاحية المعلم وكلمة المرور...</p>
+        <p className="mt-4 text-sm text-[#4A5568]">جاري التحقق من صلاحية حساب المعلم...</p>
       </div>
     );
   }
@@ -1299,25 +1411,25 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   if (!user) {
     return (
       <div className="max-w-xl mx-auto px-6 py-16">
-        <div className="bg-white border border-[#E5E0D5] rounded-2xl p-8 sm:p-10 text-center space-y-6">
+        <div className="bg-white border border-[#E5E0D5] rounded-2xl p-8 sm:p-10 text-center space-y-6 shadow-sm">
           <div className="w-14 h-14 mx-auto rounded-xl bg-[#0B3B32] text-[#F5D08A] flex items-center justify-center">
             <LogIn className="w-7 h-7" />
           </div>
           <div>
             <p className="text-xs font-medium text-[#8A641E] mb-1">لوحة إدارة سنتر نيو أكاديمي</p>
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#0F1E2E]">
-              تسجيل دخول المعلم
+              تسجيل دخول المعلم والإدارة
             </h1>
             <p className="mt-3 text-sm text-[#4A5568] leading-relaxed">
-              لإضافة وتعديل الطلاب والدرجات والمصاريف وجدول الحصص ومتابعة مجموعاتك، يرجى تسجيل الدخول بحساب المعلم المعتمد.
+              سجّل الدخول مباشرة بحساب Google المعتمد للوصول إلى شيتات الطلاب، رصد الحصص والغياب، وإدارة تنبيهات أولياء الأمور.
             </p>
           </div>
           {authError && (
-            <div className="p-3.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#B91C1C] space-y-2.5 text-right">
-              <p className="leading-relaxed">{authError}</p>
+            <div className="p-4 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#B91C1C] space-y-3 text-right">
+              <p className="leading-relaxed font-semibold">{authError}</p>
               {unauthorizedHost && (
-                <div className="space-y-2">
-                  <div className="bg-white border border-[#FECACA] rounded-lg p-2.5 flex items-center justify-between gap-2">
+                <div className="space-y-2.5 bg-white border border-[#FECACA] rounded-xl p-3">
+                  <div className="flex items-center justify-between gap-2">
                     <code
                       dir="ltr"
                       className="font-mono text-[11px] text-[#0F1E2E] select-all break-all text-left"
@@ -1337,45 +1449,54 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       <span>{copiedHost ? 'تم النسخ' : 'نسخ النطاق'}</span>
                     </button>
                   </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7F1D1D]">
-                    <span>
-                      المشروع النشط:{' '}
-                      <code dir="ltr" className="font-mono font-semibold">
-                        {auth.app.options.projectId || 'unknown'}
-                      </code>
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {auth.app.options.projectId && (
-                        <a
-                          href={`https://console.firebase.google.com/project/${auth.app.options.projectId}/authentication/settings`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-2.5 py-1 rounded bg-[#0B3B32] text-white font-semibold hover:bg-[#134E42]"
-                        >
-                          فتح إعدادات النطاقات
-                        </a>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => window.location.reload()}
-                        className="px-2.5 py-1 rounded border border-[#FECACA] bg-white text-[#991B1B] font-semibold hover:bg-[#FEF2F2] cursor-pointer"
+                  <ol className="list-decimal list-inside space-y-1 text-[11px] text-[#334155] leading-relaxed">
+                    <li>افتح إعدادات Authentication في Firebase ثم اختر Settings ثم Authorized domains.</li>
+                    <li>اضغط Add domain والصق النطاق المنسوخ أعلاه (نطاق Vercel أو الدومين الخاص بك).</li>
+                    <li>بعد الحفظ اضغط تحديث الصفحة وسجّل الدخول مباشرة.</li>
+                  </ol>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    {FIREBASE_PROJECT_ID && (
+                      <a
+                        href={`https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/authentication/settings`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#FAF5EB] border border-[#9E7221]/40 text-[#8A641E] font-semibold hover:bg-[#F3E9D4]"
                       >
-                        تحديث الصفحة
-                      </button>
-                    </div>
+                        <ExternalLink className="w-3 h-3" />
+                        <span>فتح Authorized Domains</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => window.location.reload()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#FECACA] bg-white text-[#991B1B] font-semibold hover:bg-[#FEF2F2] cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>تحديث الصفحة</span>
+                    </button>
                   </div>
                 </div>
               )}
             </div>
           )}
-          <button
-            type="button"
-            onClick={handleLogin}
-            disabled={signingIn}
-            className="w-full py-3 px-6 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] disabled:opacity-50 cursor-pointer"
-          >
-            {signingIn ? 'جاري فتح نافذة تسجيل الدخول...' : 'تسجيل الدخول عبر Google'}
-          </button>
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => void handleLogin('popup')}
+              disabled={signingIn}
+              className="w-full py-3 px-6 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] disabled:opacity-50 cursor-pointer"
+            >
+              {signingIn ? 'جاري فتح نافذة تسجيل الدخول...' : 'تسجيل الدخول عبر Google'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogin('redirect')}
+              disabled={signingIn}
+              className="w-full py-2.5 px-5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-xs font-semibold rounded-lg hover:bg-[#F3EFE6] disabled:opacity-50 cursor-pointer"
+            >
+              الدخول عبر إعادة التوجيه (في حال حظر المتصفح للنوافذ المنبثقة)
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -1394,7 +1515,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </h2>
             <p className="mt-2 text-sm text-[#4A5568] leading-relaxed">
               البريد الإلكتروني{' '}
-              <span className="font-mono text-[#0F1E2E]">{user.email}</span> غير مؤكد بعد في Firebase Authentication. يرجى تفعيل البريد أو تسجيل الدخول بحساب Google موثق.
+              <span className="font-mono text-[#0F1E2E]">{user.email}</span> غير مؤكد بعد. يرجى تفعيل البريد أو تسجيل الدخول بحساب Google آخر موثق.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3">
@@ -1410,6 +1531,125 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => void handleSwitchAccount()}
+              className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#FAF8F5] cursor-pointer"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>تجربة حساب آخر</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#FECACA] text-[#B91C1C] text-sm font-semibold rounded-lg hover:bg-[#FEF2F2] cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>تسجيل الخروج</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAuthorizedTeacher) {
+    const isDeactivated = Boolean(authRecord && authRecord.isActive === false);
+    return (
+      <div className="max-w-xl mx-auto px-6 py-16">
+        <div className="bg-white border border-[#FECACA] rounded-2xl p-8 text-center space-y-5">
+          <div className="w-12 h-12 mx-auto rounded-full bg-[#FEF2F2] text-[#B91C1C] flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6" />
+          </div>
+          <div>
+            <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
+              {accessError
+                ? 'تعذر التحقق من صلاحيات الحساب'
+                : isDeactivated
+                ? 'تم إيقاف صلاحية هذا الحساب مؤقتاً'
+                : 'الحساب غير مصرح له بالدخول'}
+            </h2>
+            <p className="mt-2 text-sm text-[#4A5568] leading-relaxed">
+              أنت مسجل حالياً بالبريد الإلكتروني{' '}
+              <span className="font-mono text-[#0F1E2E]">{user.email}</span>.{' '}
+              {accessError
+                ? accessError
+                : isDeactivated
+                ? 'قام مسؤول الإدارة العليا بإيقاف هذا الحساب مؤقتاً. لا يمكن فتح لوحة المعلم إلا بعد إعادة التفعيل.'
+                : 'بوابة الإدارة والمعلمين مقفلة بالكامل على حساب الإدارة العليا المحدد والمعلمين المضافين في قائمة الصلاحيات فقط.'}
+            </p>
+            {user.email && !isDeactivated && (
+              <div className="mt-3 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(user.email || '');
+                    setCopiedEmail(true);
+                    setTimeout(() => setCopiedEmail(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#FAF8F5] border border-[#D8D1C4] text-xs font-semibold text-[#0F1E2E] cursor-pointer"
+                >
+                  {copiedEmail ? <Check className="w-3.5 h-3.5 text-[#0D6E52]" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedEmail ? 'تم نسخ البريد الإلكتروني' : 'نسخ البريد الإلكتروني لإرساله للإدارة العليا'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setAccessCheckNonce((n) => n + 1)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#FAF8F5] cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" />
+              <span>إعادة التحقق</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSwitchAccount()}
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>الدخول بحساب Google آخر</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#FECACA] text-[#B91C1C] text-sm font-semibold rounded-lg hover:bg-[#FEF2F2] cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>تسجيل الخروج</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (passwordGate === 'error') {
+    return (
+      <div className="max-w-xl mx-auto px-6 py-16">
+        <div className="bg-white border border-[#FECACA] rounded-2xl p-8 text-center space-y-5">
+          <div className="w-12 h-12 mx-auto rounded-full bg-[#FEF2F2] text-[#B91C1C] flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6" />
+          </div>
+          <div>
+            <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
+              تعذر إتمام التحقق الأمني
+            </h2>
+            <p className="mt-2 text-sm text-[#4A5568] leading-relaxed">
+              {passwordGateError || 'تعذر التحقق من حالة كلمة مرور الأمان الإضافية.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setAccessCheckNonce((n) => n + 1)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" />
+              <span>إعادة المحاولة</span>
+            </button>
+            <button
+              type="button"
               onClick={handleLogout}
               className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#FAF8F5] cursor-pointer"
             >
@@ -1422,43 +1662,88 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     );
   }
 
-  if (!isAuthorizedTeacher) {
+  if (passwordGate === 'required' || passwordGate !== 'verified') {
     return (
-      <div className="max-w-xl mx-auto px-6 py-16">
-        <div className="bg-white border border-[#FECACA] rounded-2xl p-8 text-center space-y-5">
-          <div className="w-12 h-12 mx-auto rounded-full bg-[#FEF2F2] text-[#B91C1C] flex items-center justify-center">
-            <ShieldAlert className="w-6 h-6" />
-          </div>
-          <div>
+      <div className="max-w-md mx-auto px-6 py-16">
+        <form
+          onSubmit={handleVerifySecurityPassword}
+          className="bg-white border border-[#E5E0D5] rounded-2xl p-8 space-y-5 shadow-sm"
+        >
+          <div className="text-center space-y-2">
+            <div className="w-12 h-12 mx-auto rounded-xl bg-[#0B3B32] text-[#F5D08A] flex items-center justify-center">
+              <KeyRound className="w-6 h-6" />
+            </div>
+            <p className="text-xs font-semibold text-[#8A641E]">طبقة حماية إضافية</p>
             <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
-              {accessError ? 'تعذر التحقق من صلاحيات الحساب' : 'الحساب غير مصرح له بإدارة السنتر'}
+              أدخل كلمة مرور المعلم
             </h2>
-            <p className="mt-2 text-sm text-[#4A5568] leading-relaxed">
-              أنت مسجل حالياً بالبريد الإلكتروني{' '}
-              <span className="font-mono text-[#0F1E2E]">{user.email}</span>.{' '}
-              {accessError
-                ? accessError
-                : 'إدارة نيو أكاديمي مقصورة على الحسابات المعتمدة لحماية بيانات الطلاب وأولياء الأمور.'}
+            <p className="text-xs text-[#64748B] leading-relaxed">
+              تم التحقق من حساب Google{' '}
+              <span dir="ltr" className="font-mono text-[#0F1E2E] font-semibold">
+                {user.email}
+              </span>
+              . أدخل كلمة المرور التي حددتها الإدارة العليا لفتح حسابك.
             </p>
           </div>
-          <div className="flex flex-wrap items-center justify-center gap-3">
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-[#334155]">
+              كلمة مرور الأمان الإضافية *
+            </label>
+            <div className="relative">
+              <input
+                type={showPasswordInput ? 'text' : 'password'}
+                required
+                autoFocus
+                maxLength={128}
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="أدخل كلمة المرور..."
+                dir="ltr"
+                className="w-full pl-10 pr-3.5 py-2.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono text-left focus:outline-none focus:border-[#0B3B32]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPasswordInput((v) => !v)}
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+                aria-label={showPasswordInput ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+              >
+                {showPasswordInput ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          {passwordGateError && (
+            <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#B91C1C]">
+              {passwordGateError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={verifyingPassword || !passwordInput}
+            className="w-full py-2.5 px-5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] disabled:opacity-50 cursor-pointer"
+          >
+            {verifyingPassword ? 'جاري التحقق...' : 'فتح لوحة المعلم'}
+          </button>
+
+          <div className="flex items-center justify-between pt-2 border-t border-[#E5E0D5] text-xs">
             <button
               type="button"
-              onClick={() => setAccessCheckNonce((n) => n + 1)}
-              className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#FAF8F5] cursor-pointer"
+              onClick={() => void handleSwitchAccount()}
+              className="text-[#0B3B32] font-semibold hover:underline cursor-pointer"
             >
-              <span>إعادة التحقق</span>
+              تغيير حساب Google
             </button>
             <button
               type="button"
               onClick={handleLogout}
-              className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
+              className="text-[#B91C1C] font-semibold hover:underline cursor-pointer"
             >
-              <LogOut className="w-4 h-4" />
-              <span>تسجيل الخروج</span>
+              تسجيل الخروج
             </button>
           </div>
-        </div>
+        </form>
       </div>
     );
   }
@@ -1478,140 +1763,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               حسابك مفعل بدور معلم مادة، لكن يرجى من مشرف السنتر ربط البريد بملف المعلم الخاص بك في تبويب صلاحيات المعلمين لعرض طلابك ومجموعاتك المعزولة.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-            <span>تسجيل الخروج</span>
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // Mandatory Step-2 Gate: Scoped subject teachers must set (first login) or verify their personal profile passcode after Gmail auth
-  if (!isCenterAdmin && boundProfileId && !unlockedTeacherIds[boundProfileId]) {
-    const boundProfile = mergedTeacherProfiles.find((p) => p.id === boundProfileId);
-    const hasConfiguredPasscode = configuredPasscodeIds.includes(boundProfileId);
-    const displayTeacherName =
-      boundProfile?.name || authRecord?.assignedTeacherName || authRecord?.displayName || 'المعلم';
-    const displaySubject = boundProfile?.subject || authRecord?.assignedSubject || 'مادتك الدراسية';
-
-    return (
-      <div className="max-w-md mx-auto px-6 py-16">
-        <div className="bg-white border border-[#E5E0D5] rounded-2xl p-8 space-y-6 shadow-sm">
-          <div className="text-center space-y-2">
-            <div className="w-14 h-14 mx-auto rounded-xl bg-[#0B3B32] text-[#F5D08A] flex items-center justify-center">
-              <KeyRound className="w-7 h-7" />
-            </div>
-            <p className="text-xs font-semibold text-[#8A641E]">
-              {hasConfiguredPasscode
-                ? 'الخطوة 2 · التحقق من كلمة مرور الصفحة'
-                : 'الخطوة 2 · إعداد كلمة مرور خاصة لأول دخول'}
-            </p>
-            <h2 className="font-display text-2xl font-bold text-[#0F1E2E]">
-              {displayTeacherName}
-            </h2>
-            <p className="text-xs text-[#4A5568]">
-              مادة: <strong className="text-[#0B3B32]">{displaySubject}</strong> · مسجل عبر{' '}
-              <span className="font-mono text-[#0F1E2E]">{user.email}</span>
-            </p>
-          </div>
-
-          {!hasConfiguredPasscode ? (
-            <form
-              onSubmit={(e) => handleCreateInitialPasscode(e, boundProfileId)}
-              className="space-y-4"
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setAccessCheckNonce((n) => n + 1)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#D8D1C4] text-[#0F1E2E] text-sm font-semibold rounded-lg hover:bg-[#FAF8F5] cursor-pointer"
             >
-              <div className="p-3 rounded-lg bg-[#FAF5EB] border border-[#9E7221]/30 text-xs text-[#4A5568] leading-relaxed">
-                أنشئ كلمة مرور شخصية (4 أحرف أو أرقام على الأقل) لحماية صفحتك وطلابك. ستستخدمها في كل مرة بعد دخولك بالبريد الإلكتروني.
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#334155] mb-1.5">
-                  كلمة المرور الجديدة *
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={4}
-                  autoFocus
-                  value={newPasscode}
-                  onChange={(e) => setNewPasscode(e.target.value)}
-                  placeholder="أدخل كلمة مرور من 4 خانات فأكثر..."
-                  className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#334155] mb-1.5">
-                  تأكيد كلمة المرور *
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={4}
-                  value={confirmPasscode}
-                  onChange={(e) => setConfirmPasscode(e.target.value)}
-                  placeholder="أعد كتابة كلمة المرور..."
-                  className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-                />
-              </div>
-              {createPasscodeError && (
-                <div className="p-2.5 rounded-lg bg-[#FEF2F2] text-xs text-[#B91C1C]">
-                  {createPasscodeError}
-                </div>
-              )}
-              <button
-                type="submit"
-                disabled={creatingPasscode}
-                className="w-full py-2.5 px-5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] disabled:opacity-50 cursor-pointer"
-              >
-                {creatingPasscode ? 'جاري حفظ كلمة المرور...' : 'حفظ كلمة المرور ودخول صفحتي'}
-              </button>
-            </form>
-          ) : (
-            <form
-              onSubmit={(e) => handleVerifyProfilePasscode(e, boundProfileId)}
-              className="space-y-4"
-            >
-              <div>
-                <label className="block text-xs font-semibold text-[#334155] mb-1.5">
-                  أدخل كلمة مرور صفحتك *
-                </label>
-                <input
-                  type="password"
-                  required
-                  autoFocus
-                  value={passcodeInput}
-                  onChange={(e) => setPasscodeInput(e.target.value)}
-                  placeholder="كلمة مرور ملف المعلم..."
-                  className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-                />
-              </div>
-              {passcodeError && (
-                <div className="p-2.5 rounded-lg bg-[#FEF2F2] text-xs text-[#B91C1C]">
-                  {passcodeError}
-                </div>
-              )}
-              <button
-                type="submit"
-                disabled={verifyingPasscode}
-                className="w-full py-2.5 px-5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] disabled:opacity-50 cursor-pointer"
-              >
-                {verifyingPasscode ? 'جاري التحقق...' : 'فتح صفحتي ومادتي'}
-              </button>
-            </form>
-          )}
-
-          <div className="pt-3 border-t border-[#E5E0D5] flex items-center justify-between text-xs text-[#64748B]">
-            <span>تفتح هذه الخطوة مادتك ومجموعاتك فقط</span>
+              <RefreshCw className="w-4 h-4" />
+              <span>تحديث</span>
+            </button>
             <button
               type="button"
               onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 text-[#B91C1C] font-semibold hover:underline cursor-pointer"
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B3B32] text-white text-sm font-semibold rounded-lg hover:bg-[#134E42] cursor-pointer"
             >
-              <LogOut className="w-3.5 h-3.5" />
+              <LogOut className="w-4 h-4" />
               <span>تسجيل الخروج</span>
             </button>
           </div>
@@ -1619,11 +1785,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       </div>
     );
   }
-
-  // Passcode prompt target when a Center Admin switches into a passcode-protected preview profile
-  const promptTargetProfile = promptTeacherId
-    ? mergedTeacherProfiles.find((p) => p.id === promptTeacherId) || null
-    : null;
 
   const pendingParentAlertsCount = scopedAlerts.filter((a) => a.status === 'جديد').length;
   const unreadSupportCount = scopedSupportMessages.filter((m) => m.status === 'جديد').length;
@@ -1820,8 +1981,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             },
             {
               id: 'teachers',
-              label: 'ملفي وكلمة المرور',
-              subtitle: 'بيانات المعلم وكلمة مرور الصفحة',
+              label: 'ملفي الشخصي والنبذة',
+              subtitle: 'بيانات المعلم والنبذة والصورة',
               icon: <GraduationCap className="w-5 h-5" />,
             },
           ],
@@ -1836,70 +1997,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-      {/* Passcode Prompt Modal for switching into a password-protected Teacher Profile */}
-      {isCenterAdmin && promptTargetProfile && (
-        <div className="fixed inset-0 z-50 bg-[#0F1E2E]/60 flex items-center justify-center p-4">
-          <form
-            onSubmit={(e) => handleVerifyProfilePasscode(e, promptTargetProfile.id)}
-            className="bg-white border border-[#E5E0D5] rounded-2xl max-w-sm w-full p-6 space-y-4 shadow-xl"
-          >
-            <div className="flex items-center justify-between pb-2 border-b border-[#E5E0D5]">
-              <div className="flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-[#8A641E]" />
-                <h3 className="font-display text-lg font-bold text-[#0F1E2E]">
-                  دخول ملف المعلم
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setPromptTeacherId(null);
-                  setPasscodeError(null);
-                }}
-                className="text-[#64748B] cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <p className="text-xs text-[#4A5568]">
-              أدخل كلمة المرور الخاصة بـ{' '}
-              <span className="font-bold text-[#0F1E2E]">{promptTargetProfile.name}</span> (مادة:{' '}
-              {promptTargetProfile.subject})
-            </p>
-            <input
-              type="password"
-              required
-              autoFocus
-              value={passcodeInput}
-              onChange={(e) => setPasscodeInput(e.target.value)}
-              placeholder="كلمة مرور ملف المعلم..."
-              className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-            />
-            {passcodeError && (
-              <div className="p-2.5 rounded-lg bg-[#FEF2F2] text-xs text-[#B91C1C]">
-                {passcodeError}
-              </div>
-            )}
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setPromptTeacherId(null)}
-                className="px-4 py-2 border border-[#D8D1C4] text-xs rounded-lg cursor-pointer"
-              >
-                إلغاء
-              </button>
-              <button
-                type="submit"
-                disabled={verifyingPasscode}
-                className="px-5 py-2 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                {verifyingPasscode ? 'تحقق...' : 'فتح الملف'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
       {/* Profile Picker Modal (Center Admin only) */}
       {isCenterAdmin && showProfilePicker && (
         <div className="fixed inset-0 z-50 bg-[#0F1E2E]/60 flex items-center justify-center p-4">
@@ -1936,7 +2033,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               </button>
 
               {mergedTeacherProfiles.map((tp) => {
-                const hasPass = configuredPasscodeIds.includes(tp.id);
                 const isCurrent = activeTeacherId === tp.id;
                 return (
                   <button
@@ -1953,9 +2049,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       <p className="font-display text-sm font-bold text-[#0F1E2E]">{tp.name}</p>
                       <p className="text-xs font-semibold text-[#8A641E]">مادة: {tp.subject}</p>
                     </div>
-                    <span className="text-[11px] font-semibold text-[#4A5568] inline-flex items-center gap-1 shrink-0">
-                      {hasPass ? <Lock className="w-3.5 h-3.5 text-[#0D6E52]" /> : null}
-                      <span>{hasPass ? 'باسورد' : 'دخول'}</span>
+                    <span className="text-[11px] font-semibold text-[#4A5568] shrink-0">
+                      دخول
                     </span>
                   </button>
                 );
@@ -2203,6 +2298,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               studentLinks={isCenterAdmin ? studentLinks : scopedLinks}
               registrations={isCenterAdmin ? registrations : scopedOverviewRegistrations}
               parentAlerts={isCenterAdmin ? parentAlerts : scopedAlerts}
+              enrollmentCards={enrollmentCards}
+              studentAnalyses={studentAnalyses}
               teacherProfiles={mergedTeacherProfiles}
               teacherPageTabs={teacherPageTabs}
               scopedTeacher={isCenterAdmin ? null : scopedTeacher}
@@ -2239,6 +2336,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               groups={scopedGroups}
               studentLinks={scopedLinks}
               registrations={scopedOverviewRegistrations}
+              enrollmentCards={enrollmentCards}
               teacherProfiles={mergedTeacherProfiles}
               teacherPageTabs={teacherPageTabs}
               teacherTasks={scopedTasks}
@@ -2602,14 +2700,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   >
                     <p className="text-sm font-bold flex items-center gap-2">
                       <GraduationCap className="w-4 h-4" />
-                      <span>المعلمون وكلمات المرور</span>
+                      <span>المعلمون والملفات التعريفية</span>
                     </p>
                     <p
                       className={`text-[11px] mt-0.5 ${
                         settingsSubTab === 'teachers' ? 'text-[#E2E8F0]' : 'text-[#64748B]'
                       }`}
                     >
-                      تعديل بيانات المعلمين وأكواد الدخول
+                      تعديل بيانات وصور المعلمين بالسنتر
                     </p>
                   </button>
 
@@ -2667,10 +2765,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 <TeachersRosterManager
                   profiles={teacherProfiles}
                   ownerId={user.uid}
-                  isPrimaryOwner={isCenterAdmin}
                   scopedTeacherId={isCenterAdmin ? null : effectiveTeacherId}
-                  configuredPasscodeIds={configuredPasscodeIds}
-                  onRefreshPasscodes={() => void refreshPasscodeStatus()}
                 />
               )}
 
@@ -2682,6 +2777,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 <AuthorizedTeachersManager
                   teachers={authorizedTeachers}
                   teacherProfiles={mergedTeacherProfiles}
+                  passwordConfiguredIds={passwordConfiguredIds}
                   ownerUid={user.uid}
                   currentTopAdminEmail={resolvedTopAdminEmail}
                   onTopAdminTransferred={(newEmail) => {

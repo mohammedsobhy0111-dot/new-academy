@@ -39,11 +39,11 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/center_settings/top_admin).data.topAdminEmail.lower();
     }
 
-    // Single Top Admin account: uses center_settings/top_admin if configured, otherwise defaults to bootstrap owners
+    // Single Top Admin account: uses center_settings/top_admin if configured, otherwise defaults strictly to the sole initial owner email
     function isPrimaryOwner() {
       return isVerifiedUser() && request.auth.token.email is string && (
         (hasTopAdminDoc() && request.auth.token.email.lower() == effectiveTopAdminEmail()) ||
-        (!hasTopAdminDoc() && request.auth.token.email.lower() in ['mohammedsobhy9999999@gmail.com', 'mohammedsobhy0111@gmail.com', 'mohammedsobhy752@gmail.com'])
+        (!hasTopAdminDoc() && request.auth.token.email.lower() == 'mohammedsobhy0111@gmail.com')
       );
     }
 
@@ -138,6 +138,23 @@ service cloud.firestore {
       && isValidOptionalString(data, 'assignedSubject', 120)
       && isValidOptionalString(data, 'assignedTeacherName', 120)
       && data.addedBy is string && data.addedBy == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherPasscode(data, teacherId) {
+      return data.keys().hasAll([
+        'email', 'salt', 'passwordHash', 'isEnabled', 'updatedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'email', 'salt', 'passwordHash', 'isEnabled', 'updatedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 80
+      && emailToId(data.email) == teacherId
+      && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 64
+      && data.passwordHash is string && data.passwordHash.size() >= 64 && data.passwordHash.size() <= 256
+      && data.isEnabled is bool
+      && data.updatedBy is string && data.updatedBy == request.auth.uid
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -831,6 +848,41 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidStudentAnalysis(data) {
+      return data.keys().hasAll([
+        'studentId', 'studentName', 'date', 'status', 'metrics',
+        'recentExamGrades', 'notesUsed', 'statusOneLine', 'strongestPoint',
+        'weakestPoint', 'actionSteps', 'analysisText', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'studentName', 'teacherId', 'date', 'status', 'metrics',
+        'recentExamGrades', 'notesUsed', 'statusOneLine', 'strongestPoint',
+        'weakestPoint', 'actionSteps', 'analysisText', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.studentId)
+      && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
+      && isValidOptionalString(data, 'teacherId', 128)
+      && data.date is string && data.date.size() >= 1 && data.date.size() <= 40
+      && data.status in ['مستقر', 'يحتاج متابعة', 'في خطر']
+      && data.metrics is map && data.metrics.size() >= 1 && data.metrics.size() <= 20
+      && data.recentExamGrades is list && data.recentExamGrades.size() <= 3
+      && (data.recentExamGrades.size() == 0 || (
+        data.recentExamGrades[0] is map
+        && data.recentExamGrades[0].keys().hasOnly(['title', 'score', 'maxScore', 'percent', 'dateLabel'])
+      ))
+      && data.notesUsed is list && data.notesUsed.size() <= 3
+      && (data.notesUsed.size() == 0 || (data.notesUsed[0] is string && data.notesUsed[0].size() <= 500))
+      && data.statusOneLine is string && data.statusOneLine.size() >= 1 && data.statusOneLine.size() <= 400
+      && data.strongestPoint is string && data.strongestPoint.size() >= 1 && data.strongestPoint.size() <= 500
+      && data.weakestPoint is string && data.weakestPoint.size() >= 1 && data.weakestPoint.size() <= 500
+      && data.actionSteps is list && data.actionSteps.size() == 3
+      && data.actionSteps[0] is string && data.actionSteps[0].size() >= 1 && data.actionSteps[0].size() <= 500
+      && data.analysisText is string && data.analysisText.size() >= 1 && data.analysisText.size() <= 3000
+      && data.ownerId is string
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /authorized_teachers/{teacherId} {
@@ -858,11 +910,37 @@ service cloud.firestore {
       allow delete: if isValidId(teacherId) && isPrimaryOwner();
     }
 
+    match /teacher_passcodes/{teacherId} {
+      allow get: if isValidId(teacherId) && isVerifiedUser() && (
+        isPrimaryOwner() ||
+        (isActiveAllowlistedTeacher() && request.auth.token.email is string && teacherId == emailToId(request.auth.token.email))
+      );
+      allow list: if isPrimaryOwner();
+      allow create: if isValidId(teacherId)
+        && isPrimaryOwner()
+        && isValidTeacherPasscode(incoming(), teacherId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(teacherId)
+        && isPrimaryOwner()
+        && isValidTeacherPasscode(incoming(), teacherId)
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'salt', 'passwordHash', 'isEnabled', 'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if isValidId(teacherId) && isPrimaryOwner();
+    }
+
     match /students/{studentId} {
       allow get: if isValidId(studentId) && (
-        isCenterAdmin() || (isScopedTeacherAccount() && studentAssignedToCaller(existing()))
+        isCenterAdmin() || (isScopedTeacherAccount() && (matchesCallerTeacher(existing()) || studentAssignedToCaller(existing())))
       );
-      allow list: if isCenterAdmin() || (isScopedTeacherAccount() && studentAssignedToCaller(existing()));
+      allow list: if isCenterAdmin() || (isScopedTeacherAccount() && (
+        existing().teacherId == callerTeacherId() ||
+        callerTeacherId() in existing().assignedTeacherIds
+      ));
       allow create: if isValidId(studentId)
         && (
           isCenterAdmin() ||
@@ -875,7 +953,7 @@ service cloud.firestore {
       allow update: if isValidId(studentId)
         && (
           isCenterAdmin() ||
-          (isScopedTeacherAccount() && studentAssignedToCaller(existing()))
+          (isScopedTeacherAccount() && (matchesCallerTeacher(existing()) || studentAssignedToCaller(existing())))
         )
         && isValidStudent(incoming())
         && incoming().createdAt == existing().createdAt
@@ -1126,7 +1204,7 @@ service cloud.firestore {
 
     match /enrollment_cards/{cardId} {
       allow get: if isValidId(cardId);
-      allow list: if isCenterAdmin();
+      allow list: if isCenterAdmin() || (isScopedTeacherAccount() && matchesCallerTeacher(existing()));
       allow create: if isValidId(cardId)
         && isValidEnrollmentCardCreate(incoming())
         && incoming().status == 'جديد'
@@ -1365,6 +1443,19 @@ service cloud.firestore {
           'isVisible', 'displayOrder', 'updatedAt'
         ]);
       allow delete: if isValidId(tabId) && canAccessTeacherData(existing());
+    }
+
+    match /student_analysis/{analysisId} {
+      allow get: if isValidId(analysisId) && canAccessTeacherData(existing());
+      allow list: if canAccessTeacherData(existing());
+      allow create: if isValidId(analysisId)
+        && canAccessTeacherData(incoming())
+        && incoming().ownerId == request.auth.uid
+        && isValidStudentAnalysis(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(analysisId) && canAccessTeacherData(existing());
     }
   }
 }

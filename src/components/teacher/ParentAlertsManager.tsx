@@ -31,13 +31,16 @@ import {
   ACADEMIC_MONTH_OPTIONS,
   buildWhatsAppUrl,
   CALENDAR_MONTH_NAME_TO_NUMBER,
+  CENTER_ALERT_RULE_LABELS,
   createDocId,
   DEFAULT_TEACHER_PROFILES,
   DEFAULT_WHATSAPP_CONFIG,
   FIELD_LIMITS,
   normalizePhoneForWhatsApp,
+  resolveTeacherAlertRules,
   type AlertPriority,
   type AlertStatus,
+  type CenterAlertRuleType,
   type CenterWhatsAppConfig,
   type ClassSession,
   type ParentAlert,
@@ -54,6 +57,14 @@ import {
   type TeacherMethodologyConfig,
 } from '../../utils/methodologyConfig';
 import { buildPortalUrl } from '../../utils/portalUrls';
+import {
+  buildCenterRuleAlertDocId,
+  detectRuleCategoriesFromAlert,
+  findOpenRuleAlert,
+  hasOpenRuleAlert,
+  scanAllRuleAlertTriggers,
+  type CenterRuleAlertCandidate,
+} from '../../utils/teacherAutomation';
 import {
   compileMonthlyReportsForStudents,
   loadAutoMonthlyReportsEnabled,
@@ -176,9 +187,10 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   const [status, setStatus] = useState<AlertStatus>('جديد');
   const [saving, setSaving] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [alertFilter, setAlertFilter] = useState<'all' | 'pending' | 'sent' | 'absence' | 'reports'>(
-    initialFilter
-  );
+  const [alertFilter, setAlertFilter] = useState<
+    'all' | 'pending' | 'sent' | 'absence' | 'reports' | CenterAlertRuleType
+  >(initialFilter);
+  const [ruleScannerFilter, setRuleScannerFilter] = useState<'all' | CenterAlertRuleType>('all');
   const [showReportGuide, setShowReportGuide] = useState(false);
   const [showMethodologySettings, setShowMethodologySettings] = useState(false);
   const [methodologyOverride, setMethodologyOverride] = useState<TeacherMethodologyConfig | null>(null);
@@ -613,8 +625,8 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
 
   const pendingAlerts = alerts.filter((a) => a.status === 'جديد');
   const sentAlerts = alerts.filter((a) => a.status !== 'جديد');
-  const absenceAlerts = alerts.filter(
-    (a) => a.title.includes('غياب') || a.message.includes('بتغيب')
+  const absenceAlerts = alerts.filter((a) =>
+    detectRuleCategoriesFromAlert(a).includes('attendance')
   );
   const reportAlerts = alerts.filter(
     (a) => a.title.includes('نتيجة') || a.title.includes('تقرير') || a.message.includes('درجة الامتحان')
@@ -629,145 +641,138 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
       ? absenceAlerts
       : alertFilter === 'reports'
       ? reportAlerts
+      : alertFilter === 'attendance' ||
+        alertFilter === 'exam' ||
+        alertFilter === 'recitation' ||
+        alertFilter === 'homework' ||
+        alertFilter === 'activity' ||
+        alertFilter === 'fees'
+      ? alerts.filter((a) => detectRuleCategoriesFromAlert(a).includes(alertFilter))
       : alerts;
 
-  const linkedAbsenceRecords = useMemo(() => {
-    const sortedSessions = [...sessions].sort((a, b) =>
-      b.sessionDate.localeCompare(a.sessionDate)
-    );
-    const items: Array<{
-      key: string;
-      alertId: string;
-      sessionId: string;
-      sessionTitle: string;
-      sessionDate: string;
-      gradeLevel: string;
-      studentId: string;
-      studentName: string;
-      parentPhone: string;
-      attendance: 'غاب' | 'اعتذر';
-      absenceReason: string;
-      teacherId: string;
-      matchedAlert: ParentAlert | null;
-      suggestedTitle: string;
-      suggestedMessage: string;
-    }> = [];
-
-    sortedSessions.forEach((sess) => {
-      sess.entries.forEach((en) => {
-        if (en.attendance !== 'غاب' && en.attendance !== 'اعتذر') return;
-        const st = students.find((s) => s.id === en.studentId);
-        const expectedAlertId = `palert_abs_${sess.id}_${en.studentId}`.slice(0, 128);
-        const matchedAlert =
-          alerts.find((a) => a.id === expectedAlertId) ||
-          alerts.find(
-            (a) =>
-              a.studentId === en.studentId &&
-              (a.title.includes('غياب') || a.message.includes('بتغيب')) &&
-              a.message.includes(sess.sessionDate)
-          ) ||
-          null;
-
-        const isExcused = en.attendance === 'اعتذر';
-        const reasonTxt = en.absenceReason ? ` — السبب: ${en.absenceReason}` : '';
-        const introLine = resolvedMethodology.reportOptions.customIntroText
-          ? `${resolvedMethodology.reportOptions.customIntroText}\n`
-          : '';
-        const footerLine = resolvedMethodology.reportOptions.customFooterText
-          ? `\n${resolvedMethodology.reportOptions.customFooterText}`
-          : '';
-        const suggestedTitle = `${isExcused ? 'اعتذار عن' : 'تنبيه غياب'} ${sess.title}`.slice(
-          0,
-          FIELD_LIMITS.titleMax
-        );
-        const suggestedMessage = `${introLine}نحيطكم علماً ${
-          isExcused ? 'باعتذار' : 'بتغيب'
-        } الطالب (${en.studentName}) عن ${sess.title} (${sess.gradeLevel}) بتاريخ ${sess.sessionDate}${reasonTxt}. يرجى المتابعة ومراجعة ما فاته.${footerLine}`.slice(
-          0,
-          FIELD_LIMITS.alertMessageMax
-        );
-
-        items.push({
-          key: `${sess.id}_${en.studentId}`,
-          alertId: expectedAlertId,
-          sessionId: sess.id,
-          sessionTitle: sess.title,
-          sessionDate: sess.sessionDate,
-          gradeLevel: sess.gradeLevel,
-          studentId: en.studentId,
-          studentName: en.studentName,
-          parentPhone: st?.parentPhone || '',
-          attendance: en.attendance,
-          absenceReason: en.absenceReason || '',
-          teacherId: sess.teacherId || scopedTeacher?.id || '',
-          matchedAlert,
-          suggestedTitle,
-          suggestedMessage,
-        });
-      });
-    });
-
-    return items.slice(0, 40);
-  }, [sessions, students, alerts, resolvedMethodology, scopedTeacher?.id]);
-
-  const missingAbsenceItems = useMemo(
-    () => linkedAbsenceRecords.filter((item) => !item.matchedAlert),
-    [linkedAbsenceRecords]
+  const activeScannerTeacher = useMemo(
+    () =>
+      teacherProfiles.find((tp) => tp.id === targetMethodTeacherId) ||
+      (scopedTeacher ? teacherProfiles.find((tp) => tp.id === scopedTeacher.id) : undefined) ||
+      null,
+    [teacherProfiles, targetMethodTeacherId, scopedTeacher]
   );
 
-  const ensureAbsenceAlertCreated = async (
-    item: (typeof linkedAbsenceRecords)[number],
+  const resolvedActiveRules = useMemo(
+    () => resolveTeacherAlertRules(activeScannerTeacher?.alertRules),
+    [activeScannerTeacher]
+  );
+
+  const ruleAlertCandidates = useMemo(
+    () =>
+      scanAllRuleAlertTriggers({
+        students,
+        sessions,
+        records,
+        alerts,
+        teacherProfiles,
+        scopedTeacherId: scopedTeacher?.id,
+      }),
+    [students, sessions, records, alerts, teacherProfiles, scopedTeacher?.id]
+  );
+
+  const filteredRuleCandidates = useMemo(
+    () =>
+      ruleScannerFilter === 'all'
+        ? ruleAlertCandidates
+        : ruleAlertCandidates.filter((c) => c.ruleType === ruleScannerFilter),
+    [ruleAlertCandidates, ruleScannerFilter]
+  );
+
+  const missingRuleCandidates = useMemo(
+    () => filteredRuleCandidates.filter((item) => !item.existingOpenAlert),
+    [filteredRuleCandidates]
+  );
+
+  const ensureRuleCandidateAlertCreated = async (
+    item: CenterRuleAlertCandidate,
     initialStatus: AlertStatus
   ) => {
-    if (item.matchedAlert) {
-      if (initialStatus !== item.matchedAlert.status) {
-        await handleQuickStatus(item.matchedAlert, initialStatus);
+    const existingOpen =
+      item.existingOpenAlert || findOpenRuleAlert(alerts, item.studentId, item.ruleType);
+
+    if (existingOpen) {
+      if (initialStatus !== existingOpen.status) {
+        await handleQuickStatus(existingOpen, initialStatus);
       }
       return;
     }
-    setCreatingAbsenceKey(item.key);
+
+    if (hasOpenRuleAlert(alerts, item.studentId, item.ruleType)) {
+      return;
+    }
+
+    setCreatingAbsenceKey(item.candidateKey);
+    const alertId = buildCenterRuleAlertDocId(item.ruleType, item.studentId, item.sourceDate);
     try {
-      await setDoc(doc(db, 'parent_alerts', item.alertId), {
-        studentId: item.studentId,
-        studentName: item.studentName,
-        parentPhone: item.parentPhone,
-        title: item.suggestedTitle,
-        message: item.suggestedMessage,
-        priority: item.attendance === 'غاب' ? 'عاجل' : 'مهم',
+      await setDoc(doc(db, 'parent_alerts', alertId), {
+        studentId: item.studentId.slice(0, 128),
+        studentName: item.studentName.slice(0, FIELD_LIMITS.fullNameMax),
+        parentPhone: (item.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
+        title: item.title.slice(0, FIELD_LIMITS.titleMax),
+        message: item.message.slice(0, FIELD_LIMITS.alertMessageMax),
+        priority: item.priority,
         status: initialStatus,
-        teacherId: item.teacherId,
+        teacherId: (item.teacherId || scopedTeacher?.id || '').slice(0, 128),
         ownerId,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      await recordAuditLog(auditActor, {
+        action: initialStatus === 'تم الإرسال' ? 'alert_send' : 'alert_create',
+        targetType: 'parent_alert',
+        targetId: alertId,
+        targetName: item.studentName,
+        teacherId: item.teacherId || scopedTeacher?.id || '',
+        summary: `إنشاء تنبيه قاعدة (${CENTER_ALERT_RULE_LABELS[item.ruleType]}) للطالب «${item.studentName}»`,
+      });
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `parent_alerts/${item.alertId}`);
+      handleFirestoreError(err, OperationType.CREATE, `parent_alerts/${alertId}`);
     } finally {
       setCreatingAbsenceKey(null);
     }
   };
 
-  const handleBatchCreateMissingAbsenceAlerts = async () => {
-    if (missingAbsenceItems.length === 0) return;
+  const handleBatchCreateMissingRuleAlerts = async () => {
+    if (missingRuleCandidates.length === 0) return;
     setBatchUpdating(true);
     try {
       const batch = writeBatch(db);
-      missingAbsenceItems.slice(0, 25).forEach((item) => {
-        batch.set(doc(db, 'parent_alerts', item.alertId), {
-          studentId: item.studentId,
-          studentName: item.studentName,
-          parentPhone: item.parentPhone,
-          title: item.suggestedTitle,
-          message: item.suggestedMessage,
-          priority: item.attendance === 'غاب' ? 'عاجل' : 'مهم',
+      const seenPairs = new Set<string>();
+      let count = 0;
+
+      for (const item of missingRuleCandidates) {
+        if (count >= 35) break;
+        const pairKey = `${item.studentId}__${item.ruleType}`;
+        if (seenPairs.has(pairKey)) continue;
+        if (hasOpenRuleAlert(alerts, item.studentId, item.ruleType)) continue;
+        seenPairs.add(pairKey);
+
+        const alertId = buildCenterRuleAlertDocId(item.ruleType, item.studentId, item.sourceDate);
+        batch.set(doc(db, 'parent_alerts', alertId), {
+          studentId: item.studentId.slice(0, 128),
+          studentName: item.studentName.slice(0, FIELD_LIMITS.fullNameMax),
+          parentPhone: (item.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
+          title: item.title.slice(0, FIELD_LIMITS.titleMax),
+          message: item.message.slice(0, FIELD_LIMITS.alertMessageMax),
+          priority: item.priority,
           status: 'جديد',
-          teacherId: item.teacherId,
+          teacherId: (item.teacherId || scopedTeacher?.id || '').slice(0, 128),
           ownerId,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-      });
-      await batch.commit();
+        count += 1;
+      }
+
+      if (count > 0) {
+        await batch.commit();
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'parent_alerts');
     } finally {
@@ -1116,6 +1121,14 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
             { id: 'sent' as const, label: `تم الإرسال (${sentAlerts.length})` },
             { id: 'absence' as const, label: `الغياب (${absenceAlerts.length})` },
             { id: 'reports' as const, label: `الدرجات والتقارير (${reportAlerts.length})` },
+            ...(
+              ['exam', 'recitation', 'homework', 'activity', 'fees'] as CenterAlertRuleType[]
+            ).map((rt) => ({
+              id: rt,
+              label: `${CENTER_ALERT_RULE_LABELS[rt]} (${
+                alerts.filter((a) => detectRuleCategoriesFromAlert(a).includes(rt)).length
+              })`,
+            })),
           ].map((tab) => {
             const active = alertFilter === tab.id;
             return (
@@ -1136,133 +1149,170 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
         </div>
       </div>
 
-      {/* Bidirectional Live Absence <-> Alerts Panel */}
+      {/* Multi-Rule Alerts Engine Panel (all 6 rules from teacher_profiles.alertRules, zero open duplicates) */}
       <div className="bg-white border border-[#E5E0D5] rounded-2xl overflow-hidden">
-        <div className="p-4 bg-[#FAF8F5] border-b border-[#E5E0D5] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] flex items-center justify-center shrink-0">
-              <UserCheck className="w-5 h-5" />
+        <div className="p-4 bg-[#FAF8F5] border-b border-[#E5E0D5] flex flex-col gap-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] flex items-center justify-center shrink-0">
+                <UserCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-bold text-[#0F1E2E]">
+                  محرك التنبيهات التلقائي لكل القواعد ({ruleAlertCandidates.length} حالة مستحقة ·{' '}
+                  {missingRuleCandidates.length} بدون تنبيه مفتوح)
+                </h3>
+                <p className="text-xs text-[#64748B]">
+                  يفحص جميع القواعد المفعّلة في ملف المعلم: الغياب، الامتحان (&lt;{resolvedActiveRules.examThresholdPercent}%)، التسميع، الواجب، النشاط، والمصاريف — ويمنع تكرار أي تنبيه مفتوح لنفس الطالب ونفس النوع.
+                </p>
+              </div>
             </div>
-            <div>
-              <h3 className="font-display text-base font-bold text-[#0F1E2E]">
-                ربط الغياب بالتنبيهات تلقائياً ({linkedAbsenceRecords.length} حالة غياب مسجلة في الحصص)
-              </h3>
-              <p className="text-xs text-[#64748B]">
-                أي طالب غائب أو معتذر في كشف الحصة يظهر هنا مع حالة التنبيه الخاص به وروابط فتح الحصة وملف الطالب.
-              </p>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {missingRuleCandidates.length > 0 && (
+                <button
+                  type="button"
+                  disabled={batchUpdating}
+                  onClick={() => void handleBatchCreateMissingRuleAlerts()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  <BellRing className="w-3.5 h-3.5" />
+                  <span>إنشاء تنبيهات غير المكررة ({missingRuleCandidates.length})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowAbsenceLinkPanel((v) => !v)}
+                className="px-3 py-2 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-xs font-semibold rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+              >
+                {showAbsenceLinkPanel ? 'طي جدول القواعد' : 'عرض جدول القواعد'}
+              </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {missingAbsenceItems.length > 0 && (
-              <button
-                type="button"
-                disabled={batchUpdating}
-                onClick={() => void handleBatchCreateMissingAbsenceAlerts()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:opacity-90 disabled:opacity-50 cursor-pointer"
-              >
-                <BellRing className="w-3.5 h-3.5" />
-                <span>إنشاء تنبيهات لكل الغياب غير المنبَّه ({missingAbsenceItems.length})</span>
-              </button>
-            )}
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#E5E0D5]">
             <button
               type="button"
-              onClick={() => setShowAbsenceLinkPanel((v) => !v)}
-              className="px-3 py-2 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-xs font-semibold rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+              onClick={() => setRuleScannerFilter('all')}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                ruleScannerFilter === 'all'
+                  ? 'bg-[#0F1E2E] text-white'
+                  : 'bg-white border border-[#D8D1C4] text-[#4A5568]'
+              }`}
             >
-              {showAbsenceLinkPanel ? 'طي جدول الغياب' : 'عرض جدول ربط الغياب'}
+              كل القواعد ({ruleAlertCandidates.length})
             </button>
+            {(
+              ['attendance', 'exam', 'recitation', 'homework', 'activity', 'fees'] as CenterAlertRuleType[]
+            ).map((rt) => {
+              const cnt = ruleAlertCandidates.filter((c) => c.ruleType === rt).length;
+              const isOff =
+                (rt === 'attendance' && resolvedActiveRules.attendanceRule === 'off') ||
+                (rt === 'exam' && resolvedActiveRules.examRule === 'off') ||
+                (rt === 'recitation' && resolvedActiveRules.recitationRule === 'off') ||
+                (rt === 'homework' && resolvedActiveRules.homeworkRule === 'off') ||
+                (rt === 'activity' && resolvedActiveRules.activityRule === 'off') ||
+                (rt === 'fees' && resolvedActiveRules.feesRule === 'off');
+
+              return (
+                <button
+                  key={rt}
+                  type="button"
+                  onClick={() => setRuleScannerFilter(rt)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer flex items-center gap-1 ${
+                    ruleScannerFilter === rt
+                      ? 'bg-[#0B3B32] text-white'
+                      : isOff
+                      ? 'bg-[#F1F5F9] text-[#94A3B8] border border-[#E2E8F0]'
+                      : 'bg-white border border-[#D8D1C4] text-[#0F1E2E]'
+                  }`}
+                >
+                  <span>{CENTER_ALERT_RULE_LABELS[rt]}</span>
+                  <span>({isOff ? 'متوقف' : cnt})</span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
         {showAbsenceLinkPanel && (
           <div className="p-4">
-            {linkedAbsenceRecords.length === 0 ? (
+            {filteredRuleCandidates.length === 0 ? (
               <p className="text-xs text-[#64748B] text-center py-4">
-                لا توجد حالات غياب أو اعتذار مسجلة في كشوف الحصص الحالية.
+                لا توجد حالات مستحقة للتنبيه وفق القواعد المفعّلة حالياً.
               </p>
             ) : (
-              <div className="space-y-2 max-h-[340px] overflow-y-auto pl-1">
-                {linkedAbsenceRecords.map((item) => {
-                  const statusLabel = !item.matchedAlert
-                    ? 'بدون تنبيه بعد'
-                    : item.matchedAlert.status === 'جديد'
-                    ? 'تنبيه جاهز (بانتظار الإرسال)'
-                    : item.matchedAlert.status;
-                  const statusCls = !item.matchedAlert
+              <div className="space-y-2 max-h-[380px] overflow-y-auto pl-1">
+                {filteredRuleCandidates.slice(0, 60).map((item) => {
+                  const openAlert = item.existingOpenAlert;
+                  const statusLabel = !openAlert
+                    ? 'جاهز للإنشاء'
+                    : openAlert.status === 'جديد'
+                    ? 'لديه تنبيه مفتوح (جديد)'
+                    : 'لديه تنبيه مفتوح (تم الإرسال)';
+                  const statusCls = !openAlert
                     ? 'bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]'
-                    : item.matchedAlert.status === 'جديد'
+                    : openAlert.status === 'جديد'
                     ? 'bg-[#FEF3C7] text-[#9E7221] border-[#FDE68A]'
                     : 'bg-[#ECFDF5] text-[#0D6E52] border-[#A7F3D0]';
                   const waHref = buildWhatsAppUrl(
                     item.parentPhone,
-                    formatAlertMessage(item.studentName, item.suggestedTitle, item.suggestedMessage),
+                    formatAlertMessage(
+                      item.studentName,
+                      openAlert?.title || item.title,
+                      openAlert?.message || item.message
+                    ),
                     activeConfig
                   );
 
                   return (
                     <div
-                      key={item.key}
+                      key={item.candidateKey}
                       className="p-3 rounded-xl border border-[#E5E0D5] bg-[#FAF8F5] flex flex-col lg:flex-row lg:items-center justify-between gap-3"
                     >
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <span className="font-bold text-[#0F1E2E]">{item.studentName}</span>
-                          <span
-                            className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${
-                              item.attendance === 'غاب'
-                                ? 'bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]'
-                                : 'bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]'
-                            }`}
-                          >
-                            {item.attendance === 'غاب' ? 'لم يحضر' : 'اعتذر'}
+                          <span className="px-2 py-0.5 rounded-md bg-[#0F1E2E] text-white text-[11px] font-bold">
+                            {CENTER_ALERT_RULE_LABELS[item.ruleType]}
                           </span>
+                          <span className="font-bold text-[#0F1E2E]">{item.studentName}</span>
                           <span className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${statusCls}`}>
                             {statusLabel}
                           </span>
                         </div>
                         <p className="text-[11px] text-[#4A5568]">
-                          الحصة: <strong className="text-[#0F1E2E]">{item.sessionTitle}</strong> ·{' '}
+                          السبب: <strong className="text-[#0F1E2E]">{item.reasonSummary}</strong> ·{' '}
                           <span>{item.gradeLevel}</span> ·{' '}
-                          <span className="font-mono">{item.sessionDate}</span>
-                          {item.absenceReason ? ` · العذر: ${item.absenceReason}` : ''}
+                          <span className="font-mono">{item.sourceDate}</span>
                         </p>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        {!item.matchedAlert && (
+                        {!openAlert ? (
                           <button
                             type="button"
-                            disabled={creatingAbsenceKey === item.key}
-                            onClick={() => void ensureAbsenceAlertCreated(item, 'جديد')}
+                            disabled={creatingAbsenceKey === item.candidateKey}
+                            onClick={() => void ensureRuleCandidateAlertCreated(item, 'جديد')}
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-semibold rounded-lg hover:border-[#0B3B32] cursor-pointer"
                           >
                             <Plus className="w-3 h-3" />
-                            <span>إضافة للقائمة</span>
+                            <span>إضافة تنبيه</span>
                           </button>
+                        ) : (
+                          <span className="px-2 py-1 text-[11px] font-semibold text-[#64748B] bg-white border border-[#E5E0D5] rounded-lg">
+                            ممنوع التكرار (مفتوح)
+                          </span>
                         )}
                         <a
                           href={waHref}
                           target="_blank"
                           rel="noopener noreferrer"
-                          onClick={() => void ensureAbsenceAlertCreated(item, 'تم الإرسال')}
+                          onClick={() => void ensureRuleCandidateAlertCreated(item, 'تم الإرسال')}
                           className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-semibold rounded-lg hover:opacity-90 cursor-pointer"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
-                          <span>
-                            {item.matchedAlert ? 'إرسال واتساب' : 'إنشاء وإرسال واتساب'}
-                          </span>
+                          <span>{openAlert ? 'إرسال واتساب' : 'إنشاء وإرسال واتساب'}</span>
                         </a>
-                        {onOpenSession && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenSession(item.sessionId)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0B3B32] text-[11px] font-semibold rounded-lg hover:bg-[#ECFDF5] cursor-pointer"
-                          >
-                            <ClipboardCheck className="w-3 h-3" />
-                            <span>فتح الحصة</span>
-                          </button>
-                        )}
                         {onOpenStudent && (
                           <button
                             type="button"

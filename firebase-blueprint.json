@@ -596,7 +596,7 @@
       "description": "Immutable operational audit log capturing teacher/admin actions.",
       "type": "object",
       "properties": {
-        "action": { "type": "string", "enum": ["student_create", "student_update", "student_delete", "session_create", "session_update", "grade_or_tuition_record", "alert_create", "group_save", "enrollment_link", "registration_convert", "registration_update", "permission_update"] },
+        "action": { "type": "string", "enum": ["student_create", "student_update", "student_delete", "session_create", "session_update", "session_save", "session_delete", "grade_or_tuition_record", "alert_create", "alert_send", "parent_alert_send", "group_save", "enrollment_link", "registration_convert", "registration_update", "permission_update"] },
         "targetType": { "type": "string", "minLength": 1, "maxLength": 60 },
         "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "targetName": { "type": "string", "minLength": 1, "maxLength": 160 },
@@ -674,6 +674,45 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["teacherId", "gradeLevel", "tabKind", "title", "completedTopics", "upcomingTopics", "isVisible", "displayOrder", "ownerId", "createdAt", "updatedAt"]
+    },
+    "TeacherPasscode": {
+      "title": "TeacherPasscode",
+      "description": "Server-hashed extra security password record for authorized teachers or top admin.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "salt": { "type": "string", "minLength": 16, "maxLength": 64 },
+        "passwordHash": { "type": "string", "minLength": 64, "maxLength": 256 },
+        "isEnabled": { "type": "boolean" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "salt", "passwordHash", "isEnabled", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "StudentAnalysis": {
+      "title": "StudentAnalysis",
+      "description": "Deterministic risk classification, extracted student metrics, and metric-grounded AI action analysis saved chronologically per student.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "studentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "status": { "type": "string", "enum": ["مستقر", "يحتاج متابعة", "في خطر"] },
+        "metrics": { "type": "object" },
+        "recentExamGrades": { "type": "array" },
+        "notesUsed": { "type": "array" },
+        "statusOneLine": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "strongestPoint": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "weakestPoint": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "actionSteps": { "type": "array" },
+        "analysisText": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "date", "status", "metrics", "recentExamGrades", "notesUsed", "statusOneLine", "strongestPoint", "weakestPoint", "actionSteps", "analysisText", "ownerId", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -712,6 +751,10 @@
     "/authorized_teachers/{teacherId}": {
       "schema": { "$ref": "#/entities/AuthorizedTeacher" },
       "description": "Allowlisted teacher emails managed exclusively by the primary center owner."
+    },
+    "/teacher_passcodes/{teacherId}": {
+      "schema": { "$ref": "#/entities/TeacherPasscode" },
+      "description": "Server-hashed extra login passcodes managed exclusively by the primary center owner."
     },
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/Student" },
@@ -772,6 +815,10 @@
     "/teacher_page_tabs/{tabId}": {
       "schema": { "$ref": "#/entities/TeacherPageTab" },
       "description": "Teacher-configured custom tabs and monthly curriculum hubs displayed inside each teacher's dedicated grade page."
+    },
+    "/student_analysis/{analysisId}": {
+      "schema": { "$ref": "#/entities/StudentAnalysis" },
+      "description": "Per-student saved risk analysis snapshots, calculated metrics, and metric-grounded recommendations."
     }
   }
 }

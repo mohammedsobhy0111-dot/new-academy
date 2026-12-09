@@ -63,6 +63,7 @@ import {
   type CenterWhatsAppConfig,
   type ClassGroup,
   type ClassSession,
+  type EnrollmentCard,
   type ParentAlert,
   type PortalRegistration,
   type ScheduleItem,
@@ -101,11 +102,18 @@ import {
 } from '../../utils/monthlyReportAutomation';
 import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
 import {
+  buildStudentAnalysisEvaluation,
+  generateAndSaveStudentAnalysis,
+} from '../../utils/studentAnalysisEngine';
+import {
   attachTaskToBatch,
   buildRuleTriggeredAlertFields,
+  buildSessionAlertDocId,
+  detectRuleCategoriesFromAlert,
   evaluateEntryAlertReasons,
   evaluateStudentLiveInstantAlert,
   getSessionPrepConditionInfo,
+  hasOpenRuleAlert,
   type LiveStudentInstantAlert,
 } from '../../utils/teacherAutomation';
 import { MethodologySettingsPanel } from './MethodologySettingsPanel';
@@ -134,6 +142,7 @@ interface SessionTrackerManagerProps {
   teacherPageTabs?: TeacherPageTab[];
   teacherTasks?: TeacherTask[];
   parentAlerts?: ParentAlert[];
+  enrollmentCards?: EnrollmentCard[];
   whatsAppConfig?: CenterWhatsAppConfig;
   scopedTeacher?: ScopedTeacherContext | null;
   prefillSchedule?: ScheduleItem | null;
@@ -187,6 +196,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   teacherPageTabs = [],
   teacherTasks = [],
   parentAlerts = [],
+  enrollmentCards = [],
   whatsAppConfig = DEFAULT_WHATSAPP_CONFIG,
   scopedTeacher = null,
   prefillSchedule,
@@ -201,6 +211,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
 }) => {
   const [showEditor, setShowEditor] = useState(false);
   const [editingSession, setEditingSession] = useState<ClassSession | null>(null);
+  const [draftSessionId, setDraftSessionId] = useState<string>(() => createDocId('sess'));
   const [activeSheetTeacherId, setActiveSheetTeacherId] = useState<string>(
     scopedTeacher?.id || 'all'
   );
@@ -270,6 +281,11 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   const [savingDefaultRules, setSavingDefaultRules] = useState(false);
   const [savedDefaultRulesNotice, setSavedDefaultRulesNotice] = useState(false);
   const [automationBanner, setAutomationBanner] = useState<string | null>(null);
+  const [lastSavedSessionSnapshot, setLastSavedSessionSnapshot] = useState<ClassSession | null>(null);
+  const [reanalyzingSessionId, setReanalyzingSessionId] = useState<string | null>(null);
+  const [reanalysisProgress, setReanalysisProgress] = useState<string | null>(null);
+  const [reanalysisError, setReanalysisError] = useState<string | null>(null);
+  const [reanalysisDoneMessage, setReanalysisDoneMessage] = useState<string | null>(null);
   const [recentAutoAlerts, setRecentAutoAlerts] = useState<GeneratedAlertPreview[]>([]);
 
   // Quick Roll-Call by Student Code + sheet controls
@@ -347,6 +363,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   ) => {
     setFormError(null);
     setEditingSession(null);
+    setDraftSessionId(createDocId('sess'));
     const chosenType = forcedType || 'حصة متابعة';
     setAssessmentType(chosenType);
     setEnabledCriteria(DEFAULT_CRITERIA_BY_TYPE[chosenType]);
@@ -691,13 +708,42 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
       [liveAlert.payload.studentId]: status,
     }));
     const path = `parent_alerts/${liveAlert.alertId}`;
+    const alertRef = doc(db, 'parent_alerts', liveAlert.alertId);
     try {
-      await setDoc(doc(db, 'parent_alerts', liveAlert.alertId), {
-        ...liveAlert.payload,
-        status,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const existingInState = parentAlerts.find((a) => a.id === liveAlert.alertId);
+      const snap = existingInState ? null : await getDoc(alertRef);
+      if (existingInState || snap?.exists()) {
+        await updateDoc(alertRef, {
+          studentId: liveAlert.payload.studentId,
+          studentName: liveAlert.payload.studentName,
+          parentPhone: liveAlert.payload.parentPhone,
+          title: liveAlert.payload.title,
+          message: liveAlert.payload.message,
+          priority: liveAlert.payload.priority,
+          status,
+          teacherId: liveAlert.payload.teacherId,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const detectedCats = detectRuleCategoriesFromAlert({
+          id: liveAlert.alertId,
+          title: liveAlert.payload.title,
+          message: liveAlert.payload.message,
+        });
+        const duplicateOpen =
+          detectedCats.length > 0 &&
+          detectedCats.every((cat) =>
+            hasOpenRuleAlert(parentAlerts, liveAlert.payload.studentId, cat)
+          );
+        if (!duplicateOpen) {
+          await setDoc(alertRef, {
+            ...liveAlert.payload,
+            status,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, path);
     }
@@ -834,7 +880,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
     } else {
       setSaving(true);
     }
-    const sessionId = editingSession ? editingSession.id : createDocId('sess');
+    const sessionId = editingSession ? editingSession.id : draftSessionId || createDocId('sess');
     const path = `class_sessions/${sessionId}`;
 
     try {
@@ -976,11 +1022,12 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
         });
       }
 
-      // Automatic Parent Alerts & Follow-up Tasks on Absence / Low Exam Score
-      const existingAlertIds = new Set(parentAlerts.map((a) => a.id));
-      const existingTaskIds = new Set(teacherTasks.map((t) => t.id));
+      // Automatic Parent Alerts & Follow-up Tasks on Absence / Low Exam Score (create, update, or clean up)
+      const existingAlertMap = new Map(parentAlerts.map((a) => [a.id, a]));
+      const existingTaskMap = new Map(teacherTasks.map((t) => [t.id, t]));
       let autoAbsenceAlertsCreated = 0;
       let autoLowScoreAlertsCreated = 0;
+      let autoAlertsUpdated = 0;
       let autoTasksCreated = 0;
       let completedPrepTasks = 0;
       const generatedAlertsPreview: GeneratedAlertPreview[] = [];
@@ -1009,11 +1056,30 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
           extendedRules: extendedAlertRules,
         });
 
-        if (!evaluation.shouldNotify) return;
+        const absAlertId = buildSessionAlertDocId(sessionId, entry.studentId, 'absence');
+        const repAlertId = buildSessionAlertDocId(sessionId, entry.studentId, 'report');
+        const absTaskId = `tsk_abs_${sessionId}_${entry.studentId}`.slice(0, 128);
 
-        const alertId = evaluation.hasAbsenceIssue
-          ? `palert_abs_${sessionId}_${entry.studentId}`.slice(0, 128)
-          : `palert_rep_${sessionId}_${entry.studentId}`.slice(0, 128);
+        if (!evaluation.shouldNotify) {
+          // Clean up any unsent auto alerts and close auto-absence task if attendance reverted to حضر
+          [absAlertId, repAlertId].forEach((staleId) => {
+            const stale = existingAlertMap.get(staleId);
+            if (stale && stale.status === 'جديد') {
+              batch.delete(doc(db, 'parent_alerts', staleId));
+            }
+          });
+          const existingAbsTask = existingTaskMap.get(absTaskId);
+          if (existingAbsTask && !existingAbsTask.isDone) {
+            batch.update(doc(db, 'teacher_tasks', absTaskId), {
+              isDone: true,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          return;
+        }
+
+        const alertId = evaluation.hasAbsenceIssue ? absAlertId : repAlertId;
+        const oppositeId = evaluation.hasAbsenceIssue ? repAlertId : absAlertId;
 
         const fields = buildRuleTriggeredAlertFields({
           entry,
@@ -1032,7 +1098,18 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
           ownerId,
         });
 
-        if (!existingAlertIds.has(alertId)) {
+        const existingTarget = existingAlertMap.get(alertId);
+        const triggeredCats = detectRuleCategoriesFromAlert({
+          id: alertId,
+          title: fields.title,
+          message: fields.message,
+        });
+        const hasExistingOpenDuplicate =
+          !existingTarget &&
+          triggeredCats.length > 0 &&
+          triggeredCats.every((cat) => hasOpenRuleAlert(parentAlerts, entry.studentId, cat));
+
+        if (!existingTarget && !hasExistingOpenDuplicate) {
           batch.set(doc(db, 'parent_alerts', alertId), {
             ...fields,
             createdAt: serverTimestamp(),
@@ -1043,23 +1120,53 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
           } else {
             autoLowScoreAlertsCreated += 1;
           }
+        } else if (
+          existingTarget &&
+          existingTarget.status === 'جديد' &&
+          (existingTarget.title !== fields.title ||
+            existingTarget.message !== fields.message ||
+            existingTarget.priority !== fields.priority ||
+            (existingTarget.parentPhone || '') !== fields.parentPhone)
+        ) {
+          batch.update(doc(db, 'parent_alerts', alertId), {
+            studentId: fields.studentId,
+            studentName: fields.studentName,
+            parentPhone: fields.parentPhone,
+            title: fields.title,
+            message: fields.message,
+            priority: fields.priority,
+            status: existingTarget.status,
+            teacherId: fields.teacherId,
+            updatedAt: serverTimestamp(),
+          });
+          autoAlertsUpdated += 1;
         }
-        createdAlertsForSync.push({
-          id: alertId,
-          ...(fields as Omit<ParentAlert, 'id'>),
-        });
-        generatedAlertsPreview.push({
-          id: alertId,
-          studentName: entry.studentName,
-          parentPhone: phone,
-          title: fields.title,
-          message: fields.message,
-          kind: evaluation.kind,
-        });
+
+        const existingOpposite = existingAlertMap.get(oppositeId);
+        if (existingOpposite && existingOpposite.status === 'جديد') {
+          batch.delete(doc(db, 'parent_alerts', oppositeId));
+        }
+
+        if (!hasExistingOpenDuplicate) {
+          createdAlertsForSync.push({
+            id: alertId,
+            ...(fields as Omit<ParentAlert, 'id'>),
+            status: existingTarget?.status || fields.status,
+          });
+          generatedAlertsPreview.push({
+            id: alertId,
+            studentName: entry.studentName,
+            parentPhone: phone,
+            title: fields.title,
+            message: fields.message,
+            kind: evaluation.kind,
+            sent: existingTarget?.status === 'تم الإرسال',
+          });
+        }
 
         if (evaluation.hasAbsenceIssue) {
-          const absTaskId = `tsk_abs_${sessionId}_${entry.studentId}`.slice(0, 128);
-          if (!existingTaskIds.has(absTaskId)) {
+          const existingAbsTask = existingTaskMap.get(absTaskId);
+          if (!existingAbsTask) {
             attachTaskToBatch(batch, {
               taskId: absTaskId,
               title: `متابعة غياب الطالب ${entry.studentName} عن ${String(sessionPayload.title)}`,
@@ -1069,10 +1176,15 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
               ownerId,
             });
             autoTasksCreated += 1;
+          } else if (existingAbsTask.isDone) {
+            batch.update(doc(db, 'teacher_tasks', absTaskId), {
+              isDone: false,
+              updatedAt: serverTimestamp(),
+            });
           }
         } else if (evaluation.hasLowScoreIssue) {
           const lowTaskId = `tsk_low_${sessionId}_${entry.studentId}`.slice(0, 128);
-          if (!existingTaskIds.has(lowTaskId)) {
+          if (!existingTaskMap.has(lowTaskId)) {
             attachTaskToBatch(batch, {
               taskId: lowTaskId,
               title: `مراجعة نقاط الضعف مع ${entry.studentName} (${entry.examPercentage ?? 0}%)`,
@@ -1129,10 +1241,13 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
 
       const summaryParts: string[] = [`تم حفظ ${assessmentType} «${title.trim()}» بنجاح.`];
       if (autoAbsenceAlertsCreated > 0) {
-        summaryParts.push(`تم إنشاء ${autoAbsenceAlertsCreated} تنبيه غياب تلقائي لأولياء الأمور`);
+        summaryParts.push(`تم إدراج ${autoAbsenceAlertsCreated} تنبيه غياب تلقائي لأولياء الأمور`);
       }
       if (autoLowScoreAlertsCreated > 0) {
         summaryParts.push(`تم إنشاء ${autoLowScoreAlertsCreated} تنبيه نتيجة اختبار تلقائي`);
+      }
+      if (autoAlertsUpdated > 0) {
+        summaryParts.push(`وتحديث ${autoAlertsUpdated} تنبيه تلقائي`);
       }
       if (autoTasksCreated > 0) {
         summaryParts.push(`وإضافة ${autoTasksCreated} مهمة متابعة`);
@@ -1143,14 +1258,17 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
 
       if (isAuto) {
         setEditingSession(savedSessionObj);
+        setLastSavedSessionSnapshot(savedSessionObj);
         setAutoSaveState('saved');
         setAutoSavedAtLabel(
           new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })
         );
-        if (generatedAlertsPreview.length > 0) {
-          setRecentAutoAlerts(generatedAlertsPreview);
+        if (autoAbsenceAlertsCreated > 0 || autoLowScoreAlertsCreated > 0 || autoAlertsUpdated > 0) {
+          setAutomationBanner(summaryParts.join(' · '));
         }
+        setRecentAutoAlerts(generatedAlertsPreview);
       } else {
+        setLastSavedSessionSnapshot(savedSessionObj);
         setAutomationBanner(summaryParts.join(' · '));
         setRecentAutoAlerts(generatedAlertsPreview);
         if (closeAfter) {
@@ -1217,7 +1335,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
     autoSaveTimerRef.current = window.setTimeout(() => {
       autoSaveTimerRef.current = null;
       void persistSessionRef.current?.({ closeAfter: false, isAuto: true });
-    }, 1800);
+    }, 1000);
 
     return () => {
       if (autoSaveTimerRef.current) {
@@ -1238,6 +1356,62 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   const handleSaveSession = async (e: React.FormEvent) => {
     e.preventDefault();
     await persistSession({ closeAfter: true, isAuto: false });
+  };
+
+  const handleReanalyzeSession = async (sess: ClassSession) => {
+    if (!ownerId || reanalyzingSessionId) return;
+    const targetIds = new Set(sess.entries.map((e) => e.studentId));
+    const targetStudents = students.filter((st) => targetIds.has(st.id));
+
+    if (targetStudents.length === 0) {
+      setReanalysisError('لا يوجد طلاب مرتبطون بهذه الحصة لإعادة التحليل.');
+      return;
+    }
+
+    setReanalyzingSessionId(sess.id);
+    setReanalysisError(null);
+    setReanalysisDoneMessage(null);
+    setReanalysisProgress(`جاري تحضير تحليل ${targetStudents.length} طالب...`);
+
+    let completed = 0;
+    try {
+      const mergedSessions = [...sessions.filter((s) => s.id !== sess.id), sess];
+      for (const student of targetStudents) {
+        setReanalysisProgress(
+          `جاري إعادة تحليل الطالب ${completed + 1} من ${targetStudents.length}: ${student.fullName}...`
+        );
+        const evaluation = buildStudentAnalysisEvaluation({
+          student,
+          enrollmentCards,
+          registrations,
+          sessions: mergedSessions,
+          records,
+          parentAlerts,
+          methodology: resolvedMethodology,
+        });
+        await generateAndSaveStudentAnalysis({
+          student,
+          evaluation,
+          teacherId: sess.teacherId || scopedTeacher?.id || student.teacherId || '',
+          ownerId,
+        });
+        completed += 1;
+      }
+      setReanalysisDoneMessage(
+        `تم إعادة تحليل ${completed} طالب في «${sess.title}» وحفظ النتائج في سجل التحليل.`
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'تعذر إكمال إعادة تحليل طلاب الحصة.';
+      setReanalysisError(
+        completed > 0
+          ? `تم تحليل ${completed} طالب ثم توقفت العملية: ${msg}`
+          : msg
+      );
+    } finally {
+      setReanalyzingSessionId(null);
+      setReanalysisProgress(null);
+    }
   };
 
   const handleDeleteSession = async (sessionId: string) => {
@@ -1553,12 +1727,62 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
       )}
 
       {automationBanner && (
-        <div className="p-3.5 rounded-xl bg-[#ECFDF5] border border-[#10B981]/30 flex items-center justify-between gap-3 text-xs text-[#065F46]">
+        <div className="p-3.5 rounded-xl bg-[#ECFDF5] border border-[#10B981]/30 flex flex-wrap items-center justify-between gap-3 text-xs text-[#065F46]">
           <span className="font-semibold">{automationBanner}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {lastSavedSessionSnapshot && (
+              <button
+                type="button"
+                disabled={Boolean(reanalyzingSessionId)}
+                onClick={() => void handleReanalyzeSession(lastSavedSessionSnapshot)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F1E2E] text-white font-semibold hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" />
+                <span>
+                  {reanalyzingSessionId === lastSavedSessionSnapshot.id
+                    ? 'جاري التحليل...'
+                    : 'إعادة تحليل طلاب الحصة'}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setAutomationBanner(null)}
+              className="text-[#065F46] hover:opacity-75 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {reanalysisProgress && (
+        <div className="p-3.5 rounded-xl bg-[#FAF5EB] border border-[#9E7221]/35 flex items-center gap-2.5 text-xs font-semibold text-[#8A641E]">
+          <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+          <span>{reanalysisProgress}</span>
+        </div>
+      )}
+
+      {reanalysisDoneMessage && (
+        <div className="p-3.5 rounded-xl bg-[#ECFDF5] border border-[#10B981]/35 flex items-center justify-between gap-3 text-xs text-[#065F46]">
+          <span className="font-semibold">{reanalysisDoneMessage}</span>
           <button
             type="button"
-            onClick={() => setAutomationBanner(null)}
+            onClick={() => setReanalysisDoneMessage(null)}
             className="text-[#065F46] hover:opacity-75 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {reanalysisError && (
+        <div className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] flex items-center justify-between gap-3 text-xs text-[#B91C1C]">
+          <span className="font-semibold">{reanalysisError}</span>
+          <button
+            type="button"
+            onClick={() => setReanalysisError(null)}
+            className="text-[#B91C1C] hover:opacity-75 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -2598,7 +2822,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                         ''
                       ).slice(0, 128);
                       const liveAlert = evaluateStudentLiveInstantAlert({
-                        sessionId: editingSession?.id || `live_${sessionDate}`,
+                        sessionId: editingSession?.id || draftSessionId,
                         entry,
                         parentPhone: student.parentPhone,
                         sessionTitle: title.trim() || assessmentType,
@@ -3104,7 +3328,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                   ''
                 ).slice(0, 128);
                 const liveAlert = evaluateStudentLiveInstantAlert({
-                  sessionId: editingSession?.id || `live_${sessionDate}`,
+                  sessionId: editingSession?.id || draftSessionId,
                   entry,
                   parentPhone: student.parentPhone,
                   sessionTitle: title.trim() || assessmentType,
@@ -4142,6 +4366,23 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
                         <span>تنبيهات غياب الحصة ({absentCount + excusedCount})</span>
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      disabled={Boolean(reanalyzingSessionId)}
+                      onClick={() => void handleReanalyzeSession(sess)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0F1E2E] text-white text-xs font-semibold rounded-lg hover:bg-[#1A2F45] disabled:opacity-50 cursor-pointer"
+                      title="إعادة تحليل حالة كل طلاب الحصة وتخزين النتائج في سجل التطور"
+                    >
+                      <Sparkles
+                        className={`w-3.5 h-3.5 text-[#D4AF37] ${
+                          reanalyzingSessionId === sess.id ? 'animate-pulse' : ''
+                        }`}
+                      />
+                      <span>
+                        {reanalyzingSessionId === sess.id ? 'جاري التحليل...' : 'إعادة تحليل'}
+                      </span>
+                    </button>
 
                     <button
                       type="button"

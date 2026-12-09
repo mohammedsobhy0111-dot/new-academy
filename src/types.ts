@@ -1828,5 +1828,77 @@ export interface SupportMessage {
   updatedAt?: Timestamp;
 }
 
+export type StudentRiskStatus = 'مستقر' | 'يحتاج متابعة' | 'في خطر';
+
+export const STUDENT_RISK_STATUSES: StudentRiskStatus[] = [
+  'مستقر',
+  'يحتاج متابعة',
+  'في خطر',
+];
+
+export type CenterAlertRuleType =
+  | 'attendance'
+  | 'exam'
+  | 'recitation'
+  | 'homework'
+  | 'activity'
+  | 'fees';
+
+export const CENTER_ALERT_RULE_LABELS: Record<CenterAlertRuleType, string> = {
+  attendance: 'الغياب',
+  exam: 'درجة الامتحان',
+  recitation: 'التسميع',
+  homework: 'الواجب',
+  activity: 'النشاط',
+  fees: 'المصاريف',
+};
+
+export interface StudentAnalysisExamSnapshot {
+  title: string;
+  score: number;
+  maxScore: number;
+  percent: number;
+  dateLabel: string;
+}
+
+export interface StudentAnalysisMetricsSnapshot {
+  attendancePercent: number | null;
+  attendedCount: number;
+  totalSessions: number;
+  homeworkPercent: number | null;
+  examAvgPercent: number | null;
+  consecutiveAbsences: number;
+  recentExamsCount: number;
+  examTrend: 'صاعد' | 'هابط' | 'مستقر' | 'غير كافٍ';
+  recitationStatus: string;
+  activityStatus: string;
+  tuitionStatus: TuitionStatus;
+  tuitionAmountDue: number;
+  tuitionAmountPaid: number;
+  openAlertsCount: number;
+  metricsSource: 'enrollment_cards' | 'computed_fallback';
+}
+
+export interface StudentAnalysisRecord {
+  id: string;
+  studentId: string;
+  studentName: string;
+  teacherId?: string;
+  date: string;
+  status: StudentRiskStatus;
+  metrics: StudentAnalysisMetricsSnapshot;
+  recentExamGrades: StudentAnalysisExamSnapshot[];
+  notesUsed: string[];
+  statusOneLine: string;
+  strongestPoint: string;
+  weakestPoint: string;
+  actionSteps: string[];
+  analysisText: string;
+  ownerId: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+
 
 

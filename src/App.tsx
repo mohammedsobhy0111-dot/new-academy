@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { getRedirectResult, onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, doc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { GraduationCap, LogIn } from 'lucide-react';
 import { auth, db } from './firebase';
@@ -49,6 +49,7 @@ const UnifiedNewAcademyApp: React.FC = () => {
   // Firebase Auth state for TeacherDashboard & Firestore scorecard new-tab mode
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [redirectAuthError, setRedirectAuthError] = useState<unknown>(null);
 
   // Public Firestore Portal State (with authentic New Academy defaults)
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
@@ -73,12 +74,36 @@ const UnifiedNewAcademyApp: React.FC = () => {
   );
 
   useEffect(() => {
+    void getRedirectResult(auth).catch((err) => {
+      setRedirectAuthError(err);
+    });
     const unsub = onAuthStateChanged(auth, (u) => {
       setUser(u);
       setAuthReady(true);
     });
-    return () => unsub();
+    const handlePopState = () => {
+      const next = readPortalQueryParams();
+      setRoute(next.page);
+      setActiveSurveyFormId(next.form);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      unsub();
+      window.removeEventListener('popstate', handlePopState);
+    };
   }, []);
+
+  const navigateRoute = (nextRoute: AppRoute) => {
+    setRoute(nextRoute);
+    if (typeof window !== 'undefined') {
+      const targetUrl =
+        nextRoute === 'teacher_portal'
+          ? buildPortalUrl({ page: 'teacher_portal' })
+          : buildPortalUrl({});
+      window.history.pushState({}, '', targetUrl);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
 
   useEffect(() => {
     const unsubs: (() => void)[] = [];
@@ -480,21 +505,17 @@ const UnifiedNewAcademyApp: React.FC = () => {
 
   return (
     <div dir="rtl" className="min-h-screen text-[#0F1E2E]" style={{ backgroundColor: canvasColor }}>
-      {/* Clean Public Top Bar: الرئيسية + تسجيل كمعلم (كل صفحة في نافذة جديدة) */}
+      {/* Clean Public Top Bar: الرئيسية + تسجيل كمعلم (تنقل مباشر داخل التطبيق) */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-sm border-b border-[#E5E0D5] print:hidden">
         <div className="max-w-[1380px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
           {/* Brand Identity + الرئيسية */}
           <div className="flex items-center gap-4 sm:gap-6">
             <a
               href={buildPortalUrl({})}
-              target="_blank"
-              rel="noopener noreferrer"
               onClick={(e) => {
-                if (route === 'home' && !initialQuery.subject && !initialQuery.teacher) {
-                  e.preventDefault();
-                  setPortalHomeSignal((s) => s + 1);
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }
+                e.preventDefault();
+                navigateRoute('home');
+                setPortalHomeSignal((s) => s + 1);
               }}
               className="flex items-center gap-2.5 shrink-0 cursor-pointer"
             >
@@ -515,14 +536,10 @@ const UnifiedNewAcademyApp: React.FC = () => {
             <nav aria-label="التنقل الرئيسي" className="flex items-center">
               <a
                 href={buildPortalUrl({})}
-                target="_blank"
-                rel="noopener noreferrer"
                 onClick={(e) => {
-                  if (route === 'home' && !initialQuery.subject && !initialQuery.teacher) {
-                    e.preventDefault();
-                    setPortalHomeSignal((s) => s + 1);
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }
+                  e.preventDefault();
+                  navigateRoute('home');
+                  setPortalHomeSignal((s) => s + 1);
                 }}
                 className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   route === 'home'
@@ -535,24 +552,28 @@ const UnifiedNewAcademyApp: React.FC = () => {
             </nav>
           </div>
 
-          {/* Teacher Login / Workspace Button (opens in new tab) */}
+          {/* Teacher Login / Workspace Button */}
           <div className="shrink-0">
             {route === 'teacher_portal' ? (
               <a
                 href={buildPortalUrl({})}
-                target="_blank"
-                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateRoute('home');
+                }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-white text-xs font-bold transition-opacity hover:opacity-95 whitespace-nowrap shrink-0 cursor-pointer"
                 style={{ backgroundColor: primary }}
               >
-                <LogIn className="w-4 h-4 shrink-0 text-[#F5D08A]" />
-                <span>فتح الرئيسية في صفحة جديدة</span>
+                <GraduationCap className="w-4 h-4 shrink-0 text-[#F5D08A]" />
+                <span>العودة إلى الرئيسية</span>
               </a>
             ) : (
               <a
                 href={buildPortalUrl({ page: 'teacher_portal' })}
-                target="_blank"
-                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateRoute('teacher_portal');
+                }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-white text-xs font-bold transition-opacity hover:opacity-95 whitespace-nowrap shrink-0 cursor-pointer"
                 style={{ backgroundColor: primary }}
               >
@@ -592,6 +613,8 @@ const UnifiedNewAcademyApp: React.FC = () => {
             user={user}
             authReady={authReady}
             initialSection={initialQuery.sec}
+            redirectAuthError={redirectAuthError}
+            onClearRedirectError={() => setRedirectAuthError(null)}
             onPreviewForm={handleOpenSurvey}
           />
         </div>

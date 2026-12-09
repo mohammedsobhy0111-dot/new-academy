@@ -43,26 +43,36 @@ import {
   matchesSubjectFilter,
   RECORD_TYPE_LABELS,
   studentBelongsToTeacher,
+  STUDENT_RISK_STATUSES,
   todayIsoDate,
   TUITION_STATUSES,
   type AcademicStatus,
   type ClassGroup,
   type ClassSession,
+  type EnrollmentCard,
   type HonorTier,
   type ParentAlert,
   type PortalRegistration,
   type RecordType,
   type SessionStudentEntry,
   type Student,
+  type StudentAnalysisRecord,
   type StudentMonthlyMetrics,
   type StudentPerformanceMetrics,
   type StudentRecord,
+  type StudentRiskStatus,
   type StudentTeacherLink,
   type TeacherPageTab,
   type TeacherProfile,
   type TuitionStatus,
 } from '../../types';
 import { attachAuditToBatch, recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
+import {
+  buildStudentAnalysisEvaluation,
+  generateAndSaveStudentAnalysis,
+  getRiskStatusStyle,
+  type DeterministicStudentEvaluation,
+} from '../../utils/studentAnalysisEngine';
 import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
 import {
   resolveTeacherForRegistration,
@@ -102,6 +112,8 @@ interface StudentManagerProps {
   studentLinks?: StudentTeacherLink[];
   registrations?: PortalRegistration[];
   parentAlerts?: ParentAlert[];
+  enrollmentCards?: EnrollmentCard[];
+  studentAnalyses?: StudentAnalysisRecord[];
   teacherProfiles?: TeacherProfile[];
   teacherPageTabs?: TeacherPageTab[];
   scopedTeacher?: ScopedTeacherContext | null;
@@ -173,6 +185,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   studentLinks = [],
   registrations = [],
   parentAlerts = [],
+  enrollmentCards = [],
+  studentAnalyses = [],
   teacherProfiles = DEFAULT_TEACHER_PROFILES,
   teacherPageTabs = [],
   scopedTeacher = null,
@@ -203,7 +217,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   }, [selectedSheetTeacherId, scopedTeacher]);
   const [gradeFilter, setGradeFilter] = useState<string>('الكل');
   const [statusFilter, setStatusFilter] = useState<string>('الكل');
+  const [riskStatusFilter, setRiskStatusFilter] = useState<'الكل' | StudentRiskStatus>('الكل');
   const [tuitionFilter, setTuitionFilter] = useState<string>('الكل');
+  const [dossierTab, setDossierTab] = useState<'profile' | 'analysis'>('profile');
+  const [analyzingStudentId, setAnalyzingStudentId] = useState<string | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [analysisSuccessNotice, setAnalysisSuccessNotice] = useState<string | null>(null);
   const [showGradeCustomizer, setShowGradeCustomizer] = useState(false);
   const [showMethodologyPanel, setShowMethodologyPanel] = useState(false);
   const [methodologyOverride, setMethodologyOverride] = useState<TeacherMethodologyConfig | null>(
@@ -424,6 +443,25 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     }
   };
 
+  const analysisEvalByStudentId = useMemo(() => {
+    const map = new Map<string, DeterministicStudentEvaluation>();
+    students.forEach((s) => {
+      map.set(
+        s.id,
+        buildStudentAnalysisEvaluation({
+          student: s,
+          enrollmentCards,
+          registrations,
+          sessions,
+          records,
+          parentAlerts,
+          methodology,
+        })
+      );
+    });
+    return map;
+  }, [students, enrollmentCards, registrations, sessions, records, parentAlerts, methodology]);
+
   const filteredStudents = useMemo(() => {
     const q = search.trim().toLowerCase();
     return sheetStudents.filter((s) => {
@@ -437,9 +475,11 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         (s.parentPhone || '').toLowerCase().includes(q);
       const matchAcademic = statusFilter === 'الكل' || s.academicStatus === statusFilter;
       const matchTuition = tuitionFilter === 'الكل' || s.tuitionStatus === tuitionFilter;
-      return matchGrade && matchQuery && matchAcademic && matchTuition;
+      const evalObj = analysisEvalByStudentId.get(s.id);
+      const matchRisk = riskStatusFilter === 'الكل' || evalObj?.status === riskStatusFilter;
+      return matchGrade && matchQuery && matchAcademic && matchTuition && matchRisk;
     });
-  }, [sheetStudents, gradeFilter, search, statusFilter, tuitionFilter]);
+  }, [sheetStudents, gradeFilter, search, statusFilter, tuitionFilter, riskStatusFilter, analysisEvalByStudentId]);
 
   const currentMonthPrefix = new Date().toISOString().slice(0, 7);
   const currentMonthArabic = new Date().toLocaleDateString('ar-EG', {
@@ -456,6 +496,59 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     () => students.find((s) => s.id === selectedStudentId) || null,
     [students, selectedStudentId]
   );
+
+  const selectedStudentEval = useMemo(() => {
+    if (!selectedStudentId) return null;
+    return analysisEvalByStudentId.get(selectedStudentId) || null;
+  }, [selectedStudentId, analysisEvalByStudentId]);
+
+  const selectedStudentAnalyses = useMemo(() => {
+    if (!selectedStudentId) return [];
+    return studentAnalyses
+      .filter((a) => a.studentId === selectedStudentId)
+      .sort((a, b) => {
+        const byDate = (b.date || '').localeCompare(a.date || '');
+        if (byDate !== 0) return byDate;
+        const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
+        const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
+        return tb - ta;
+      });
+  }, [studentAnalyses, selectedStudentId]);
+
+  const handleRunStudentAnalysis = async (student: Student, openAnalysisTab = true) => {
+    const evalObj = analysisEvalByStudentId.get(student.id);
+    if (!evalObj || analyzingStudentId) return;
+    setAnalyzingStudentId(student.id);
+    setAnalysisError(null);
+    setAnalysisSuccessNotice(null);
+    if (openAnalysisTab) {
+      setSelectedStudentId(student.id);
+      setDossierTab('analysis');
+    }
+    try {
+      const saved = await generateAndSaveStudentAnalysis({
+        student,
+        evaluation: evalObj,
+        teacherId: student.teacherId || scopedTeacher?.id || methodologyTargetTeacherId,
+        ownerId,
+      });
+      await recordAuditLog(auditActor, {
+        action: 'student_update',
+        targetType: 'student',
+        targetId: student.id,
+        targetName: student.fullName,
+        teacherId: saved.teacherId,
+        summary: `توليد تحليل تربوي للطالب «${student.fullName}» (${saved.status})`,
+      });
+      setAnalysisSuccessNotice(`تم حفظ تحليل جديد للطالب ${student.fullName} (${saved.status}).`);
+    } catch (err) {
+      setAnalysisError(
+        err instanceof Error ? err.message : 'تعذر تشغيل تحليل الطالب، يرجى إعادة المحاولة.'
+      );
+    } finally {
+      setAnalyzingStudentId(null);
+    }
+  };
 
   const selectedStudentRecords = useMemo(
     () => records.filter((r) => r.studentId === selectedStudentId),
@@ -2831,6 +2924,18 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               />
             </form>
             <select
+              value={riskStatusFilter}
+              onChange={(e) => setRiskStatusFilter(e.target.value as 'الكل' | StudentRiskStatus)}
+              className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-semibold text-[#0F1E2E]"
+            >
+              <option value="الكل">كل حالات المتابعة</option>
+              {STUDENT_RISK_STATUSES.map((st) => (
+                <option key={st} value={st}>
+                  الحالة: {st}
+                </option>
+              ))}
+            </select>
+            <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
@@ -2897,6 +3002,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                     'ولي الأمر',
                     'هاتف ولي الأمر',
                     'هاتف الطالب',
+                    'الحالة',
                     'الحالة الأكاديمية',
                     'حالة المصاريف',
                     'المطلوب (ج.م)',
@@ -2911,6 +3017,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                     st.parentName || '—',
                     st.parentPhone || '—',
                     st.studentPhone || '—',
+                    analysisEvalByStudentId.get(st.id)?.status || 'مستقر',
                     st.academicStatus,
                     st.tuitionStatus,
                     st.tuitionAmountDue || 0,
@@ -2926,6 +3033,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                       <th className="py-3 px-4">الكود</th>
                       <th className="py-3 px-4">اسم الطالب</th>
                       <th className="py-3 px-4">المستوى والمجموعة</th>
+                      <th className="py-3 px-4">الحالة</th>
                       <th className="py-3 px-4">نسبة المستوى %</th>
                       <th className="py-3 px-4">الحالة الأكاديمية</th>
                       <th className="py-3 px-4">المصاريف</th>
@@ -2936,6 +3044,9 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                     {filteredStudents.map((s) => {
                       const isSelected = selectedStudentId === s.id;
                       const m = metricsByStudentId.get(s.id);
+                      const riskEval = analysisEvalByStudentId.get(s.id);
+                      const riskStyle = getRiskStatusStyle(riskEval?.status || 'مستقر');
+                      const isAnalyzingRow = analyzingStudentId === s.id;
                       const pct = m?.overallLevelPercent ?? null;
                       const tier =
                         pct !== null ? getPercentageTierLabel(pct, methodology.thresholds) : null;
@@ -2978,6 +3089,15 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                             <div className="text-[#64748B]">{s.groupName}</div>
                           </td>
                           <td className="py-3.5 px-4 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold ${riskStyle.badgeClass}`}
+                              title={riskEval?.reasons.join(' · ') || ''}
+                            >
+                              <span className={`w-2 h-2 rounded-full ${riskStyle.dotClass}`} />
+                              <span>{riskStyle.label}</span>
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
                             {pct !== null && tier ? (
                               <div className="w-24 space-y-1">
                                 <div className="flex items-center justify-between text-xs font-mono font-bold tabular-nums">
@@ -3013,6 +3133,16 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={Boolean(analyzingStudentId)}
+                                onClick={() => void handleRunStudentAnalysis(s, true)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FAF5EB] border border-[#9E7221]/45 text-[#8A641E] text-[11px] font-bold rounded-lg hover:bg-[#F3ECD9] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                title="تحليل وإعادة تحليل حالة الطالب"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${isAnalyzingRow ? 'animate-spin' : ''}`} />
+                                <span>{isAnalyzingRow ? 'جاري...' : 'إعادة تحليل'}</span>
+                              </button>
                                 <a
                                   href={buildPortalUrl({
                                     scorecard: s.id,
@@ -3113,6 +3243,241 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Dossier Sub-Tabs: Profile vs Analysis */}
+            <div className="flex items-center gap-2 border-b border-[#E5E0D5] pb-3">
+              <button
+                type="button"
+                onClick={() => setDossierTab('profile')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer ${
+                  dossierTab === 'profile'
+                    ? 'bg-[#0F1E2E] text-white'
+                    : 'bg-[#FAF8F5] text-[#4A5568] border border-[#E5E0D5]'
+                }`}
+              >
+                ملف الطالب والسجلات
+              </button>
+              <button
+                type="button"
+                onClick={() => setDossierTab('analysis')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer ${
+                  dossierTab === 'analysis'
+                    ? 'bg-[#0B3B32] text-white'
+                    : 'bg-[#FAF5EB] text-[#8A641E] border border-[#9E7221]/40'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>التحليل ({selectedStudentAnalyses.length})</span>
+              </button>
+            </div>
+
+            {dossierTab === 'analysis' && selectedStudentEval && (
+              <div className="space-y-4">
+                {(() => {
+                  const stStyle = getRiskStatusStyle(selectedStudentEval.status);
+                  const m = selectedStudentEval.metrics;
+                  const latestAnalysis = selectedStudentAnalyses[0] || null;
+                  const isRunning = analyzingStudentId === selectedStudent.id;
+
+                  return (
+                    <>
+                      <div className={`p-4 rounded-xl border ${stStyle.badgeClass} space-y-2`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className={`w-2.5 h-2.5 rounded-full ${stStyle.dotClass}`} />
+                            <span className="text-sm font-extrabold">
+                              الحالة المحسوبة: {stStyle.label}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={Boolean(analyzingStudentId)}
+                            onClick={() => void handleRunStudentAnalysis(selectedStudent, false)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#0B3B32] text-white text-xs font-bold rounded-lg hover:bg-[#134E42] disabled:opacity-50 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${isRunning ? 'animate-spin' : ''}`} />
+                            <span>{isRunning ? 'جاري التحليل...' : 'إعادة تحليل'}</span>
+                          </button>
+                        </div>
+                        <ul className="text-xs space-y-1 list-disc pr-4">
+                          {selectedStudentEval.reasons.map((r, i) => (
+                            <li key={i}>{r}</li>
+                          ))}
+                        </ul>
+                        <p className="text-[10px] opacity-80">
+                          مصدر الحساب: {m.metricsSource === 'enrollment_cards' ? 'بطاقة الاشتراك (enrollment_cards)' : 'سجل الحصص والدرجات'} · غياب متتالي: {m.consecutiveAbsences} · تنبيهات مفتوحة: {m.openAlertsCount}
+                        </p>
+                      </div>
+
+                      {analysisError && (
+                        <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs font-semibold text-[#B91C1C]">
+                          {analysisError}
+                        </div>
+                      )}
+                      {analysisSuccessNotice && (
+                        <div className="p-3 rounded-lg bg-[#ECFDF5] border border-[#A7F3D0] text-xs font-semibold text-[#0D6E52]">
+                          {analysisSuccessNotice}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-center">
+                        <div className="p-2.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg">
+                          <p className="text-[11px] text-[#64748B]">الحضور</p>
+                          <p className="font-mono text-sm font-bold text-[#0D6E52] tabular-nums">
+                            {m.attendancePercent !== null ? `${m.attendancePercent}%` : '—'}
+                          </p>
+                          <p className="text-[10px] text-[#64748B] tabular-nums">
+                            {m.attendedCount}/{m.totalSessions} حصة
+                          </p>
+                        </div>
+                        <div className="p-2.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg">
+                          <p className="text-[11px] text-[#64748B]">متوسط الامتحانات</p>
+                          <p className="font-mono text-sm font-bold text-[#8A641E] tabular-nums">
+                            {m.examAvgPercent !== null ? `${m.examAvgPercent}%` : '—'}
+                          </p>
+                          <p className="text-[10px] text-[#64748B]">الاتجاه: {m.examTrend}</p>
+                        </div>
+                        <div className="p-2.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg">
+                          <p className="text-[11px] text-[#64748B]">الواجب</p>
+                          <p className="font-mono text-sm font-bold text-[#0F1E2E] tabular-nums">
+                            {m.homeworkPercent !== null ? `${m.homeworkPercent}%` : '—'}
+                          </p>
+                          <p className="text-[10px] text-[#64748B]">تنبيهات مفتوحة: {m.openAlertsCount}</p>
+                        </div>
+                        <div className="p-2.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg">
+                          <p className="text-[11px] text-[#64748B]">آخر تسميع</p>
+                          <p className="text-xs font-bold text-[#0F1E2E] mt-0.5">{m.recitationStatus}</p>
+                        </div>
+                        <div className="p-2.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg">
+                          <p className="text-[11px] text-[#64748B]">آخر نشاط</p>
+                          <p className="text-xs font-bold text-[#0F1E2E] mt-0.5">{m.activityStatus}</p>
+                        </div>
+                        <div className="p-2.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg">
+                          <p className="text-[11px] text-[#64748B]">المصاريف</p>
+                          <p className="text-xs font-bold text-[#0F1E2E] mt-0.5">{m.tuitionStatus}</p>
+                          <p className="text-[10px] font-mono text-[#64748B] tabular-nums">
+                            {m.tuitionAmountPaid}/{m.tuitionAmountDue} ج.م
+                          </p>
+                        </div>
+                      </div>
+
+                      {selectedStudentEval.recentExamGrades.length > 0 && (
+                        <div className="p-3 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl space-y-1.5">
+                          <p className="text-xs font-bold text-[#0F1E2E]">
+                            آخر 3 درجات امتحانات ({m.examTrend}):
+                          </p>
+                          {selectedStudentEval.recentExamGrades.map((ex, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-center justify-between text-xs bg-white px-2.5 py-1.5 rounded-lg border border-[#E5E0D5]"
+                            >
+                              <span className="truncate font-semibold text-[#0F1E2E]">
+                                {ex.title} <span className="text-[10px] font-mono text-[#64748B]">({ex.dateLabel})</span>
+                              </span>
+                              <span className="font-mono font-bold text-[#0B3B32] shrink-0">
+                                {ex.score}/{ex.maxScore} ({ex.percent}%)
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {selectedStudentEval.notesUsed.length > 0 && (
+                        <div className="p-3 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl space-y-1">
+                          <p className="text-xs font-bold text-[#0F1E2E]">آخر 3 ملاحظات مكتوبة:</p>
+                          {selectedStudentEval.notesUsed.map((note, idx) => (
+                            <p key={idx} className="text-[11px] text-[#4A5568]">
+                              • {note}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+
+                      {latestAnalysis ? (
+                        <div className="p-4 bg-[#FAF5EB] border border-[#9E7221]/45 rounded-xl space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-[#8A641E]">
+                              أحدث تحليل محفوظ ({latestAnalysis.date})
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
+                                getRiskStatusStyle(latestAnalysis.status).badgeClass
+                              }`}
+                            >
+                              {latestAnalysis.status}
+                            </span>
+                          </div>
+                          <p className="text-xs font-bold text-[#0F1E2E] bg-white p-2.5 rounded-lg border border-[#E5E0D5]">
+                            {latestAnalysis.statusOneLine}
+                          </p>
+                          <div className="grid grid-cols-1 gap-2 text-xs">
+                            <div className="p-2.5 bg-[#ECFDF5] border border-[#A7F3D0] rounded-lg">
+                              <span className="font-bold text-[#0D6E52] block mb-0.5">أقوى نقطة:</span>
+                              <span className="text-[#0F1E2E]">{latestAnalysis.strongestPoint}</span>
+                            </div>
+                            <div className="p-2.5 bg-[#FEF2F2] border border-[#FECACA] rounded-lg">
+                              <span className="font-bold text-[#B91C1C] block mb-0.5">أضعف نقطة:</span>
+                              <span className="text-[#0F1E2E]">{latestAnalysis.weakestPoint}</span>
+                            </div>
+                          </div>
+                          <div className="space-y-1.5">
+                            <p className="text-xs font-bold text-[#0F1E2E]">3 خطوات محددة للتعامل:</p>
+                            {latestAnalysis.actionSteps.map((step, i) => (
+                              <div
+                                key={i}
+                                className="p-2 bg-white border border-[#E5E0D5] rounded-lg text-xs text-[#334155]"
+                              >
+                                <strong className="text-[#0B3B32] ml-1">{i + 1}.</strong>
+                                {step}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="p-4 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl text-center space-y-2">
+                          <p className="text-xs text-[#64748B]">
+                            لا يوجد تحليل محفوظ لهذا الطالب بعد. اضغط «إعادة تحليل» لتوليد أول تحليل وتخزينه لمتابعة التطور.
+                          </p>
+                        </div>
+                      )}
+
+                      {selectedStudentAnalyses.length > 1 && (
+                        <div className="pt-2 border-t border-[#E5E0D5] space-y-2">
+                          <p className="text-xs font-bold text-[#4A5568]">
+                            سجل تطور التحليلات السابقة ({selectedStudentAnalyses.length})
+                          </p>
+                          <div className="space-y-2 max-h-56 overflow-y-auto pl-1">
+                            {selectedStudentAnalyses.slice(1).map((hist) => {
+                              const hs = getRiskStatusStyle(hist.status);
+                              return (
+                                <div
+                                  key={hist.id}
+                                  className="p-3 bg-[#FAF8F5] border border-[#E5E0D5] rounded-lg space-y-1 text-xs"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-mono font-bold text-[#64748B]">{hist.date}</span>
+                                    <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${hs.badgeClass}`}>
+                                      {hist.status}
+                                    </span>
+                                  </div>
+                                  <p className="font-semibold text-[#0F1E2E]">{hist.statusOneLine}</p>
+                                  <p className="text-[11px] text-[#4A5568]">
+                                    حضور: {hist.metrics?.attendancePercent ?? '—'}% · امتحانات: {hist.metrics?.examAvgPercent ?? '—'}%
+                                  </p>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+
+            {dossierTab === 'profile' && (
+            <>
 
             {honorSavedNotice && (
               <div className="p-3 rounded-lg bg-[#ECFDF5] border border-[#10B981]/30 flex flex-wrap items-center justify-between gap-2 text-xs text-[#065F46]">
@@ -3625,6 +3990,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 </div>
               )}
             </div>
+            </>
+            )}
           </div>
         )}
           </div>

@@ -1,7 +1,19 @@
 import React, { useState } from 'react';
-import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Edit3, Lock, Plus, ShieldCheck, Trash2, UserCheck, UserX, X } from 'lucide-react';
-import { ADMIN_EMAIL, db, handleFirestoreError, OperationType } from '../../firebase';
+import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import {
+  Edit3,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  UserCheck,
+  UserX,
+  X,
+} from 'lucide-react';
+import { auth, db, handleFirestoreError, OperationType } from '../../firebase';
 import {
   emailToTeacherDocId,
   FIELD_LIMITS,
@@ -14,6 +26,7 @@ import { recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
 interface AuthorizedTeachersManagerProps {
   teachers: AuthorizedTeacher[];
   teacherProfiles: TeacherProfile[];
+  passwordConfiguredIds?: Set<string>;
   ownerUid: string;
   currentTopAdminEmail: string;
   onTopAdminTransferred?: (newEmail: string) => void;
@@ -23,6 +36,7 @@ interface AuthorizedTeachersManagerProps {
 export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps> = ({
   teachers,
   teacherProfiles,
+  passwordConfiguredIds = new Set<string>(),
   ownerUid,
   currentTopAdminEmail,
   onTopAdminTransferred,
@@ -36,6 +50,9 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
   const [accessRole, setAccessRole] = useState<AccessRole>('teacher');
   const [teacherProfileId, setTeacherProfileId] = useState('');
   const [isActive, setIsActive] = useState(true);
+  const [teacherPassword, setTeacherPassword] = useState('');
+  const [showTeacherPassword, setShowTeacherPassword] = useState(false);
+  const [skipTeacherPassword, setSkipTeacherPassword] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -47,6 +64,67 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
   const [transferSuccess, setTransferSuccess] = useState<string | null>(null);
   const [transferring, setTransferring] = useState(false);
 
+  // Optional Top Admin Extra Password state
+  const [showTopPasswordBox, setShowTopPasswordBox] = useState(false);
+  const [topPasswordInput, setTopPasswordInput] = useState('');
+  const [showTopPasswordText, setShowTopPasswordText] = useState(false);
+  const [savingTopPassword, setSavingTopPassword] = useState(false);
+  const [topPasswordMsg, setTopPasswordMsg] = useState<string | null>(null);
+  const [topPasswordErr, setTopPasswordErr] = useState<string | null>(null);
+
+  const topAdminDocId = emailToTeacherDocId(currentTopAdminEmail);
+  const topAdminHasPassword = passwordConfiguredIds.has(topAdminDocId);
+
+  const hashPasswordOnServer = async (rawPassword: string) => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('يرجى تسجيل الدخول بحساب الإدارة العليا أولاً.');
+    }
+    const idToken = await currentUser.getIdToken();
+    const resp = await fetch('/api/teachers/hash-password', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ password: rawPassword }),
+    });
+    const payload = (await resp.json().catch(() => ({}))) as {
+      salt?: string;
+      passwordHash?: string;
+      error?: string;
+    };
+    if (!resp.ok || !payload.salt || !payload.passwordHash) {
+      throw new Error(payload.error || 'تعذر تشفير كلمة المرور على الخادم.');
+    }
+    return { salt: payload.salt, passwordHash: payload.passwordHash };
+  };
+
+  const upsertPasscodeDoc = async (docId: string, normalizedTargetEmail: string, rawPassword: string) => {
+    const { salt, passwordHash } = await hashPasswordOnServer(rawPassword);
+    const ref = doc(db, 'teacher_passcodes', docId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        salt,
+        passwordHash,
+        isEnabled: true,
+        updatedBy: ownerUid,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        email: normalizedTargetEmail,
+        salt,
+        passwordHash,
+        isEnabled: true,
+        updatedBy: ownerUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  };
+
   const openNew = () => {
     setEditingDocId(null);
     setEmail('');
@@ -55,6 +133,9 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
     setAccessRole('teacher');
     setTeacherProfileId(teacherProfiles[0]?.id || '');
     setIsActive(true);
+    setTeacherPassword('');
+    setShowTeacherPassword(false);
+    setSkipTeacherPassword(false);
     setFormError(null);
     setShowForm(true);
   };
@@ -69,6 +150,9 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
     setAccessRole(inferredRole);
     setTeacherProfileId(teacher.teacherProfileId || '');
     setIsActive(teacher.isActive);
+    setTeacherPassword('');
+    setShowTeacherPassword(false);
+    setSkipTeacherPassword(!passwordConfiguredIds.has(teacher.id));
     setFormError(null);
     setShowForm(true);
   };
@@ -86,13 +170,6 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
       setFormError('البريد الإلكتروني أطول من الحد المسموح.');
       return;
     }
-    if (
-      normalizedEmail === ADMIN_EMAIL.toLowerCase() &&
-      normalizedEmail === currentTopAdminEmail.toLowerCase()
-    ) {
-      setFormError('هذا هو حساب الإدارة العليا الحالي ومفعل بشكل دائم ولا يحتاج للإضافة.');
-      return;
-    }
     if (normalizedEmail === currentTopAdminEmail.toLowerCase()) {
       setFormError('هذا هو بريد الإدارة العليا الحالي ولا يحتاج لإضافته في قائمة المعلمين.');
       return;
@@ -103,6 +180,16 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
     }
     if (accessRole === 'teacher' && !teacherProfileId) {
       setFormError('يجب ربط معلم المادة بملف معلم محدد لضمان عزله داخل مادته فقط.');
+      return;
+    }
+
+    const trimmedPassword = teacherPassword.trim();
+    if (!editingDocId && !skipTeacherPassword && trimmedPassword.length < 6) {
+      setFormError('يرجى تحديد كلمة مرور أمان لا تقل عن 6 أحرف، أو اختر الدخول بجوجل فقط.');
+      return;
+    }
+    if (trimmedPassword.length > 0 && trimmedPassword.length < 6) {
+      setFormError('كلمة مرور الأمان يجب أن تكون 6 أحرف أو أرقام على الأقل.');
       return;
     }
 
@@ -143,6 +230,12 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
         });
       }
 
+      if (trimmedPassword.length >= 6) {
+        await upsertPasscodeDoc(docId, normalizedEmail, trimmedPassword);
+      } else if (editingDocId && skipTeacherPassword && passwordConfiguredIds.has(editingDocId)) {
+        await deleteDoc(doc(db, 'teacher_passcodes', editingDocId));
+      }
+
       await recordAuditLog(auditActor, {
         action: 'permission_update',
         targetType: 'authorized_teacher',
@@ -153,15 +246,57 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
           accessRole === 'center_admin'
             ? 'مشرف عام للسنتر'
             : `معلم مادة (${selectedProfile?.subject || ''})`
-        } للبريد ${normalizedEmail}`,
+        } للبريد ${normalizedEmail}${trimmedPassword ? ' مع كلمة مرور أمان' : ''}`,
       });
 
       setShowForm(false);
       setEditingDocId(null);
+      setTeacherPassword('');
     } catch (err) {
-      handleFirestoreError(err, editingDocId ? OperationType.UPDATE : OperationType.CREATE, path);
+      if (err instanceof Error && !err.message.includes('Firebase')) {
+        setFormError(err.message);
+      } else {
+        handleFirestoreError(err, editingDocId ? OperationType.UPDATE : OperationType.CREATE, path);
+      }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveTopAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTopPasswordErr(null);
+    setTopPasswordMsg(null);
+    const trimmed = topPasswordInput.trim();
+    if (trimmed.length < 6) {
+      setTopPasswordErr('كلمة المرور يجب أن تكون 6 أحرف أو أرقام على الأقل.');
+      return;
+    }
+    setSavingTopPassword(true);
+    try {
+      await upsertPasscodeDoc(topAdminDocId, currentTopAdminEmail.toLowerCase(), trimmed);
+      setTopPasswordMsg('تم حفظ كلمة مرور الأمان الإضافية لحساب الإدارة العليا.');
+      setTopPasswordInput('');
+      setShowTopPasswordBox(false);
+    } catch (err) {
+      setTopPasswordErr(err instanceof Error ? err.message : 'تعذر حفظ كلمة المرور.');
+    } finally {
+      setSavingTopPassword(false);
+    }
+  };
+
+  const handleRemoveTopAdminPassword = async () => {
+    setTopPasswordErr(null);
+    setTopPasswordMsg(null);
+    setSavingTopPassword(true);
+    try {
+      await deleteDoc(doc(db, 'teacher_passcodes', topAdminDocId));
+      setTopPasswordMsg('تم إلغاء كلمة المرور الإضافية لحساب الإدارة العليا (دخول بجوجل فقط).');
+      setShowTopPasswordBox(false);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `teacher_passcodes/${topAdminDocId}`);
+    } finally {
+      setSavingTopPassword(false);
     }
   };
 
@@ -189,6 +324,9 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
     const path = `authorized_teachers/${teacher.id}`;
     try {
       await deleteDoc(doc(db, 'authorized_teachers', teacher.id));
+      if (passwordConfiguredIds.has(teacher.id)) {
+        await deleteDoc(doc(db, 'teacher_passcodes', teacher.id)).catch(() => {});
+      }
       await recordAuditLog(auditActor, {
         action: 'permission_update',
         targetType: 'authorized_teacher',
@@ -268,7 +406,7 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
             الإدارة العليا وصلاحيات المعلمين
           </h2>
           <p className="text-sm text-[#4A5568]">
-            تقتصر الإدارة العليا على حساب واحد فقط يتحكم بالمنصة وإضافة المعلمين، بينما يدخل كل معلم بمادته فقط عبر Gmail وكلمة مروره.
+            تقتصر الإدارة العليا على حساب واحد فقط يتحكم بالمنصة وإضافة المعلمين، بينما يدخل كل معلم بمادته فقط تلقائياً عبر حساب Google المربوط بملفه.
           </p>
         </div>
         <button
@@ -300,7 +438,7 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0D6E52]">
               <Lock className="w-3.5 h-3.5" />
               <span>إدارة عليا وحيدة</span>
@@ -308,7 +446,20 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
             <button
               type="button"
               onClick={() => {
+                setShowTopPasswordBox((prev) => !prev);
+                setShowTopTransfer(false);
+                setTopPasswordErr(null);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] text-xs font-semibold text-[#0F1E2E] rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-[#0B3B32]" />
+              <span>{topAdminHasPassword ? 'تعديل كلمة مرور الأمان' : 'إضافة كلمة مرور أمان'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setShowTopTransfer((prev) => !prev);
+                setShowTopPasswordBox(false);
                 setTransferError(null);
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#FAF5EB] border border-[#9E7221]/50 text-xs font-semibold text-[#0F1E2E] rounded-lg hover:bg-[#F3E9D4] cursor-pointer"
@@ -319,10 +470,68 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
           </div>
         </div>
 
-        {transferSuccess && (
+        {(transferSuccess || topPasswordMsg) && (
           <div className="p-3 rounded-lg bg-[#ECFDF5] border border-[#10B981]/30 text-xs text-[#065F46]">
-            {transferSuccess}
+            {topPasswordMsg || transferSuccess}
           </div>
+        )}
+
+        {showTopPasswordBox && (
+          <form
+            onSubmit={handleSaveTopAdminPassword}
+            className="pt-4 border-t border-[#E5E0D5] space-y-3"
+          >
+            <p className="text-xs text-[#4A5568] leading-relaxed">
+              اختياري لزيادة الأمان: عند تعيين كلمة مرور هنا، سيُطلب إدخالها بعد تسجيل الدخول بحساب Google للإدارة العليا.
+            </p>
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="flex-1 min-w-[220px]">
+                <label className="block text-xs font-semibold text-[#334155] mb-1">
+                  كلمة مرور الأمان (6 أحرف فأكثر)
+                </label>
+                <div className="relative">
+                  <input
+                    type={showTopPasswordText ? 'text' : 'password'}
+                    maxLength={128}
+                    value={topPasswordInput}
+                    onChange={(e) => setTopPasswordInput(e.target.value)}
+                    placeholder={topAdminHasPassword ? 'أدخل كلمة مرور جديدة...' : 'اكتب كلمة المرور...'}
+                    dir="ltr"
+                    className="w-full pl-10 pr-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono text-left"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTopPasswordText((v) => !v)}
+                    className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#64748B] cursor-pointer"
+                  >
+                    {showTopPasswordText ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={savingTopPassword}
+                className="px-4 py-2 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] disabled:opacity-50 cursor-pointer"
+              >
+                {savingTopPassword ? 'جاري الحفظ...' : 'حفظ كلمة المرور'}
+              </button>
+              {topAdminHasPassword && (
+                <button
+                  type="button"
+                  disabled={savingTopPassword}
+                  onClick={() => void handleRemoveTopAdminPassword()}
+                  className="px-4 py-2 border border-[#FECACA] text-[#B91C1C] text-xs font-semibold rounded-lg hover:bg-[#FEF2F2] cursor-pointer"
+                >
+                  إلغاء كلمة المرور
+                </button>
+              )}
+            </div>
+            {topPasswordErr && (
+              <div className="p-2.5 rounded-lg bg-[#FEF2F2] text-xs text-[#B91C1C]">
+                {topPasswordErr}
+              </div>
+            )}
+          </form>
         )}
 
         {showTopTransfer && (
@@ -462,7 +671,7 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
                 }}
                 className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-semibold"
               >
-                <option value="teacher">معلم مادة (مادته فقط + باسورد)</option>
+                <option value="teacher">معلم مادة (مادته فقط ومعزول تلقائياً)</option>
                 <option value="center_admin">مشرف عام للسنتر (إدارة كاملة)</option>
               </select>
             </div>
@@ -515,6 +724,63 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
             </div>
           </div>
 
+          {/* Extra Security Password Section */}
+          <div className="p-4 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#0F1E2E]">
+                <KeyRound className="w-4 h-4 text-[#0B3B32]" />
+                <span>كلمة مرور الأمان الإضافية (باسوورد بعد الدخول بجوجل)</span>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-[#4A5568] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={skipTeacherPassword}
+                  onChange={(e) => {
+                    setSkipTeacherPassword(e.target.checked);
+                    if (e.target.checked) setTeacherPassword('');
+                  }}
+                  className="accent-[#0B3B32] w-4 h-4"
+                />
+                <span>
+                  {editingDocId && passwordConfiguredIds.has(editingDocId)
+                    ? 'إلغاء كلمة المرور الإضافية لهذا المعلم'
+                    : 'دخول بجوجل فقط بدون كلمة مرور إضافية'}
+                </span>
+              </label>
+            </div>
+
+            {!skipTeacherPassword && (
+              <div className="max-w-md space-y-1">
+                <div className="relative">
+                  <input
+                    type={showTeacherPassword ? 'text' : 'password'}
+                    required={!editingDocId && !skipTeacherPassword}
+                    maxLength={128}
+                    value={teacherPassword}
+                    onChange={(e) => setTeacherPassword(e.target.value)}
+                    placeholder={
+                      editingDocId && passwordConfiguredIds.has(editingDocId)
+                        ? 'اتركه فارغاً للإبقاء على الكلمة الحالية، أو اكتب كلمة جديدة...'
+                        : 'اكتب كلمة مرور من 6 أحرف أو أرقام على الأقل...'
+                    }
+                    dir="ltr"
+                    className="w-full pl-10 pr-3.5 py-2 bg-white border border-[#D8D1C4] rounded-lg text-sm font-mono text-left"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTeacherPassword((v) => !v)}
+                    className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+                  >
+                    {showTeacherPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#64748B]">
+                  يُشفر الباسوورد على الخادم ولن يظهر لأي شخص. يُطلب من المعلم إدخاله فور تأكيد حساب Google الخاص به.
+                </p>
+              </div>
+            )}
+          </div>
+
           <label className="flex items-center gap-2 text-xs text-[#0F1E2E] cursor-pointer">
             <input
               type="checkbox"
@@ -522,7 +788,7 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
               onChange={(e) => setIsActive(e.target.checked)}
               className="accent-[#9E7221] w-4 h-4"
             />
-            <span>تفعيل الصلاحية فوراً (يستطيع تسجيل الدخول عبر Gmail ثم كلمة مرور صفحته)</span>
+            <span>تفعيل الصلاحية فوراً (يستطيع تسجيل الدخول بحساب Google المعتمد للوصول لصفحته)</span>
           </label>
 
           {formError && (
@@ -568,6 +834,7 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
                   <th className="py-3 px-4">الاسم</th>
                   <th className="py-3 px-4">البريد الإلكتروني</th>
                   <th className="py-3 px-4">الدور ونطاق العزل</th>
+                  <th className="py-3 px-4">الأمان الإضافي</th>
                   <th className="py-3 px-4">حالة الدخول</th>
                   <th className="py-3 px-4">إجراءات</th>
                 </tr>
@@ -576,6 +843,7 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
                 {teachers.map((t) => {
                   const role: AccessRole =
                     t.accessRole || (!t.teacherProfileId ? 'center_admin' : 'teacher');
+                  const hasPass = passwordConfiguredIds.has(t.id);
                   return (
                     <tr key={t.id} className="hover:bg-[#FAF8F5]">
                       <td className="py-3.5 px-4">
@@ -594,6 +862,16 @@ export const AuthorizedTeachersManager: React.FC<AuthorizedTeachersManagerProps>
                           </span>
                         ) : (
                           <span className="text-[#B91C1C]">معلم غير مربوط بملف بعد</span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-xs font-semibold">
+                        {hasPass ? (
+                          <span className="inline-flex items-center gap-1 text-[#0B3B32]">
+                            <KeyRound className="w-3.5 h-3.5 text-[#8A641E]" />
+                            <span>محمي بكلمة مرور</span>
+                          </span>
+                        ) : (
+                          <span className="text-[#64748B]">Google فقط</span>
                         )}
                       </td>
                       <td className="py-3.5 px-4 text-xs font-semibold">

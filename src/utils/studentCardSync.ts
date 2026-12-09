@@ -102,8 +102,8 @@ export async function syncStudentsProgressToCards(params: {
         return true;
       })
       .sort((a, b) => {
-        const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
-        const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
+        const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : Date.now();
+        const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : Date.now();
         return tb - ta;
       });
 
@@ -170,8 +170,8 @@ export async function syncStudentsProgressToCards(params: {
           if (snap.exists()) {
             await updateDoc(ref, patch);
           }
-        } catch {
-          // Non-blocking sync
+        } catch (err) {
+          console.warn('Enrollment card sync skipped:', cardId, err);
         }
       })()
     );
