@@ -1,9 +1,7 @@
-{
-  "apiKey": "AIzaSyBV0OYChFxn1v9TDqNceFuNCdJ8F18CM",
-  "authDomain": "newacademy-bf4a6.firebaseapp.com",
-  "projectId": "newacademy-bf4a6",
-  "storageBucket": "newacademy-bf4a6.firebasestorage.app",
-  "messagingSenderId": "997525283257",
-  "appId": "1:997525283257:web:328d2be9d667ae627d8668",
-  "measurementId": "G-QW6X0BKTPX"
-}
+apiKey: "AIzaSyBYvU0YChFxn1v9tDqiDceFuNCdj8fI8CM",
+  authDomain: "newacademy-bf4a6.firebaseapp.com",
+  projectId: "newacademy-bf4a6",
+  storageBucket: "newacademy-bf4a6.firebasestorage.app",
+  messagingSenderId: "997525283257",
+  appId: "1:997525283257:web:3383d2be9db67aed27d668",
+  measurementId: "G-QW6X0BKTPX"
