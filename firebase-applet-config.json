@@ -1,12 +1,9 @@
 {
-  "projectId": "lofty-wall-87cdj",
-  "appId": "1:1007047479984:web:b4a5cf99f637b441ad2175",
-  "apiKey": "AIzaSyDrH4FB1mzQLjyY-brehjWQzNhmXQmdsns",
-  "authDomain": "lofty-wall-87cdj.firebaseapp.com",
-  "firestoreDatabaseId": "(default)",
-  "storageBucket": "lofty-wall-87cdj.firebasestorage.app",
-  "messagingSenderId": "1007047479984",
-  "measurementId": "",
-  "oauthClientId": "",
-  "recaptchaSiteKey": ""
+  "apiKey": "AIzaSyBV0OYChFxn1v9TDqNceFuNCdJ8F18CM",
+  "authDomain": "newacademy-bf4a6.firebaseapp.com",
+  "projectId": "newacademy-bf4a6",
+  "storageBucket": "newacademy-bf4a6.firebasestorage.app",
+  "messagingSenderId": "997525283257",
+  "appId": "1:997525283257:web:328d2be9d667ae627d8668",
+  "measurementId": "G-QW6X0BKTPX"
 }
