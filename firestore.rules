@@ -102,6 +102,14 @@ service cloud.firestore {
       return isCenterAdmin() || (isScopedTeacherAccount() && matchesCallerTeacher(data));
     }
 
+    function matchesCallerTeacherSnake(data) {
+      return ('teacher_id' in data) && data.teacher_id == callerTeacherId();
+    }
+
+    function canAccessTeacherDataSnake(data) {
+      return isCenterAdmin() || (isScopedTeacherAccount() && matchesCallerTeacherSnake(data));
+    }
+
     function isValidOptionalString(data, field, maxLen) {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
     }
@@ -883,6 +891,265 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidNormalizedSession(data, sessionId) {
+      return data.keys().hasAll([
+        'id', 'group_id', 'teacher_id', 'date', 'status', 'owner_id', 'created_at', 'updated_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'group_id', 'teacher_id', 'date', 'status',
+        'title', 'group_name', 'grade_level', 'owner_id', 'created_at', 'updated_at'
+      ])
+      && isValidId(data.id) && data.id == sessionId
+      && data.group_id is string && data.group_id.size() <= 128
+      && data.teacher_id is string && data.teacher_id.size() <= 128
+      && data.date is string && data.date.size() >= 1 && data.date.size() <= 40
+      && data.status in ['مفتوحة', 'مكتملة', 'ملغاة', 'scheduled', 'completed', 'cancelled']
+      && isValidOptionalString(data, 'title', 160)
+      && isValidOptionalString(data, 'group_name', 100)
+      && isValidOptionalString(data, 'grade_level', 80)
+      && data.owner_id is string
+      && data.created_at is timestamp
+      && data.updated_at is timestamp;
+    }
+
+    function isValidNormalizedAttendance(data, attendanceId) {
+      return data.keys().hasAll([
+        'id', 'session_id', 'student_id', 'status', 'teacher_id', 'owner_id', 'created_at', 'updated_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'session_id', 'student_id', 'status', 'teacher_id',
+        'group_id', 'date', 'student_name', 'owner_id', 'created_at', 'updated_at'
+      ])
+      && isValidId(data.id) && data.id == attendanceId
+      && isValidId(data.session_id)
+      && isValidId(data.student_id)
+      && data.status in ['حاضر', 'غايب', 'متأخر']
+      && data.teacher_id is string && data.teacher_id.size() <= 128
+      && isValidOptionalString(data, 'group_id', 128)
+      && isValidOptionalString(data, 'date', 40)
+      && isValidOptionalString(data, 'student_name', 120)
+      && data.owner_id is string
+      && data.created_at is timestamp
+      && data.updated_at is timestamp;
+    }
+
+    function isValidAbsenceAlert(data, alertId) {
+      return data.keys().hasAll([
+        'id', 'student_id', 'group_id', 'type', 'absence_count', 'dates',
+        'message', 'status', 'teacher_id', 'owner_id', 'created_at', 'updated_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'student_id', 'group_id', 'type', 'absence_count', 'dates',
+        'message', 'status', 'teacher_id', 'student_name', 'group_name',
+        'teacher_name', 'period_start', 'period_end', 'ai_status',
+        'owner_id', 'created_at', 'updated_at'
+      ])
+      && isValidId(data.id) && data.id == alertId
+      && isValidId(data.student_id)
+      && data.group_id is string && data.group_id.size() <= 128
+      && data.type in ['absence', 'غياب']
+      && data.absence_count is number && data.absence_count >= 1 && data.absence_count <= 500
+      && data.dates is list && data.dates.size() >= 1 && data.dates.size() <= 60
+      && data.dates[0] is string && data.dates[0].size() <= 40
+      && data.message is string && data.message.size() <= 1500
+      && data.status in ['جديد', 'تم التواصل', 'مقفول']
+      && data.teacher_id is string && data.teacher_id.size() <= 128
+      && isValidOptionalString(data, 'student_name', 120)
+      && isValidOptionalString(data, 'group_name', 100)
+      && isValidOptionalString(data, 'teacher_name', 120)
+      && isValidOptionalString(data, 'period_start', 40)
+      && isValidOptionalString(data, 'period_end', 40)
+      && isValidOptionalString(data, 'ai_status', 40)
+      && data.owner_id is string
+      && data.created_at is timestamp
+      && data.updated_at is timestamp;
+    }
+
+    function isValidCenterRule(data, ruleId) {
+      return data.keys().hasAll([
+        'id', 'name', 'metric', 'operator', 'threshold', 'period',
+        'severity', 'is_active', 'owner_id', 'created_at', 'updated_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'name', 'metric', 'operator', 'threshold', 'period',
+        'severity', 'is_active', 'owner_id', 'created_at', 'updated_at'
+      ])
+      && isValidId(data.id) && data.id == ruleId
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+      && data.metric in [
+        'attendance_rate', 'absence_count', 'monthly_revenue',
+        'new_students', 'dropped_students', 'teacher_avg_sessions'
+      ]
+      && data.operator in ['gt', 'lt', 'drop_pct']
+      && data.threshold is number && data.threshold >= -1000000 && data.threshold <= 10000000
+      && data.period in ['week', 'month']
+      && data.severity in ['normal', 'important']
+      && data.is_active is bool
+      && data.owner_id is string && data.owner_id.size() >= 1 && data.owner_id.size() <= 128
+      && data.created_at is timestamp
+      && data.updated_at is timestamp;
+    }
+
+    function isValidMonthlyMetricsMap(m) {
+      return m is map
+        && m.keys().hasAll([
+          'attendanceRate', 'absenceCount', 'monthlyRevenue',
+          'newStudentsCount', 'droppedStudentsCount', 'teacherAvgSessions'
+        ])
+        && m.keys().hasOnly([
+          'attendanceRate', 'absenceCount', 'monthlyRevenue',
+          'newStudentsCount', 'droppedStudentsCount', 'teacherAvgSessions',
+          'totalSessionsCount', 'activeTeachersCount',
+          'attendanceRecordsCount', 'revenueRecordsCount'
+        ])
+        && m.attendanceRate is number && m.attendanceRate >= 0 && m.attendanceRate <= 100
+        && m.absenceCount is number && m.absenceCount >= 0 && m.absenceCount <= 100000
+        && m.monthlyRevenue is number && m.monthlyRevenue >= 0 && m.monthlyRevenue <= 100000000
+        && m.newStudentsCount is number && m.newStudentsCount >= 0 && m.newStudentsCount <= 100000
+        && m.droppedStudentsCount is number && m.droppedStudentsCount >= 0 && m.droppedStudentsCount <= 100000
+        && m.teacherAvgSessions is number && m.teacherAvgSessions >= 0 && m.teacherAvgSessions <= 10000;
+    }
+
+    function isValidMonthlyRecommendation(rec) {
+      return rec is map
+        && rec.keys().hasAll(['rank', 'title', 'action', 'estimatedCost', 'expectedImpact', 'supportingMetric'])
+        && rec.keys().hasOnly(['rank', 'title', 'action', 'estimatedCost', 'expectedImpact', 'supportingMetric'])
+        && rec.rank is number && rec.rank >= 1 && rec.rank <= 3
+        && rec.title is string && rec.title.size() >= 1 && rec.title.size() <= 200
+        && rec.action is string && rec.action.size() >= 1 && rec.action.size() <= 600
+        && rec.estimatedCost is string && rec.estimatedCost.size() >= 1 && rec.estimatedCost.size() <= 240
+        && rec.expectedImpact is string && rec.expectedImpact.size() >= 1 && rec.expectedImpact.size() <= 300
+        && rec.supportingMetric is string && rec.supportingMetric.size() >= 1 && rec.supportingMetric.size() <= 240;
+    }
+
+    function isValidMonthlyCenterAnalysis(data, analysisId) {
+      return data.keys().hasAll([
+        'id', 'month_key', 'prev_month_key', 'analysis_date',
+        'current_metrics', 'previous_metrics', 'teacher_breakdown', 'rules_snapshot',
+        'changes_summary', 'probable_cause', 'confidence_level', 'insufficient_data',
+        'recommendations', 'next_month_metric', 'owner_id', 'created_at', 'updated_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'month_key', 'prev_month_key', 'analysis_date',
+        'current_metrics', 'previous_metrics', 'teacher_breakdown', 'rules_snapshot',
+        'changes_summary', 'probable_cause', 'confidence_level', 'insufficient_data',
+        'recommendations', 'next_month_metric', 'ai_status',
+        'owner_id', 'created_at', 'updated_at'
+      ])
+      && isValidId(data.id) && data.id == analysisId
+      && data.month_key is string && data.month_key.size() >= 4 && data.month_key.size() <= 20
+      && data.prev_month_key is string && data.prev_month_key.size() >= 4 && data.prev_month_key.size() <= 20
+      && data.analysis_date is string && data.analysis_date.size() >= 1 && data.analysis_date.size() <= 40
+      && isValidMonthlyMetricsMap(data.current_metrics)
+      && isValidMonthlyMetricsMap(data.previous_metrics)
+      && data.teacher_breakdown is list && data.teacher_breakdown.size() <= 40
+      && (data.teacher_breakdown.size() == 0 || (
+        data.teacher_breakdown[0] is map
+        && data.teacher_breakdown[0].keys().hasOnly(['teacherId', 'teacherName', 'subject', 'sessionsCount'])
+      ))
+      && data.rules_snapshot is list && data.rules_snapshot.size() <= 50
+      && (data.rules_snapshot.size() == 0 || (
+        data.rules_snapshot[0] is map
+        && data.rules_snapshot[0].keys().hasOnly([
+          'ruleId', 'name', 'metric', 'operator', 'threshold', 'period',
+          'severity', 'currentValue', 'previousValue', 'triggered'
+        ])
+      ))
+      && data.changes_summary is string && data.changes_summary.size() >= 1 && data.changes_summary.size() <= 2500
+      && data.probable_cause is string && data.probable_cause.size() >= 1 && data.probable_cause.size() <= 2000
+      && data.confidence_level in ['عالي', 'متوسط', 'ضعيف']
+      && data.insufficient_data is bool
+      && data.recommendations is list && data.recommendations.size() == 3
+      && isValidMonthlyRecommendation(data.recommendations[0])
+      && isValidMonthlyRecommendation(data.recommendations[1])
+      && isValidMonthlyRecommendation(data.recommendations[2])
+      && data.next_month_metric is map
+      && data.next_month_metric.keys().hasAll(['metricKey', 'metricLabel', 'targetValue', 'rationale'])
+      && data.next_month_metric.keys().hasOnly(['metricKey', 'metricLabel', 'targetValue', 'rationale'])
+      && data.next_month_metric.metricKey is string && data.next_month_metric.metricKey.size() <= 60
+      && data.next_month_metric.metricLabel is string && data.next_month_metric.metricLabel.size() <= 140
+      && data.next_month_metric.targetValue is string && data.next_month_metric.targetValue.size() <= 140
+      && data.next_month_metric.rationale is string && data.next_month_metric.rationale.size() <= 500
+      && isValidOptionalString(data, 'ai_status', 40)
+      && data.owner_id is string && data.owner_id.size() >= 1 && data.owner_id.size() <= 128
+      && data.created_at is timestamp
+      && data.updated_at is timestamp;
+    }
+
+    function isValidPulseMetricsMap(m) {
+      return m is map
+        && m.keys().hasAll([
+          'attendancePercent', 'attendedCount', 'totalSessions',
+          'homeworkPercent', 'examAvgPercent', 'newRegistrationsCount',
+          'droppedLinksCount', 'tuitionAmountDue', 'tuitionAmountPaid',
+          'collectionPercent'
+        ])
+        && m.keys().hasOnly([
+          'attendancePercent', 'attendedCount', 'totalSessions',
+          'homeworkPercent', 'examAvgPercent', 'newRegistrationsCount',
+          'droppedLinksCount', 'tuitionAmountDue', 'tuitionAmountPaid',
+          'collectionPercent', 'cardsCount', 'sessionsCount'
+        ])
+        && m.attendancePercent is number && m.attendancePercent >= 0 && m.attendancePercent <= 100
+        && m.attendedCount is number && m.attendedCount >= 0 && m.attendedCount <= 1000000
+        && m.totalSessions is number && m.totalSessions >= 0 && m.totalSessions <= 1000000
+        && m.homeworkPercent is number && m.homeworkPercent >= 0 && m.homeworkPercent <= 100
+        && m.examAvgPercent is number && m.examAvgPercent >= 0 && m.examAvgPercent <= 100
+        && m.newRegistrationsCount is number && m.newRegistrationsCount >= 0 && m.newRegistrationsCount <= 100000
+        && m.droppedLinksCount is number && m.droppedLinksCount >= 0 && m.droppedLinksCount <= 100000
+        && m.tuitionAmountDue is number && m.tuitionAmountDue >= 0 && m.tuitionAmountDue <= 100000000
+        && m.tuitionAmountPaid is number && m.tuitionAmountPaid >= 0 && m.tuitionAmountPaid <= 100000000
+        && m.collectionPercent is number && m.collectionPercent >= 0 && m.collectionPercent <= 200;
+    }
+
+    function isValidAnalysisReport(data, reportId) {
+      return data.keys().hasAll([
+        'id', 'reportDate', 'periodStart', 'periodEnd', 'prevPeriodStart', 'prevPeriodEnd',
+        'currentMetrics', 'previousMetrics', 'teacherAttendanceBreakdown',
+        'changesSummary', 'probableCause', 'confidenceLevel', 'insufficientData',
+        'recommendations', 'nextMonthMetric', 'ownerId', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'reportDate', 'periodStart', 'periodEnd', 'prevPeriodStart', 'prevPeriodEnd',
+        'currentMetrics', 'previousMetrics', 'teacherAttendanceBreakdown',
+        'changesSummary', 'probableCause', 'confidenceLevel', 'insufficientData',
+        'recommendations', 'nextMonthMetric', 'ownerId', 'createdAt'
+      ])
+      && isValidId(data.id) && data.id == reportId
+      && data.reportDate is string && data.reportDate.size() >= 1 && data.reportDate.size() <= 40
+      && data.periodStart is string && data.periodStart.size() >= 1 && data.periodStart.size() <= 40
+      && data.periodEnd is string && data.periodEnd.size() >= 1 && data.periodEnd.size() <= 40
+      && data.prevPeriodStart is string && data.prevPeriodStart.size() >= 1 && data.prevPeriodStart.size() <= 40
+      && data.prevPeriodEnd is string && data.prevPeriodEnd.size() >= 1 && data.prevPeriodEnd.size() <= 40
+      && isValidPulseMetricsMap(data.currentMetrics)
+      && isValidPulseMetricsMap(data.previousMetrics)
+      && data.teacherAttendanceBreakdown is list && data.teacherAttendanceBreakdown.size() <= 40
+      && (data.teacherAttendanceBreakdown.size() == 0 || (
+        data.teacherAttendanceBreakdown[0] is map
+        && data.teacherAttendanceBreakdown[0].keys().hasOnly([
+          'teacherId', 'teacherName', 'subject', 'attendancePercent',
+          'prevAttendancePercent', 'sessionsCount'
+        ])
+      ))
+      && data.changesSummary is string && data.changesSummary.size() >= 1 && data.changesSummary.size() <= 2500
+      && data.probableCause is string && data.probableCause.size() >= 1 && data.probableCause.size() <= 2000
+      && data.confidenceLevel in ['عالي', 'متوسط', 'ضعيف']
+      && data.insufficientData is bool
+      && data.recommendations is list && data.recommendations.size() == 3
+      && isValidMonthlyRecommendation(data.recommendations[0])
+      && isValidMonthlyRecommendation(data.recommendations[1])
+      && isValidMonthlyRecommendation(data.recommendations[2])
+      && data.nextMonthMetric is map
+      && data.nextMonthMetric.keys().hasAll(['metricKey', 'metricLabel', 'targetValue', 'rationale'])
+      && data.nextMonthMetric.keys().hasOnly(['metricKey', 'metricLabel', 'targetValue', 'rationale'])
+      && data.nextMonthMetric.metricKey is string && data.nextMonthMetric.metricKey.size() <= 60
+      && data.nextMonthMetric.metricLabel is string && data.nextMonthMetric.metricLabel.size() <= 140
+      && data.nextMonthMetric.targetValue is string && data.nextMonthMetric.targetValue.size() <= 140
+      && data.nextMonthMetric.rationale is string && data.nextMonthMetric.rationale.size() <= 500
+      && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+      && data.createdAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /authorized_teachers/{teacherId} {
@@ -1456,6 +1723,122 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if false;
       allow delete: if isValidId(analysisId) && canAccessTeacherData(existing());
+    }
+
+    match /sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && canAccessTeacherDataSnake(existing());
+      allow list: if canAccessTeacherDataSnake(existing());
+      allow create: if isValidId(sessionId)
+        && canAccessTeacherDataSnake(incoming())
+        && incoming().owner_id == request.auth.uid
+        && isValidNormalizedSession(incoming(), sessionId)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isValidId(sessionId)
+        && canAccessTeacherDataSnake(existing())
+        && isValidNormalizedSession(incoming(), sessionId)
+        && incoming().owner_id == existing().owner_id
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'group_id', 'date', 'status', 'title', 'group_name', 'grade_level', 'updated_at'
+        ]);
+      allow delete: if isValidId(sessionId) && canAccessTeacherDataSnake(existing());
+    }
+
+    match /attendance/{attendanceId} {
+      allow get: if isValidId(attendanceId) && canAccessTeacherDataSnake(existing());
+      allow list: if canAccessTeacherDataSnake(existing());
+      allow create: if isValidId(attendanceId)
+        && canAccessTeacherDataSnake(incoming())
+        && incoming().owner_id == request.auth.uid
+        && isValidNormalizedAttendance(incoming(), attendanceId)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isValidId(attendanceId)
+        && canAccessTeacherDataSnake(existing())
+        && isValidNormalizedAttendance(incoming(), attendanceId)
+        && incoming().owner_id == existing().owner_id
+        && incoming().session_id == existing().session_id
+        && incoming().student_id == existing().student_id
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'group_id', 'date', 'student_name', 'updated_at'
+        ]);
+      allow delete: if isValidId(attendanceId) && canAccessTeacherDataSnake(existing());
+    }
+
+    match /alerts/{alertId} {
+      allow get: if isValidId(alertId) && canAccessTeacherDataSnake(existing());
+      allow list: if canAccessTeacherDataSnake(existing());
+      allow create: if isValidId(alertId)
+        && canAccessTeacherDataSnake(incoming())
+        && incoming().owner_id == request.auth.uid
+        && isValidAbsenceAlert(incoming(), alertId)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isValidId(alertId)
+        && canAccessTeacherDataSnake(existing())
+        && isValidAbsenceAlert(incoming(), alertId)
+        && incoming().owner_id == existing().owner_id
+        && incoming().student_id == existing().student_id
+        && incoming().type == existing().type
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'group_id', 'absence_count', 'dates', 'message', 'status',
+          'teacher_id', 'student_name', 'group_name', 'teacher_name',
+          'period_start', 'period_end', 'ai_status', 'updated_at'
+        ]);
+      allow delete: if isValidId(alertId) && canAccessTeacherDataSnake(existing());
+    }
+
+    match /rules/{ruleId} {
+      allow get: if isValidId(ruleId) && isCenterAdmin();
+      allow list: if isCenterAdmin();
+      allow create: if isValidId(ruleId)
+        && isCenterAdmin()
+        && incoming().owner_id == request.auth.uid
+        && isValidCenterRule(incoming(), ruleId)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isValidId(ruleId)
+        && isCenterAdmin()
+        && isValidCenterRule(incoming(), ruleId)
+        && incoming().owner_id == existing().owner_id
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'metric', 'operator', 'threshold', 'period',
+          'severity', 'is_active', 'updated_at'
+        ]);
+      allow delete: if isValidId(ruleId) && isCenterAdmin();
+    }
+
+    match /monthly_analyses/{analysisId} {
+      allow get: if isValidId(analysisId) && isCenterAdmin();
+      allow list: if isCenterAdmin();
+      allow create: if isValidId(analysisId)
+        && isCenterAdmin()
+        && incoming().owner_id == request.auth.uid
+        && isValidMonthlyCenterAnalysis(incoming(), analysisId)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if false;
+      allow delete: if isValidId(analysisId) && isCenterAdmin();
+    }
+
+    match /analysis_reports/{reportId} {
+      allow get: if isValidId(reportId) && isCenterAdmin();
+      allow list: if isCenterAdmin();
+      allow create: if isValidId(reportId)
+        && isCenterAdmin()
+        && incoming().ownerId == request.auth.uid
+        && isValidAnalysisReport(incoming(), reportId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(reportId) && isCenterAdmin();
     }
   }
 }

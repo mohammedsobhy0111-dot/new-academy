@@ -886,9 +886,10 @@ export function scanAllRuleAlertTriggers(params: {
     // 1. Attendance rule (latest recorded session)
     if (rules.attendanceRule !== 'off' && latestSessionItem) {
       const { session, entry } = latestSessionItem;
-      const isAbsent = entry.attendance === 'غاب';
+      const att = String(entry.attendance || '').trim();
+      const isAbsent = att === 'غاب' || att === 'غايب';
       const isExcusedTriggered =
-        entry.attendance === 'اعتذر' && rules.attendanceRule === 'absent_or_excused';
+        att === 'اعتذر' && rules.attendanceRule === 'absent_or_excused';
       if (isAbsent || isExcusedTriggered) {
         const reasonSnippet = entry.absenceReason?.trim()
           ? ` (السبب: ${entry.absenceReason.trim()})`
@@ -1000,9 +1001,10 @@ export function scanAllRuleAlertTriggers(params: {
 
     // 3. Recitation rule (latest present session with recitationStatus)
     if (rules.recitationRule !== 'off') {
-      const latestRecItem = studentSessions.find(
-        (item) => item.entry.attendance === 'حضر' && Boolean(item.entry.recitationStatus)
-      );
+      const latestRecItem = studentSessions.find((item) => {
+        const att = String(item.entry.attendance || '').trim();
+        return (att === 'حضر' || att === 'حاضر') && Boolean(item.entry.recitationStatus);
+      });
       if (latestRecItem) {
         const recStatus = latestRecItem.entry.recitationStatus;
         const triggered =
@@ -1024,7 +1026,10 @@ export function scanAllRuleAlertTriggers(params: {
 
     // 4. Homework rule (latest present session)
     if (rules.homeworkRule !== 'off') {
-      const latestHwItem = studentSessions.find((item) => item.entry.attendance === 'حضر');
+      const latestHwItem = studentSessions.find((item) => {
+        const att = String(item.entry.attendance || '').trim();
+        return att === 'حضر' || att === 'حاضر';
+      });
       if (latestHwItem) {
         const hw = latestHwItem.entry.homeworkStatus;
         const triggered =
@@ -1046,9 +1051,10 @@ export function scanAllRuleAlertTriggers(params: {
 
     // 5. Activity rule (latest present session with activityStatus)
     if (rules.activityRule !== 'off') {
-      const latestActItem = studentSessions.find(
-        (item) => item.entry.attendance === 'حضر' && Boolean(item.entry.activityStatus)
-      );
+      const latestActItem = studentSessions.find((item) => {
+        const att = String(item.entry.attendance || '').trim();
+        return (att === 'حضر' || att === 'حاضر') && Boolean(item.entry.activityStatus);
+      });
       if (latestActItem) {
         const act = latestActItem.entry.activityStatus;
         const triggered =

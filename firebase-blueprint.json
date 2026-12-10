@@ -713,6 +713,188 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["studentId", "studentName", "date", "status", "metrics", "recentExamGrades", "notesUsed", "statusOneLine", "strongestPoint", "weakestPoint", "actionSteps", "analysisText", "ownerId", "createdAt", "updatedAt"]
+    },
+    "NormalizedSession": {
+      "title": "NormalizedSession",
+      "description": "Normalized session table tracking group, teacher, date, and session status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "group_id": { "type": "string", "maxLength": 128 },
+        "teacher_id": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "status": { "type": "string", "enum": ["مفتوحة", "مكتملة", "ملغاة", "scheduled", "completed", "cancelled"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "group_name": { "type": "string", "maxLength": 100 },
+        "grade_level": { "type": "string", "maxLength": 80 },
+        "owner_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "group_id", "teacher_id", "date", "status", "owner_id", "created_at", "updated_at"]
+    },
+    "NormalizedAttendance": {
+      "title": "NormalizedAttendance",
+      "description": "Per-student attendance entry linked to sessions (حاضر / غايب / متأخر).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "student_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["حاضر", "غايب", "متأخر"] },
+        "teacher_id": { "type": "string", "maxLength": 128 },
+        "group_id": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 40 },
+        "student_name": { "type": "string", "maxLength": 120 },
+        "owner_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "session_id", "student_id", "status", "teacher_id", "owner_id", "created_at", "updated_at"]
+    },
+    "AbsenceAlertRecord": {
+      "title": "AbsenceAlertRecord",
+      "description": "14-day absence alert record with parent-ready message and lifecycle status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "student_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "group_id": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["absence", "غياب"] },
+        "absence_count": { "type": "number" },
+        "dates": { "type": "array" },
+        "message": { "type": "string", "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["جديد", "تم التواصل", "مقفول"] },
+        "teacher_id": { "type": "string", "maxLength": 128 },
+        "student_name": { "type": "string", "maxLength": 120 },
+        "group_name": { "type": "string", "maxLength": 100 },
+        "teacher_name": { "type": "string", "maxLength": 120 },
+        "period_start": { "type": "string", "maxLength": 40 },
+        "period_end": { "type": "string", "maxLength": 40 },
+        "ai_status": { "type": "string", "maxLength": 40 },
+        "owner_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "student_id", "group_id", "type", "absence_count", "dates", "message", "status", "teacher_id", "owner_id", "created_at", "updated_at"]
+    },
+    "CenterRule": {
+      "title": "CenterRule",
+      "description": "Admin-defined no-code operational monitoring rule for center KPIs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "metric": {
+          "type": "string",
+          "enum": ["attendance_rate", "absence_count", "monthly_revenue", "new_students", "dropped_students", "teacher_avg_sessions"]
+        },
+        "operator": {
+          "type": "string",
+          "enum": ["gt", "lt", "drop_pct"]
+        },
+        "threshold": { "type": "number" },
+        "period": {
+          "type": "string",
+          "enum": ["week", "month"]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["normal", "important"]
+        },
+        "is_active": { "type": "boolean" },
+        "owner_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "metric", "operator", "threshold", "period", "severity", "is_active", "owner_id", "created_at", "updated_at"]
+    },
+    "MonthlyCenterAnalysis": {
+      "title": "MonthlyCenterAnalysis",
+      "description": "Dated monthly center-level KPI comparison and strictly number-grounded AI analysis saved for month-over-month tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "month_key": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "prev_month_key": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "analysis_date": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "current_metrics": { "type": "object" },
+        "previous_metrics": { "type": "object" },
+        "teacher_breakdown": { "type": "array" },
+        "rules_snapshot": { "type": "array" },
+        "changes_summary": { "type": "string", "minLength": 1, "maxLength": 2500 },
+        "probable_cause": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "confidence_level": { "type": "string", "enum": ["عالي", "متوسط", "ضعيف"] },
+        "insufficient_data": { "type": "boolean" },
+        "recommendations": { "type": "array" },
+        "next_month_metric": { "type": "object" },
+        "ai_status": { "type": "string", "maxLength": 40 },
+        "owner_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "month_key",
+        "prev_month_key",
+        "analysis_date",
+        "current_metrics",
+        "previous_metrics",
+        "teacher_breakdown",
+        "rules_snapshot",
+        "changes_summary",
+        "probable_cause",
+        "confidence_level",
+        "insufficient_data",
+        "recommendations",
+        "next_month_metric",
+        "owner_id",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "AnalysisReport": {
+      "title": "AnalysisReport",
+      "description": "Center Pulse («نبض السنتر») 30-day diagnostic report persisted by date in analysis_reports for month-over-month comparison.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reportDate": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "periodStart": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "periodEnd": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "prevPeriodStart": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "prevPeriodEnd": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "currentMetrics": { "type": "object" },
+        "previousMetrics": { "type": "object" },
+        "teacherAttendanceBreakdown": { "type": "array" },
+        "changesSummary": { "type": "string", "minLength": 1, "maxLength": 2500 },
+        "probableCause": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "confidenceLevel": { "type": "string", "enum": ["عالي", "متوسط", "ضعيف"] },
+        "insufficientData": { "type": "boolean" },
+        "recommendations": { "type": "array" },
+        "nextMonthMetric": { "type": "object" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "reportDate",
+        "periodStart",
+        "periodEnd",
+        "prevPeriodStart",
+        "prevPeriodEnd",
+        "currentMetrics",
+        "previousMetrics",
+        "teacherAttendanceBreakdown",
+        "changesSummary",
+        "probableCause",
+        "confidenceLevel",
+        "insufficientData",
+        "recommendations",
+        "nextMonthMetric",
+        "ownerId",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -819,6 +1001,30 @@
     "/student_analysis/{analysisId}": {
       "schema": { "$ref": "#/entities/StudentAnalysis" },
       "description": "Per-student saved risk analysis snapshots, calculated metrics, and metric-grounded recommendations."
+    },
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/NormalizedSession" },
+      "description": "Normalized session schedule/status records scoped to teachers and center admins."
+    },
+    "/attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/NormalizedAttendance" },
+      "description": "Per-student session attendance records (حاضر / غايب / متأخر) scoped to teachers and center admins."
+    },
+    "/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/AbsenceAlertRecord" },
+      "description": "Absence alerts computed over the last 14 days with manual copy messages and status tracking."
+    },
+    "/rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/CenterRule" },
+      "description": "Admin-managed operational rules for center KPIs (attendance, absences, revenue, new/dropped students, teacher sessions)."
+    },
+    "/monthly_analyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/MonthlyCenterAnalysis" },
+      "description": "Dated monthly center-level KPI snapshots and AI diagnostic reports for month-over-month comparison (admin-only)."
+    },
+    "/analysis_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/AnalysisReport" },
+      "description": "Center Pulse («نبض السنتر») dated 30-day diagnostic snapshots and AI recommendations (admin-only)."
     }
   }
 }

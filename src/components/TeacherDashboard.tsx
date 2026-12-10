@@ -15,6 +15,7 @@ import {
 import {
   BellRing,
   BookOpen,
+  Bot,
   Check,
   ChevronDown,
   ChevronUp,
@@ -33,6 +34,8 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
   UserPlus,
   Users,
   X,
@@ -57,9 +60,11 @@ import {
   studentBelongsToTeacher,
   todayIsoDate,
   type Accomplishment,
+  type AnalysisReportRecord,
   type Announcement,
   type AuditLogEntry,
   type AuthorizedTeacher,
+  type CenterRule,
   type CenterWhatsAppConfig,
   type ClassGroup,
   type ClassSession,
@@ -67,6 +72,9 @@ import {
   type FormResponse,
   type Honor,
   type LessonSummary,
+  type MonthlyCenterAnalysis,
+  type NormalizedAttendance,
+  type NormalizedSession,
   type ParentAlert,
   type PortalRegistration,
   type ScheduleItem,
@@ -81,18 +89,27 @@ import {
   type TeacherPageTab,
   type TeacherProfile,
   type TeacherTask,
+  type AbsenceAlert,
 } from '../types';
 import type { AuditActorContext } from '../utils/auditLog';
+import {
+  evaluateAllCenterRules,
+  getCurrentMonthKey,
+} from '../utils/centerRulesAndAnalysisEngine';
 import { isSystemConfigTab } from '../utils/methodologyConfig';
 import { buildPortalUrl } from '../utils/portalUrls';
 import { syncRegistrationsToTeacherSheets } from '../utils/registrationSync';
+import { AbsenceAlertsScreen } from './teacher/AbsenceAlertsScreen';
 import { AppearanceCustomizer } from './teacher/AppearanceCustomizer';
 import { AuthorizedTeachersManager } from './teacher/AuthorizedTeachersManager';
+import { CenterAssistantScreen } from './teacher/CenterAssistantScreen';
 import { GroupsAndRosterManager } from './teacher/GroupsAndRosterManager';
 import { ManualLedger } from './teacher/ManualLedger';
+import { MonthlyAnalysisScreen } from './teacher/MonthlyAnalysisScreen';
 import { ParentAlertsManager } from './teacher/ParentAlertsManager';
 import { PortalContentManager, type ContentSubTab } from './teacher/PortalContentManager';
 import { RegistrationsManager } from './teacher/RegistrationsManager';
+import { RulesManagerScreen } from './teacher/RulesManagerScreen';
 import { SessionTrackerManager } from './teacher/SessionTrackerManager';
 import { StudentManager } from './teacher/StudentManager';
 import { SubjectTabsManager } from './teacher/SubjectTabsManager';
@@ -104,6 +121,9 @@ import { TeachersRosterManager, type ScopedTeacherContext } from './teacher/Teac
 
 type TeacherSection =
   | 'overview'
+  | 'center_assistant'
+  | 'rules'
+  | 'monthly_analysis'
   | 'teacher_page_tabs'
   | 'subject_tabs'
   | 'support_inbox'
@@ -113,6 +133,7 @@ type TeacherSection =
   | 'registrations'
   | 'manual'
   | 'honors'
+  | 'alerts'
   | 'parent_alerts'
   | 'teachers'
   | 'content'
@@ -168,6 +189,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [honors, setHonors] = useState<Honor[]>([]);
   const [registrations, setRegistrations] = useState<PortalRegistration[]>([]);
   const [sessions, setSessions] = useState<ClassSession[]>([]);
+  const [normalizedSessions, setNormalizedSessions] = useState<NormalizedSession[]>([]);
+  const [normalizedAttendance, setNormalizedAttendance] = useState<NormalizedAttendance[]>([]);
+  const [absenceAlerts, setAbsenceAlerts] = useState<AbsenceAlert[]>([]);
   const [groups, setGroups] = useState<ClassGroup[]>([]);
   const [studentLinks, setStudentLinks] = useState<StudentTeacherLink[]>([]);
   const [linksLoaded, setLinksLoaded] = useState(false);
@@ -180,6 +204,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [subjectTabs, setSubjectTabs] = useState<SubjectTab[]>([]);
   const [teacherPageTabs, setTeacherPageTabs] = useState<TeacherPageTab[]>([]);
   const [supportMessages, setSupportMessages] = useState<SupportMessage[]>([]);
+  const [centerRules, setCenterRules] = useState<CenterRule[]>([]);
+  const [monthlyAnalyses, setMonthlyAnalyses] = useState<MonthlyCenterAnalysis[]>([]);
+  const [analysisReports, setAnalysisReports] = useState<AnalysisReportRecord[]>([]);
   const [prefillSchedule, setPrefillSchedule] = useState<ScheduleItem | null>(null);
   const [prefillSheet, setPrefillSheet] = useState<{
     teacherId?: string;
@@ -585,6 +612,60 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         (err) => reportListenerError(err, OperationType.LIST, 'class_sessions')
       ),
       onSnapshot(
+        isCenterAdmin
+          ? query(collection(db, 'sessions'), limit(500))
+          : query(
+              collection(db, 'sessions'),
+              where('teacher_id', '==', boundProfileId),
+              limit(500)
+            ),
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<NormalizedSession, 'id'>),
+          }));
+          list.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+          setNormalizedSessions(list);
+        },
+        (err) => reportListenerError(err, OperationType.LIST, 'sessions')
+      ),
+      onSnapshot(
+        isCenterAdmin
+          ? query(collection(db, 'attendance'), limit(800))
+          : query(
+              collection(db, 'attendance'),
+              where('teacher_id', '==', boundProfileId),
+              limit(800)
+            ),
+        (snap) => {
+          setNormalizedAttendance(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<NormalizedAttendance, 'id'>),
+            }))
+          );
+        },
+        (err) => reportListenerError(err, OperationType.LIST, 'attendance')
+      ),
+      onSnapshot(
+        isCenterAdmin
+          ? query(collection(db, 'alerts'), limit(500))
+          : query(
+              collection(db, 'alerts'),
+              where('teacher_id', '==', boundProfileId),
+              limit(500)
+            ),
+        (snap) => {
+          setAbsenceAlerts(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<AbsenceAlert, 'id'>),
+            }))
+          );
+        },
+        (err) => reportListenerError(err, OperationType.LIST, 'alerts')
+      ),
+      onSnapshot(
         byTeacherQuery('groups_or_classes', 150),
         (snap) => {
           setGroups(
@@ -777,6 +858,51 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 );
               },
               (err) => reportListenerError(err, OperationType.LIST, 'form_responses')
+            ),
+            onSnapshot(
+              query(collection(db, 'rules'), limit(100)),
+              (snap) => {
+                setCenterRules(
+                  snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CenterRule, 'id'>) }))
+                );
+              },
+              (err) => reportListenerError(err, OperationType.LIST, 'rules')
+            ),
+            onSnapshot(
+              query(collection(db, 'monthly_analyses'), limit(60)),
+              (snap) => {
+                const list = snap.docs.map((d) => ({
+                  id: d.id,
+                  ...(d.data() as Omit<MonthlyCenterAnalysis, 'id'>),
+                }));
+                list.sort((a, b) => {
+                  const byDate = (b.analysis_date || '').localeCompare(a.analysis_date || '');
+                  if (byDate !== 0) return byDate;
+                  const ta = a.created_at?.toMillis ? a.created_at.toMillis() : 0;
+                  const tb = b.created_at?.toMillis ? b.created_at.toMillis() : 0;
+                  return tb - ta;
+                });
+                setMonthlyAnalyses(list);
+              },
+              (err) => reportListenerError(err, OperationType.LIST, 'monthly_analyses')
+            ),
+            onSnapshot(
+              query(collection(db, 'analysis_reports'), limit(60)),
+              (snap) => {
+                const list = snap.docs.map((d) => ({
+                  id: d.id,
+                  ...(d.data() as Omit<AnalysisReportRecord, 'id'>),
+                }));
+                list.sort((a, b) => {
+                  const byDate = (b.reportDate || '').localeCompare(a.reportDate || '');
+                  if (byDate !== 0) return byDate;
+                  const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
+                  const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
+                  return tb - ta;
+                });
+                setAnalysisReports(list);
+              },
+              (err) => reportListenerError(err, OperationType.LIST, 'analysis_reports')
             ),
           ]
         : [
@@ -1116,6 +1242,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     if (!scopedTeacher) return parentAlerts;
     return parentAlerts.filter((a) => a.teacherId === scopedTeacher.id);
   }, [parentAlerts, scopedTeacher]);
+
+  const scopedAbsenceAlerts = useMemo(() => {
+    if (!scopedTeacher) return absenceAlerts;
+    return absenceAlerts.filter((a) => a.teacher_id === scopedTeacher.id);
+  }, [absenceAlerts, scopedTeacher]);
+
+  const scopedNormalizedSessions = useMemo(() => {
+    if (!scopedTeacher) return normalizedSessions;
+    return normalizedSessions.filter((s) => s.teacher_id === scopedTeacher.id);
+  }, [normalizedSessions, scopedTeacher]);
+
+  const scopedNormalizedAttendance = useMemo(() => {
+    if (!scopedTeacher) return normalizedAttendance;
+    return normalizedAttendance.filter((a) => a.teacher_id === scopedTeacher.id);
+  }, [normalizedAttendance, scopedTeacher]);
 
   const scopedGroups = useMemo(() => {
     if (!scopedTeacher) return groups;
@@ -1787,10 +1928,41 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   }
 
   const pendingParentAlertsCount = scopedAlerts.filter((a) => a.status === 'جديد').length;
+  const newAbsenceAlertsCount = scopedAbsenceAlerts.filter((a) => a.status === 'جديد').length;
   const unreadSupportCount = scopedSupportMessages.filter((m) => m.status === 'جديد').length;
   const pendingRegistrationsCount = scopedOverviewRegistrations.filter(
     (r) => r.status === 'جديد'
   ).length;
+
+  const centerAnalyticsDataset = useMemo(
+    () => ({
+      students,
+      records,
+      classSessions: sessions,
+      normalizedSessions,
+      normalizedAttendance,
+      studentLinks,
+      teacherProfiles: mergedTeacherProfiles,
+    }),
+    [
+      students,
+      records,
+      sessions,
+      normalizedSessions,
+      normalizedAttendance,
+      studentLinks,
+      mergedTeacherProfiles,
+    ]
+  );
+
+  const triggeredRulesCount = useMemo(() => {
+    if (!isCenterAdmin) return 0;
+    return evaluateAllCenterRules(
+      centerRules,
+      centerAnalyticsDataset,
+      getCurrentMonthKey()
+    ).filter((r) => r.triggered).length;
+  }, [isCenterAdmin, centerRules, centerAnalyticsDataset]);
 
   const navigateToSection = (target: string, tab?: ContentSubTab) => {
     if (tab) setContentTab(tab);
@@ -1860,6 +2032,26 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               icon: <LayoutDashboard className="w-5 h-5" />,
             },
             {
+              id: 'center_assistant',
+              label: 'مساعد السنتر',
+              subtitle: 'التنبيهات (كل القواعد) ونبض السنتر',
+              icon: <Bot className="w-5 h-5" />,
+              badgeCount: pendingParentAlertsCount,
+            },
+            {
+              id: 'rules',
+              label: 'القواعد',
+              subtitle: `قواعد متابعة الأداء (${centerRules.length})`,
+              icon: <SlidersHorizontal className="w-5 h-5" />,
+              badgeCount: triggeredRulesCount,
+            },
+            {
+              id: 'monthly_analysis',
+              label: 'التحليل',
+              subtitle: 'حلّل الشهر ومقارنة شهر بشهر',
+              icon: <Sparkles className="w-5 h-5" />,
+            },
+            {
               id: 'teachers',
               label: 'إدارة المعلمين والصلاحيات والتصميم',
               subtitle: 'إضافة معلم · صلاحيات البريد · تصميم البوابة',
@@ -1882,6 +2074,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               label: `سجل الحصص والغياب والمعايير (${sessions.length})`,
               subtitle: 'متابعة الحضور والدرجات والتنبيهات الفورية',
               icon: <ClipboardCheck className="w-5 h-5" />,
+            },
+            {
+              id: 'alerts',
+              label: 'التنبيهات',
+              subtitle: 'تنبيهات الغياب (3+ في آخر 14 يوم)',
+              icon: <BellRing className="w-5 h-5" />,
+              badgeCount: newAbsenceAlertsCount,
             },
             {
               id: 'parent_alerts',
@@ -1941,6 +2140,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           groupId: 'step_alerts',
           groupTitle: '03. تنبيهات ولي الأمر الفورية والآلية',
           items: [
+            {
+              id: 'center_assistant',
+              label: 'مساعد السنتر',
+              subtitle: 'تنبيهات طلابك وفق كل قواعدك',
+              icon: <Bot className="w-5 h-5" />,
+              badgeCount: pendingParentAlertsCount,
+            },
+            {
+              id: 'alerts',
+              label: 'التنبيهات',
+              subtitle: 'تنبيهات الغياب (3+ في آخر 14 يوم)',
+              icon: <BellRing className="w-5 h-5" />,
+              badgeCount: newAbsenceAlertsCount,
+            },
             {
               id: 'parent_alerts',
               label: 'تنبيهات ولي الأمر والغياب',
@@ -2353,7 +2566,64 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 setAlertsInitialFilter(filter || 'absence');
                 setSection('parent_alerts');
               }}
+              normalizedSessions={scopedNormalizedSessions}
+              normalizedAttendance={scopedNormalizedAttendance}
               auditActor={auditActor}
+              ownerId={user.uid}
+            />
+          )}
+
+          {/* CENTER ASSISTANT («مساعد السنتر»: التنبيهات + نبض السنتر) */}
+          {section === 'center_assistant' && (
+            <CenterAssistantScreen
+              parentAlerts={scopedAlerts}
+              classSessions={scopedOverviewSessions}
+              records={scopedRecords}
+              students={scopedStudents}
+              groups={scopedGroups}
+              teacherProfiles={mergedTeacherProfiles}
+              enrollmentCards={enrollmentCards}
+              registrations={registrations}
+              studentLinks={studentLinks}
+              analysisReports={analysisReports}
+              scopedTeacher={scopedTeacher}
+              isCenterAdmin={isCenterAdmin}
+              auditActor={auditActor}
+              ownerId={user.uid}
+            />
+          )}
+
+          {/* ABSENCE ALERTS SCREEN («التنبيهات») */}
+          {section === 'alerts' && (
+            <AbsenceAlertsScreen
+              alerts={scopedAbsenceAlerts}
+              normalizedSessions={scopedNormalizedSessions}
+              normalizedAttendance={scopedNormalizedAttendance}
+              classSessions={scopedOverviewSessions}
+              students={scopedStudents}
+              groups={scopedGroups}
+              teacherProfiles={mergedTeacherProfiles}
+              scopedTeacher={scopedTeacher}
+              isCenterAdmin={isCenterAdmin}
+              ownerId={user.uid}
+            />
+          )}
+
+          {/* ADMIN-ONLY RULES SCREEN («القواعد») */}
+          {section === 'rules' && isCenterAdmin && (
+            <RulesManagerScreen
+              rules={centerRules}
+              dataset={centerAnalyticsDataset}
+              ownerId={user.uid}
+            />
+          )}
+
+          {/* ADMIN-ONLY MONTHLY ANALYSIS SCREEN («التحليل») */}
+          {section === 'monthly_analysis' && isCenterAdmin && (
+            <MonthlyAnalysisScreen
+              analyses={monthlyAnalyses}
+              rules={centerRules}
+              dataset={centerAnalyticsDataset}
               ownerId={user.uid}
             />
           )}

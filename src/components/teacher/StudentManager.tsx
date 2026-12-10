@@ -268,9 +268,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
   useEffect(() => {
     if (prefillStudentId) {
+      setYearSectionTab('roster');
       setGradeFilter('الكل');
       setStatusFilter('الكل');
       setTuitionFilter('الكل');
+      setRiskStatusFilter('الكل');
+      setDossierTab('profile');
       setSelectedStudentId(prefillStudentId);
       onClearPrefillStudent?.();
     }
@@ -522,6 +525,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     setAnalysisError(null);
     setAnalysisSuccessNotice(null);
     if (openAnalysisTab) {
+      setYearSectionTab('roster');
       setSelectedStudentId(student.id);
       setDossierTab('analysis');
     }
@@ -529,7 +533,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       const saved = await generateAndSaveStudentAnalysis({
         student,
         evaluation: evalObj,
-        teacherId: student.teacherId || scopedTeacher?.id || methodologyTargetTeacherId,
+        teacherId: scopedTeacher?.id || student.teacherId || methodologyTargetTeacherId,
         ownerId,
       });
       await recordAuditLog(auditActor, {
@@ -3090,11 +3094,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                           </td>
                           <td className="py-3.5 px-4 whitespace-nowrap">
                             <span
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold ${riskStyle.badgeClass}`}
+                              className={`inline-flex items-center px-2.5 py-1 rounded-lg border text-xs font-bold whitespace-nowrap ${riskStyle.badgeClass}`}
                               title={riskEval?.reasons.join(' · ') || ''}
                             >
-                              <span className={`w-2 h-2 rounded-full ${riskStyle.dotClass}`} />
-                              <span>{riskStyle.label}</span>
+                              {riskStyle.label}
                             </span>
                           </td>
                           <td className="py-3.5 px-4 whitespace-nowrap">

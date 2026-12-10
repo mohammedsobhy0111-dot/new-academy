@@ -84,6 +84,8 @@ import {
   type TeacherProfile,
   type TeacherTask,
   type TuitionStatus,
+  type NormalizedSession,
+  type NormalizedAttendance,
 } from '../../types';
 import { attachAuditToBatch, type AuditActorContext } from '../../utils/auditLog';
 import {
@@ -118,6 +120,11 @@ import {
 } from '../../utils/teacherAutomation';
 import { MethodologySettingsPanel } from './MethodologySettingsPanel';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
+import {
+  attachNormalizedSessionToBatch,
+  buildNormalizedAttendanceDocId,
+  sanitizeFirestoreId,
+} from '../../utils/absenceAlertsEngine';
 import { TableExportActions } from '../center/TableExportActions';
 
 interface GeneratedAlertPreview {
@@ -154,6 +161,8 @@ interface SessionTrackerManagerProps {
   onNavigateToAlerts?: (filter?: 'all' | 'pending' | 'sent' | 'absence' | 'reports') => void;
   auditActor?: AuditActorContext;
   ownerId: string;
+  normalizedSessions?: NormalizedSession[];
+  normalizedAttendance?: NormalizedAttendance[];
 }
 
 const EXAM_MAX_PRESETS = [10, 20, 30, 50, 100];
@@ -208,6 +217,8 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
   onNavigateToAlerts,
   auditActor,
   ownerId,
+  normalizedSessions = [],
+  normalizedAttendance = [],
 }) => {
   const [showEditor, setShowEditor] = useState(false);
   const [editingSession, setEditingSession] = useState<ClassSession | null>(null);
@@ -1209,6 +1220,29 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
 
       await batch.commit();
 
+      // Keep normalized sessions & attendance collections in sync
+      try {
+        const normBatch = writeBatch(db);
+        const existingSessIds = new Set(normalizedSessions.map((s) => s.id));
+        const existingAttIds = new Set(normalizedAttendance.map((a) => a.id));
+        attachNormalizedSessionToBatch(normBatch, {
+          sessionId,
+          groupId: String(sessionPayload.groupId || sessionPayload.groupName || ''),
+          groupName: String(sessionPayload.groupName || ''),
+          gradeLevel: String(sessionPayload.gradeLevel || ''),
+          title: String(sessionPayload.title || ''),
+          teacherId: resolvedTeacherId,
+          date: String(sessionPayload.sessionDate),
+          entries: finalEntries,
+          existingNormalizedSessionIds: existingSessIds,
+          existingNormalizedAttendanceIds: existingAttIds,
+          ownerId,
+        });
+        await normBatch.commit();
+      } catch {
+        // Non-blocking normalized tables sync
+      }
+
       const savedSessionObj: ClassSession = {
         id: sessionId,
         title: String(sessionPayload.title),
@@ -1392,7 +1426,7 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
         await generateAndSaveStudentAnalysis({
           student,
           evaluation,
-          teacherId: sess.teacherId || scopedTeacher?.id || student.teacherId || '',
+          teacherId: scopedTeacher?.id || sess.teacherId || student.teacherId || '',
           ownerId,
         });
         completed += 1;
@@ -1429,6 +1463,33 @@ export const SessionTrackerManager: React.FC<SessionTrackerManagerProps> = ({
         summary: `حذف كشف حصة «${targetSess?.title || sessionId}»`,
       });
       await batch.commit();
+      try {
+        const cleanSessId = sanitizeFirestoreId(sessionId);
+        const hasNormSess = normalizedSessions.some((s) => s.id === cleanSessId);
+        const matchingAtts = normalizedAttendance.filter((a) => a.session_id === cleanSessId);
+        const entryAttIds = (targetSess?.entries || []).map((e) =>
+          buildNormalizedAttendanceDocId(cleanSessId, sanitizeFirestoreId(e.studentId))
+        );
+        const existingAttIdSet = new Set(normalizedAttendance.map((a) => a.id));
+        const attIdsToDelete = Array.from(
+          new Set([
+            ...matchingAtts.map((a) => a.id),
+            ...entryAttIds.filter((id) => existingAttIdSet.has(id)),
+          ])
+        );
+        if (hasNormSess || attIdsToDelete.length > 0) {
+          const normDeleteBatch = writeBatch(db);
+          if (hasNormSess) {
+            normDeleteBatch.delete(doc(db, 'sessions', cleanSessId));
+          }
+          attIdsToDelete.forEach((aid) => {
+            normDeleteBatch.delete(doc(db, 'attendance', aid));
+          });
+          await normDeleteBatch.commit();
+        }
+      } catch {
+        // Non-blocking normalized cleanup
+      }
       if (expandedSessionId === sessionId) setExpandedSessionId(null);
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);

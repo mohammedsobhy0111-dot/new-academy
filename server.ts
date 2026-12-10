@@ -18,6 +18,23 @@ import {
   generateStudentAnalysisWithGemini,
   validateAnalyzeStudentBody,
 } from './server/studentAnalysisAi.ts';
+import {
+  GeminiAbsenceConfigError,
+  generateAbsenceMessageWithGemini,
+  validateAbsenceMessageBody,
+} from './server/absenceAlertAi.ts';
+import {
+  GeminiMonthlyAnalysisError,
+  generateMonthlyCenterAnalysisWithGemini,
+  validateMonthlyAnalysisBody,
+} from './server/monthlyAnalysisAi.ts';
+import {
+  GeminiCenterAssistantError,
+  generateCenterAssistantAbsenceMessage,
+  generateCenterPulseWithGemini,
+  validateCenterAssistantAbsenceBody,
+  validateCenterPulseBody,
+} from './server/centerAssistantAi.ts';
 
 interface AuthenticatedRequest extends Request {
   teacherIdentity?: ResolvedTeacherIdentity;
@@ -241,6 +258,96 @@ async function bootstrap() {
         err instanceof Error
           ? err.message
           : 'حدث خطأ أثناء الاتصال بخدمة الذكاء الاصطناعي لتحليل الطالب.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/alerts/absence-message', requireAuthorizedTeacher, async (req, res) => {
+    const payload = validateAbsenceMessageBody(req.body);
+    if (!payload) {
+      res.status(400).json({ error: 'بيانات تنبيه الغياب غير صالحة أو غير مكتملة.' });
+      return;
+    }
+
+    try {
+      const result = await generateAbsenceMessageWithGemini(payload);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GeminiAbsenceConfigError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'تعذر توليد رسالة الغياب عبر الذكاء الاصطناعي.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/assistant/analyze-month', requireCenterAdmin, async (req, res) => {
+    const payload = validateMonthlyAnalysisBody(req.body);
+    if (!payload) {
+      res.status(400).json({
+        error: 'بيانات الشهر المطلوبة للتحليل غير صالحة أو غير مكتملة.',
+      });
+      return;
+    }
+
+    try {
+      const result = await generateMonthlyCenterAnalysisWithGemini(payload);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GeminiMonthlyAnalysisError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'حدث خطأ أثناء الاتصال بخدمة الذكاء الاصطناعي لتحليل الشهر.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/center-assistant/absence-message', requireAuthorizedTeacher, async (req, res) => {
+    const payload = validateCenterAssistantAbsenceBody(req.body);
+    if (!payload) {
+      res.status(400).json({ error: 'بيانات غياب الطالب غير مكتملة.' });
+      return;
+    }
+
+    try {
+      const result = await generateCenterAssistantAbsenceMessage(payload);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GeminiCenterAssistantError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      const msg =
+        err instanceof Error ? err.message : 'تعذر توليد رسالة ولي الأمر عبر الذكاء الاصطناعي.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/center-assistant/pulse', requireCenterAdmin, async (req, res) => {
+    const payload = validateCenterPulseBody(req.body);
+    if (!payload) {
+      res.status(400).json({ error: 'بيانات نبض السنتر المطلوبة للتحليل غير صالحة أو غير مكتملة.' });
+      return;
+    }
+
+    try {
+      const result = await generateCenterPulseWithGemini(payload);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GeminiCenterAssistantError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      const msg =
+        err instanceof Error ? err.message : 'تعذر تشغيل تحليل نبض السنتر عبر الذكاء الاصطناعي.';
       res.status(502).json({ error: msg });
     }
   });

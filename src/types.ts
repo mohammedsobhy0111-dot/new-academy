@@ -1149,8 +1149,9 @@ export function computeStudentMetrics(
 
     if (criteria.includes('attendance') || !sess.enabledCriteria) {
       totalSessions += 1;
-      if (entry.attendance === 'حضر') attendedCount += 1;
-      else if (entry.attendance === 'اعتذر') excusedCount += 1;
+      const attStr = String(entry.attendance || '').trim();
+      if (attStr === 'حضر' || attStr === 'حاضر') attendedCount += 1;
+      else if (attStr === 'اعتذر') excusedCount += 1;
       else absentCount += 1;
     }
 
@@ -1899,6 +1900,238 @@ export interface StudentAnalysisRecord {
   updatedAt?: Timestamp;
 }
 
+export type NormalizedSessionStatus =
+  | 'مفتوحة'
+  | 'مكتملة'
+  | 'ملغاة'
+  | 'scheduled'
+  | 'completed'
+  | 'cancelled';
 
+export interface NormalizedSession {
+  id: string;
+  group_id: string;
+  teacher_id: string;
+  date: string;
+  status: NormalizedSessionStatus;
+  title?: string;
+  group_name?: string;
+  grade_level?: string;
+  owner_id: string;
+  created_at?: Timestamp;
+  updated_at?: Timestamp;
+}
 
+export type NormalizedAttendanceStatus = 'حاضر' | 'غايب' | 'متأخر';
+
+export interface NormalizedAttendance {
+  id: string;
+  session_id: string;
+  student_id: string;
+  status: NormalizedAttendanceStatus;
+  teacher_id: string;
+  group_id?: string;
+  date?: string;
+  student_name?: string;
+  owner_id: string;
+  created_at?: Timestamp;
+  updated_at?: Timestamp;
+}
+
+export type AbsenceAlertLifecycleStatus = 'جديد' | 'تم التواصل' | 'مقفول';
+
+export const ABSENCE_ALERT_STATUSES: AbsenceAlertLifecycleStatus[] = [
+  'جديد',
+  'تم التواصل',
+  'مقفول',
+];
+
+export interface AbsenceAlert {
+  id: string;
+  student_id: string;
+  group_id: string;
+  type: 'absence' | 'غياب';
+  absence_count: number;
+  dates: string[];
+  message: string;
+  status: AbsenceAlertLifecycleStatus;
+  teacher_id: string;
+  student_name?: string;
+  group_name?: string;
+  teacher_name?: string;
+  period_start?: string;
+  period_end?: string;
+  ai_status?: string;
+  owner_id: string;
+  created_at?: Timestamp;
+  updated_at?: Timestamp;
+}
+
+export type CenterRuleMetric =
+  | 'attendance_rate'
+  | 'absence_count'
+  | 'monthly_revenue'
+  | 'new_students'
+  | 'dropped_students'
+  | 'teacher_avg_sessions';
+
+export type CenterRuleOperator = 'gt' | 'lt' | 'drop_pct';
+export type CenterRulePeriod = 'week' | 'month';
+export type CenterRuleSeverity = 'normal' | 'important';
+
+export const CENTER_RULE_METRIC_LABELS: Record<
+  CenterRuleMetric,
+  { label: string; unit: string; shortUnit: string }
+> = {
+  attendance_rate: { label: 'نسبة الحضور', unit: '%', shortUnit: '%' },
+  absence_count: { label: 'عدد الغياب', unit: 'حالة غياب', shortUnit: 'حالة' },
+  monthly_revenue: { label: 'دخل الشهر', unit: 'ج.م', shortUnit: 'ج.م' },
+  new_students: { label: 'عدد الطلبة الجدد', unit: 'طالب', shortUnit: 'طالب' },
+  dropped_students: { label: 'عدد الطلبة اللي سابوا', unit: 'طالب', shortUnit: 'طالب' },
+  teacher_avg_sessions: { label: 'متوسط حصص المدرس', unit: 'حصة', shortUnit: 'حصة' },
+};
+
+export const CENTER_RULE_OPERATOR_LABELS: Record<CenterRuleOperator, string> = {
+  gt: 'أكبر من',
+  lt: 'أقل من',
+  drop_pct: 'انخفض بنسبة (%) عن الفترة السابقة',
+};
+
+export const CENTER_RULE_PERIOD_LABELS: Record<CenterRulePeriod, string> = {
+  week: 'أسبوع',
+  month: 'شهر',
+};
+
+export const CENTER_RULE_SEVERITY_LABELS: Record<CenterRuleSeverity, string> = {
+  normal: 'عادي',
+  important: 'مهم',
+};
+
+export interface CenterRule {
+  id: string;
+  name: string;
+  metric: CenterRuleMetric;
+  operator: CenterRuleOperator;
+  threshold: number;
+  period: CenterRulePeriod;
+  severity: CenterRuleSeverity;
+  is_active: boolean;
+  owner_id: string;
+  created_at?: Timestamp;
+  updated_at?: Timestamp;
+}
+
+export interface MonthlyMetricsSnapshot {
+  attendanceRate: number;
+  absenceCount: number;
+  monthlyRevenue: number;
+  newStudentsCount: number;
+  droppedStudentsCount: number;
+  teacherAvgSessions: number;
+  totalSessionsCount: number;
+  activeTeachersCount: number;
+  attendanceRecordsCount: number;
+  revenueRecordsCount: number;
+}
+
+export interface TeacherSessionsBreakdownItem {
+  teacherId: string;
+  teacherName: string;
+  subject: string;
+  sessionsCount: number;
+}
+
+export interface CenterRuleEvaluationItem {
+  ruleId: string;
+  name: string;
+  metric: CenterRuleMetric;
+  operator: CenterRuleOperator;
+  threshold: number;
+  period: CenterRulePeriod;
+  severity: CenterRuleSeverity;
+  currentValue: number;
+  previousValue: number;
+  triggered: boolean;
+}
+
+export interface MonthlyAnalysisRecommendation {
+  rank: number;
+  title: string;
+  action: string;
+  estimatedCost: string;
+  expectedImpact: string;
+  supportingMetric: string;
+}
+
+export interface MonthlyAnalysisNextMetric {
+  metricKey: string;
+  metricLabel: string;
+  targetValue: string;
+  rationale: string;
+}
+
+export interface MonthlyCenterAnalysis {
+  id: string;
+  month_key: string;
+  prev_month_key: string;
+  analysis_date: string;
+  current_metrics: MonthlyMetricsSnapshot;
+  previous_metrics: MonthlyMetricsSnapshot;
+  teacher_breakdown: TeacherSessionsBreakdownItem[];
+  rules_snapshot: CenterRuleEvaluationItem[];
+  changes_summary: string;
+  probable_cause: string;
+  confidence_level: 'عالي' | 'متوسط' | 'ضعيف';
+  insufficient_data: boolean;
+  recommendations: MonthlyAnalysisRecommendation[];
+  next_month_metric: MonthlyAnalysisNextMetric;
+  ai_status?: string;
+  owner_id: string;
+  created_at?: Timestamp;
+  updated_at?: Timestamp;
+}
+
+export interface CenterPulseMetricsSnapshot {
+  attendancePercent: number;
+  attendedCount: number;
+  totalSessions: number;
+  homeworkPercent: number;
+  examAvgPercent: number;
+  newRegistrationsCount: number;
+  droppedLinksCount: number;
+  tuitionAmountDue: number;
+  tuitionAmountPaid: number;
+  collectionPercent: number;
+  cardsCount: number;
+  sessionsCount: number;
+}
+
+export interface CenterPulseTeacherAttendanceItem {
+  teacherId: string;
+  teacherName: string;
+  subject: string;
+  attendancePercent: number;
+  prevAttendancePercent: number;
+  sessionsCount: number;
+}
+
+export interface AnalysisReportRecord {
+  id: string;
+  reportDate: string;
+  periodStart: string;
+  periodEnd: string;
+  prevPeriodStart: string;
+  prevPeriodEnd: string;
+  currentMetrics: CenterPulseMetricsSnapshot;
+  previousMetrics: CenterPulseMetricsSnapshot;
+  teacherAttendanceBreakdown: CenterPulseTeacherAttendanceItem[];
+  changesSummary: string;
+  probableCause: string;
+  confidenceLevel: 'عالي' | 'متوسط' | 'ضعيف';
+  insufficientData: boolean;
+  recommendations: MonthlyAnalysisRecommendation[];
+  nextMonthMetric: MonthlyAnalysisNextMetric;
+  ownerId: string;
+  createdAt?: Timestamp;
+}
 

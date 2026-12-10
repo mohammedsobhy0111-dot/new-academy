@@ -127,7 +127,8 @@ export function extractLatestSessionSignals(
   for (const sess of sorted) {
     const entry = sess.entries.find((e) => e.studentId === studentId);
     if (!entry) continue;
-    if (entry.attendance === 'غاب') {
+    const att = String(entry.attendance || '').trim();
+    if (att === 'غاب' || att === 'غايب') {
       consecutiveAbsences += 1;
     } else {
       break;
