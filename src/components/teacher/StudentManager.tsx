@@ -257,6 +257,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   const [syncingManualCard, setSyncingManualCard] = useState(false);
   const [manualCardNotice, setManualCardNotice] = useState<string | null>(null);
   const [sheetNotice, setSheetNotice] = useState<string | null>(null);
+  const [welcomeCard, setWelcomeCard] = useState<{
+    name: string;
+    code: string;
+    phone: string;
+    text: string;
+  } | null>(null);
   const [copiedPortalStudentId, setCopiedPortalStudentId] = useState<string | null>(null);
   const [busyPortalStudentId, setBusyPortalStudentId] = useState<string | null>(null);
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
@@ -1362,6 +1368,17 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           ? `تم تحديث بيانات الطالب ${form.fullName.trim()} بنجاح.`
           : `تم تسجيل الطالب ${form.fullName.trim()} في ${form.gradeLevel.trim()} (كود #${form.studentCode.trim()}) بنجاح.`
       );
+      if (!editingId) {
+        const wName = form.fullName.trim();
+        const wCode = form.studentCode.trim();
+        const wPhone = form.parentPhone.trim().replace(/\D/g, '');
+        setWelcomeCard({
+          name: wName,
+          code: wCode,
+          phone: wPhone,
+          text: `أهلاً بك في سنتر نيو أكاديمي. تم تسجيل الطالب ${wName} بكود ${wCode}، وده شيت المتابعة الخاص بيه، وهنكون معاكم خطوة بخطوة.`,
+        });
+      }
     } catch (err) {
       console.error('Failed to save student:', path, err);
       const rawMsg = err instanceof Error ? err.message : String(err);
@@ -2542,6 +2559,39 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           <button type="button" onClick={() => setSheetNotice(null)} className="cursor-pointer">
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {welcomeCard && (
+        <div className="p-3 rounded-xl bg-white border border-[#B9DBD1] space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-xs font-bold text-[#0B3B32]">
+              رسالة ترحيب جاهزة لولي الأمر — {welcomeCard.name} (كود {welcomeCard.code})
+            </span>
+            <button type="button" onClick={() => setWelcomeCard(null)} className="cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="rounded-lg bg-[#FAF8F5] border border-[#E5E0D5] px-3 py-2 text-[11px] leading-6 whitespace-pre-wrap">
+            {welcomeCard.text}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <a
+              href={`https://wa.me/${welcomeCard.phone ? (welcomeCard.phone.startsWith('20') ? welcomeCard.phone : welcomeCard.phone.replace(/^0/, '20')) : ''}?text=${encodeURIComponent(welcomeCard.text)}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3B32] px-3 py-1.5 text-xs font-bold text-white"
+            >
+              إرسال الترحيب على واتساب
+            </a>
+            <button
+              type="button"
+              onClick={() => void navigator.clipboard.writeText(welcomeCard.text)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#0B3B32] px-3 py-1.5 text-xs font-bold text-[#0B3B32]"
+            >
+              نسخ الرسالة
+            </button>
+          </div>
         </div>
       )}
 
