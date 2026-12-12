@@ -1425,18 +1425,23 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     const alreadyPaid = monthPayments.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
     const dueAmount = Number(student.tuitionAmountDue) || 0;
     if (dueAmount > 0) {
+      // Small tolerance so rounding and a few pounds of change never block a
+      // legitimate payment; anything beyond it is a mistake worth stopping.
+      const monthTolerance = 30;
+      const capAmount = dueAmount + monthTolerance;
       const remaining = Math.max(0, dueAmount - alreadyPaid);
-      if (remaining <= 0) {
+      const summary = `المستحق ${dueAmount} ج.م · المسدد في ${selectedMonthName} ${selectedMonthTargetYear} ${alreadyPaid} ج.م · المتبقي ${remaining} ج.م`;
+      if (alreadyPaid >= capAmount) {
         setSheetNotice(
-          `الطالب ${student.fullName}: المستحق لشهر ${selectedMonthName} ${selectedMonthTargetYear} هو ${dueAmount} ج.م، والمسجل سداده ${alreadyPaid} ج.م. المستحق مكتمل ومفيش مبلغ متبقي، فمينفعش يتسجل سداد جديد.`
+          `الطالب ${student.fullName}: ${summary}. المستحق مكتمل (مع هامش ${monthTolerance} ج.م)، فمينفعش يتسجل سداد جديد.`
         );
         setPayingStudentId(null);
         setPayingAmount('');
         return;
       }
-      if (amt > remaining) {
+      if (alreadyPaid + amt > capAmount) {
         setSheetNotice(
-          `الطالب ${student.fullName}: المستحق ${dueAmount} ج.م، المسدد في ${selectedMonthName} ${alreadyPaid} ج.م، والمتبقي ${remaining} ج.م. المبلغ اللي بتحاول تسجله ${amt} ج.م أكبر من المتبقي، فعدّل المبلغ أو سجّل الباقي بس.`
+          `الطالب ${student.fullName}: ${summary}. المبلغ اللي بتحاول تسجله ${amt} ج.م هيخلي الإجمالي ${alreadyPaid + amt} ج.م، وأقصى حد مسموح ${capAmount} ج.م (المستحق + هامش ${monthTolerance}). عدّل المبلغ أو سجّل الباقي بس.`
         );
         return;
       }
@@ -3508,6 +3513,30 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
                           <td className="py-3 px-3 whitespace-nowrap">
                             <div className="space-y-1">
+                              {(() => {
+                                const paidTotal = Number(st.tuitionAmountPaid) || 0;
+                                const chargedTotal = Number(st.tuitionAmountDue) || 0;
+                                const balance = paidTotal - chargedTotal;
+                                if (paidTotal === 0 && chargedTotal === 0) return null;
+                                return (
+                                  <div
+                                    className={`font-mono text-[10px] tabular-nums font-bold ${
+                                      balance > 0
+                                        ? 'text-[#0D6E52]'
+                                        : balance < 0
+                                        ? 'text-[#B45309]'
+                                        : 'text-[#64748B]'
+                                    }`}
+                                    title="الرصيد = المدفوع ناقص المستحق. الرصيد الدائن بيتحول للشهر اللي بعده."
+                                  >
+                                    {balance > 0
+                                      ? `رصيد دائن ${balance} ج.م`
+                                      : balance < 0
+                                      ? `متأخر ${Math.abs(balance)} ج.م`
+                                      : 'الرصيد صفر'}
+                                  </div>
+                                );
+                              })()}
                               <div className="font-mono font-bold tabular-nums text-[#0F1E2E]">
                                 {monthlyPaid.toLocaleString('en-US')} ج.م
                                 {monthlyDue > 0 && (
@@ -3937,6 +3966,30 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                             <div className="font-mono text-[#64748B] tabular-nums">
                               {s.tuitionAmountPaid} / {s.tuitionAmountDue} ج.م
                             </div>
+                            {(() => {
+                              const paidTotal = Number(s.tuitionAmountPaid) || 0;
+                              const chargedTotal = Number(s.tuitionAmountDue) || 0;
+                              const balance = paidTotal - chargedTotal;
+                              if (paidTotal === 0 && chargedTotal === 0) return null;
+                              return (
+                                <div
+                                  className={`font-mono text-[11px] tabular-nums font-bold ${
+                                    balance > 0
+                                      ? 'text-[#0D6E52]'
+                                      : balance < 0
+                                      ? 'text-[#B45309]'
+                                      : 'text-[#64748B]'
+                                  }`}
+                                  title="الرصيد = المدفوع ناقص المستحق. الرصيد الدائن بيتحول للشهر اللي بعده."
+                                >
+                                  {balance > 0
+                                    ? `رصيد دائن ${balance} ج.م`
+                                    : balance < 0
+                                    ? `متأخر ${Math.abs(balance)} ج.م`
+                                    : 'الرصيد صفر'}
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td
                             className="py-3.5 px-4 whitespace-nowrap"
