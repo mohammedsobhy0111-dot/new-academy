@@ -46,6 +46,28 @@
   }
 }
 
+@keyframes portalBackdropIn {
+  0% {
+    opacity: 0;
+    transform: scale(1.08);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes portalHeadlineIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-26px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 @keyframes portalSplashExit {
   0% {
     opacity: 1;
@@ -53,7 +75,7 @@
   }
   100% {
     opacity: 0;
-    transform: scale(1.03);
+    transform: scale(1.015);
   }
 }
 
@@ -65,8 +87,16 @@
   animation: portalOrbPulse 2.4s ease-in-out infinite;
 }
 
+.animate-portal-backdrop {
+  animation: portalBackdropIn 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-portal-headline {
+  animation: portalHeadlineIn 700ms cubic-bezier(0.22, 1, 0.36, 1) 520ms both;
+}
+
 .animate-portal-splash-exit {
-  animation: portalSplashExit 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: portalSplashExit 620ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
 }
 
 @media print {
