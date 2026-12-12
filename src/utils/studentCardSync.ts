@@ -1,14 +1,18 @@
-import { doc, getDoc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
   computeStudentMetrics,
   matchesSubjectFilter,
+  type ClassGroup,
   type ClassSession,
   type ParentAlert,
   type PortalRegistration,
   type Student,
   type StudentRecord,
+  type TeacherProfile,
 } from '../types';
+import { buildLiveParentCardFields } from './parentPortalToken';
+import type { EnrollmentCard } from '../types';
 
 function normText(v: string | undefined): string {
   return (v || '')
@@ -56,15 +60,31 @@ export async function syncStudentsProgressToCards(params: {
   records: StudentRecord[];
   parentAlerts: ParentAlert[];
   registrations: PortalRegistration[];
-}): Promise<void> {
-  const { targetStudentIds, students, sessions, records, parentAlerts, registrations } = params;
-  if (registrations.length === 0 || students.length === 0) return;
+  groups?: ClassGroup[];
+  teacherProfiles?: TeacherProfile[];
+  skipRecentAlertSync?: boolean;
+}): Promise<number> {
+  const {
+    targetStudentIds,
+    students,
+    sessions,
+    records,
+    parentAlerts,
+    registrations,
+    groups = [],
+    teacherProfiles = [],
+    skipRecentAlertSync = false,
+  } = params;
+  if (students.length === 0) return 0;
 
   const targetSet =
     targetStudentIds && targetStudentIds.length > 0 ? new Set(targetStudentIds) : null;
 
+  let updatedCount = 0;
   const tasks: Promise<void>[] = [];
+  const syncedCardIds = new Set<string>();
 
+  // 1) Sync registration-linked enrollment cards
   for (const reg of registrations) {
     if (!reg.enrollmentCardId) continue;
     const student = findStudentForRegistration(reg, students);
@@ -72,11 +92,11 @@ export async function syncStudentsProgressToCards(params: {
     if (targetSet && !targetSet.has(student.id)) continue;
 
     const cardId = reg.enrollmentCardId;
+    syncedCardIds.add(cardId);
     const regTeacherId = reg.teacherId || '';
     const regTeacherName = reg.teacherName || '';
     const regSubject = reg.subjectName || '';
 
-    // Isolate metrics & alerts strictly to this subject/teacher card
     const scopedSessions = sessions.filter((sess) => {
       if (regTeacherId && sess.teacherId) return sess.teacherId === regTeacherId;
       if (regTeacherName && sess.instructorName && sess.instructorName.includes(regTeacherName)) {
@@ -93,19 +113,21 @@ export async function syncStudentsProgressToCards(params: {
 
     const metrics = computeStudentMetrics(student.id, scopedSessions, scopedRecords);
 
-    const matchingAlerts = parentAlerts
-      .filter((a) => {
-        const matchesStudent =
-          a.studentId === student.id || normText(a.studentName) === normText(student.fullName);
-        if (!matchesStudent) return false;
-        if (regTeacherId && a.teacherId) return a.teacherId === regTeacherId;
-        return true;
-      })
-      .sort((a, b) => {
-        const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : Date.now();
-        const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : Date.now();
-        return tb - ta;
-      });
+    const matchingAlerts = skipRecentAlertSync
+      ? []
+      : parentAlerts
+          .filter((a) => {
+            const matchesStudent =
+              a.studentId === student.id || normText(a.studentName) === normText(student.fullName);
+            if (!matchesStudent) return false;
+            if (regTeacherId && a.teacherId) return a.teacherId === regTeacherId;
+            return true;
+          })
+          .sort((a, b) => {
+            const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : Date.now();
+            const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : Date.now();
+            return tb - ta;
+          });
 
     const latestAlert = matchingAlerts[0];
     const latestExam = metrics.recentExams[0];
@@ -113,12 +135,14 @@ export async function syncStudentsProgressToCards(params: {
     const patch: Record<string, unknown> = {
       studentId: student.id.slice(0, 128),
       studentCode: student.studentCode.slice(0, 32),
+      groupName: (student.groupName || '').slice(0, 100),
       academicStatus: student.academicStatus,
       tuitionStatus: student.tuitionStatus,
       monthlyDue: Math.max(0, Number(student.tuitionAmountDue) || 0),
       monthlyPaid: Math.max(0, Number(student.tuitionAmountPaid) || 0),
       totalSessions: metrics.totalSessions,
       attendedCount: metrics.attendedCount,
+      absentCount: metrics.absentCount,
       reportUpdatedAt: serverTimestamp(),
     };
 
@@ -130,6 +154,12 @@ export async function syncStudentsProgressToCards(params: {
     }
     if (typeof metrics.homeworkPercent === 'number') {
       patch.homeworkPercent = metrics.homeworkPercent;
+    }
+    if (typeof metrics.recitationPercent === 'number') {
+      patch.recitationPercent = metrics.recitationPercent;
+    }
+    if (typeof metrics.activityPercent === 'number') {
+      patch.activityPercent = metrics.activityPercent;
     }
     if (typeof metrics.examAvgPercent === 'number') {
       patch.examAvgPercent = metrics.examAvgPercent;
@@ -155,7 +185,7 @@ export async function syncStudentsProgressToCards(params: {
         patch.dayOneRecordedDate = student.dayOneRecordedDate.trim().slice(0, 40);
       }
     }
-    if (latestAlert) {
+    if (latestAlert && !skipRecentAlertSync) {
       patch.recentAlertTitle = latestAlert.title.slice(0, 160);
       patch.recentAlertMessage = latestAlert.message.slice(0, 1200);
       patch.recentAlertPriority = latestAlert.priority;
@@ -169,6 +199,7 @@ export async function syncStudentsProgressToCards(params: {
           const snap = await getDoc(ref);
           if (snap.exists()) {
             await updateDoc(ref, patch);
+            updatedCount += 1;
           }
         } catch (err) {
           console.warn('Enrollment card sync skipped:', cardId, err);
@@ -177,5 +208,54 @@ export async function syncStudentsProgressToCards(params: {
     );
   }
 
+  // 2) Always sync live tokenized parent portal cards (?parent=<token>)
+  for (const student of students) {
+    const token = (student.parentPortalToken || '').trim();
+    if (!token || syncedCardIds.has(token)) continue;
+    if (targetSet && !targetSet.has(student.id)) continue;
+
+    const liveFields = buildLiveParentCardFields({
+      student,
+      token,
+      sessions,
+      records,
+      groups,
+      teacherProfiles,
+      parentAlerts,
+      skipRecentAlertSync,
+    });
+
+    tasks.push(
+      (async () => {
+        try {
+          const ref = doc(db, 'enrollment_cards', token);
+          const snap = await getDoc(ref);
+          if (snap.exists()) {
+            const existingCard = snap.data() as EnrollmentCard;
+            // Respect locked finalized report on card until teacher explicitly clicks إعادة فتح
+            if (existingCard.isReportLocked && liveFields.isReportLocked) {
+              const preservedFields = { ...liveFields };
+              delete preservedFields.monthlyReportJson;
+              delete preservedFields.reportMonthLabel;
+              delete preservedFields.isReportLocked;
+              await updateDoc(ref, preservedFields);
+            } else {
+              await updateDoc(ref, liveFields);
+            }
+          } else {
+            await setDoc(ref, {
+              ...liveFields,
+              submittedAt: serverTimestamp(),
+            });
+          }
+          updatedCount += 1;
+        } catch (err) {
+          console.warn('Parent portal token card sync skipped:', token, err);
+        }
+      })()
+    );
+  }
+
   await Promise.all(tasks);
+  return updatedCount;
 }

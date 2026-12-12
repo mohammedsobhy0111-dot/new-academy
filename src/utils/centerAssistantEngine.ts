@@ -16,6 +16,7 @@ import {
   type MonthlyAnalysisRecommendation,
   type ParentAlert,
   type PortalRegistration,
+  type ResolvedCenterAssistantConfig,
   type Student,
   type StudentRecord,
   type StudentTeacherLink,
@@ -24,6 +25,12 @@ import {
 import { attachAuditToBatch, type AuditActorContext } from './auditLog';
 import { getLocalTodayIso, sanitizeFirestoreId, subtractIsoDays } from './absenceAlertsEngine';
 import {
+  ASSISTANT_CONFIG_DEFAULTS,
+  isRuleEnabledInAssistantConfig,
+  renderAssistantTemplate,
+  resolveAssistantConfig,
+} from './assistantConfig';
+import {
   buildCenterRuleAlertDocId,
   detectRuleCategoriesFromAlert,
   findOpenRuleAlert,
@@ -31,8 +38,8 @@ import {
   type CenterRuleAlertCandidate,
 } from './teacherAutomation';
 
-export const CENTER_ASSISTANT_LOOKBACK_DAYS = 14;
-export const DEFAULT_ATTENDANCE_ALERT_THRESHOLD = 3;
+export const CENTER_ASSISTANT_LOOKBACK_DAYS = ASSISTANT_CONFIG_DEFAULTS.absencePeriodDays;
+export const DEFAULT_ATTENDANCE_ALERT_THRESHOLD = ASSISTANT_CONFIG_DEFAULTS.absenceThreshold;
 export const NUMERIC_ONLY_MESSAGE_PREFIX = '[أرقام فقط] ';
 
 function tsToIso(ts?: Timestamp): string {
@@ -55,34 +62,27 @@ function inDateRange(dateStr: string | undefined, start: string, end: string): b
 }
 
 /**
- * Reads numeric absence threshold from teacher_profiles.alertRules.attendanceRule if numeric,
- * otherwise falls back strictly to 3.
+ * Reads absence threshold strictly from center_settings/assistant_config.
  */
 export function resolveAttendanceThresholdFromProfile(
-  teacherId: string | undefined,
-  teacherProfiles: TeacherProfile[]
+  _teacherId: string | undefined,
+  _teacherProfiles: TeacherProfile[],
+  assistantConfig?: ResolvedCenterAssistantConfig
 ): number {
-  if (!teacherId) return DEFAULT_ATTENDANCE_ALERT_THRESHOLD;
-  const profile = teacherProfiles.find((tp) => tp.id === teacherId);
-  const rawVal = (profile?.alertRules as Record<string, unknown> | undefined)?.attendanceRule;
-  if (typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal >= 1) {
-    return Math.round(rawVal);
-  }
-  if (typeof rawVal === 'string' && /^\d+$/.test(rawVal.trim())) {
-    const parsed = Number(rawVal.trim());
-    if (Number.isFinite(parsed) && parsed >= 1) return Math.round(parsed);
-  }
-  return DEFAULT_ATTENDANCE_ALERT_THRESHOLD;
+  const cfg = assistantConfig || resolveAssistantConfig(null);
+  return cfg.absenceThreshold;
 }
 
 export interface Student14DayClassSessionAbsence {
   studentId: string;
   studentName: string;
+  gradeLevel: string;
   parentPhone: string;
   groupName: string;
   teacherId: string;
   teacherName: string;
   absenceCount: number;
+  consecutiveCount: number;
   dates: string[];
   latestDate: string;
   absenceReasons: string[];
@@ -95,13 +95,15 @@ export function compute14DayAbsencesFromClassSessions(params: {
   groups: ClassGroup[];
   teacherProfiles: TeacherProfile[];
   scopedTeacherId?: string | null;
+  assistantConfig?: ResolvedCenterAssistantConfig;
 }): {
   periodStart: string;
   periodEnd: string;
   rows: Student14DayClassSessionAbsence[];
 } {
+  const cfg = params.assistantConfig || resolveAssistantConfig(null);
   const periodEnd = getLocalTodayIso();
-  const periodStart = subtractIsoDays(periodEnd, CENTER_ASSISTANT_LOOKBACK_DAYS - 1);
+  const periodStart = subtractIsoDays(periodEnd, Math.max(1, cfg.absencePeriodDays) - 1);
 
   const studentMap = new Map(params.students.map((s) => [s.id, s]));
   const groupMap = new Map(params.groups.map((g) => [g.id, g]));
@@ -110,6 +112,7 @@ export function compute14DayAbsencesFromClassSessions(params: {
   interface RawAbsenceHit {
     studentId: string;
     studentName: string;
+    gradeLevel: string;
     parentPhone: string;
     groupName: string;
     teacherId: string;
@@ -120,17 +123,92 @@ export function compute14DayAbsencesFromClassSessions(params: {
 
   const hitsByStudent = new Map<string, RawAbsenceHit[]>();
 
+  // Compute consecutive absences per student across sessions sorted descending
+  const sortedDesc = [...params.classSessions].sort((a, b) =>
+    (b.sessionDate || '').localeCompare(a.sessionDate || '')
+  );
+  const consecutiveByStudent = new Map<string, number>();
+  const streakBroken = new Set<string>();
+  const latestMetaByStudent = new Map<
+    string,
+    {
+      studentName: string;
+      gradeLevel: string;
+      parentPhone: string;
+      groupName: string;
+      teacherId: string;
+      teacherName: string;
+      latestDate: string;
+      reasons: string[];
+    }
+  >();
+
+  sortedDesc.forEach((sess) => {
+    const sessDate = (sess.sessionDate || '').trim().slice(0, 10);
+    if (!sessDate) return;
+    sess.entries.forEach((entry) => {
+      const st = studentMap.get(entry.studentId);
+      const teacherId = (sess.teacherId || st?.teacherId || '').trim();
+      if (params.scopedTeacherId && teacherId !== params.scopedTeacherId) return;
+
+      const attStr = String(entry.attendance || '').trim();
+      const prof = teacherId ? teacherMap.get(teacherId) : undefined;
+      const rules = resolveTeacherAlertRules(prof?.alertRules);
+      const isAbsent =
+        attStr === 'غاب' ||
+        attStr === 'غايب' ||
+        (attStr === 'اعتذر' && rules.attendanceRule === 'absent_or_excused');
+
+      if (!streakBroken.has(entry.studentId)) {
+        if (isAbsent) {
+          consecutiveByStudent.set(
+            entry.studentId,
+            (consecutiveByStudent.get(entry.studentId) || 0) + 1
+          );
+          if (!latestMetaByStudent.has(entry.studentId)) {
+            const grp = sess.groupId ? groupMap.get(sess.groupId) : undefined;
+            latestMetaByStudent.set(entry.studentId, {
+              studentName: (st?.fullName || entry.studentName || '').trim(),
+              gradeLevel: st?.gradeLevel || '',
+              parentPhone: (st?.parentPhone || '').trim(),
+              groupName: (sess.groupName || grp?.title || st?.groupName || 'بدون جروب').trim(),
+              teacherId,
+              teacherName: (
+                sess.instructorName ||
+                prof?.name ||
+                grp?.teacherName ||
+                'غير محدد'
+              ).trim(),
+              latestDate: sessDate,
+              reasons: entry.absenceReason?.trim() ? [entry.absenceReason.trim()] : [],
+            });
+          } else if (entry.absenceReason?.trim()) {
+            latestMetaByStudent.get(entry.studentId)!.reasons.push(entry.absenceReason.trim());
+          }
+        } else {
+          streakBroken.add(entry.studentId);
+        }
+      }
+    });
+  });
+
   params.classSessions.forEach((sess) => {
     const sessDate = (sess.sessionDate || '').trim().slice(0, 10);
     if (!inDateRange(sessDate, periodStart, periodEnd)) return;
 
     sess.entries.forEach((entry) => {
-      const attStr = String(entry.attendance || '').trim();
-      if (attStr !== 'غاب' && attStr !== 'غايب') return;
-
       const st = studentMap.get(entry.studentId);
       const teacherId = (sess.teacherId || st?.teacherId || '').trim();
       if (params.scopedTeacherId && teacherId !== params.scopedTeacherId) return;
+
+      const prof = teacherId ? teacherMap.get(teacherId) : undefined;
+      const rules = resolveTeacherAlertRules(prof?.alertRules);
+      const attStr = String(entry.attendance || '').trim();
+      const isAbsent =
+        attStr === 'غاب' ||
+        attStr === 'غايب' ||
+        (attStr === 'اعتذر' && rules.attendanceRule === 'absent_or_excused');
+      if (!isAbsent) return;
 
       const grp = sess.groupId ? groupMap.get(sess.groupId) : undefined;
       const groupName = (
@@ -140,7 +218,6 @@ export function compute14DayAbsencesFromClassSessions(params: {
         'بدون جروب'
       ).trim();
 
-      const prof = teacherId ? teacherMap.get(teacherId) : undefined;
       const teacherName = (
         sess.instructorName ||
         prof?.name ||
@@ -155,6 +232,7 @@ export function compute14DayAbsencesFromClassSessions(params: {
       list.push({
         studentId: entry.studentId,
         studentName,
+        gradeLevel: st?.gradeLevel || '',
         parentPhone: (st?.parentPhone || '').trim(),
         groupName,
         teacherId,
@@ -167,13 +245,13 @@ export function compute14DayAbsencesFromClassSessions(params: {
   });
 
   const rows: Student14DayClassSessionAbsence[] = [];
+  const seenIds = new Set<string>();
+
   hitsByStudent.forEach((hits, studentId) => {
+    seenIds.add(studentId);
     hits.sort((a, b) => a.date.localeCompare(b.date));
     const latest = hits[hits.length - 1];
-    const thresholdUsed = resolveAttendanceThresholdFromProfile(
-      latest.teacherId,
-      params.teacherProfiles
-    );
+    const thresholdUsed = cfg.absenceThreshold;
     const absenceReasons = Array.from(
       new Set(hits.map((h) => h.absenceReason).filter(Boolean))
     );
@@ -181,11 +259,13 @@ export function compute14DayAbsencesFromClassSessions(params: {
     rows.push({
       studentId,
       studentName: latest.studentName,
+      gradeLevel: latest.gradeLevel,
       parentPhone: latest.parentPhone,
       groupName: latest.groupName,
       teacherId: latest.teacherId,
       teacherName: latest.teacherName,
       absenceCount: hits.length,
+      consecutiveCount: consecutiveByStudent.get(studentId) || 0,
       dates: hits.map((h) => h.date),
       latestDate: latest.date,
       absenceReasons,
@@ -193,7 +273,36 @@ export function compute14DayAbsencesFromClassSessions(params: {
     });
   });
 
-  rows.sort((a, b) => b.absenceCount - a.absenceCount || b.latestDate.localeCompare(a.latestDate));
+  // Also include students whose consecutive streak triggered even if hits inside period < threshold
+  if (cfg.consecutiveAbsenceAlertEnabled) {
+    consecutiveByStudent.forEach((streak, studentId) => {
+      if (seenIds.has(studentId) || streak < cfg.consecutiveAbsenceThreshold) return;
+      const meta = latestMetaByStudent.get(studentId);
+      if (!meta || !meta.studentName) return;
+      rows.push({
+        studentId,
+        studentName: meta.studentName,
+        gradeLevel: meta.gradeLevel,
+        parentPhone: meta.parentPhone,
+        groupName: meta.groupName,
+        teacherId: meta.teacherId,
+        teacherName: meta.teacherName,
+        absenceCount: streak,
+        consecutiveCount: streak,
+        dates: [meta.latestDate],
+        latestDate: meta.latestDate,
+        absenceReasons: Array.from(new Set(meta.reasons)),
+        thresholdUsed: cfg.absenceThreshold,
+      });
+    });
+  }
+
+  rows.sort(
+    (a, b) =>
+      b.absenceCount - a.absenceCount ||
+      b.consecutiveCount - a.consecutiveCount ||
+      b.latestDate.localeCompare(a.latestDate)
+  );
   return { periodStart, periodEnd, rows };
 }
 
@@ -273,6 +382,7 @@ export function evaluateAllCenterAssistantRuleAlerts(params: {
   parentAlerts: ParentAlert[];
   teacherProfiles: TeacherProfile[];
   scopedTeacherId?: string | null;
+  assistantConfig?: ResolvedCenterAssistantConfig;
 }): {
   periodStart: string;
   periodEnd: string;
@@ -287,7 +397,9 @@ export function evaluateAllCenterAssistantRuleAlerts(params: {
     parentAlerts,
     teacherProfiles,
     scopedTeacherId,
+    assistantConfig,
   } = params;
+  const cfg = assistantConfig || resolveAssistantConfig(null);
 
   const absence14dResult = compute14DayAbsencesFromClassSessions({
     classSessions,
@@ -295,6 +407,7 @@ export function evaluateAllCenterAssistantRuleAlerts(params: {
     groups,
     teacherProfiles,
     scopedTeacherId,
+    assistantConfig: cfg,
   });
 
   const ruleCandidates = scanAllRuleAlertTriggers({
@@ -304,7 +417,8 @@ export function evaluateAllCenterAssistantRuleAlerts(params: {
     alerts: parentAlerts,
     teacherProfiles,
     scopedTeacherId: scopedTeacherId || undefined,
-  });
+    assistantConfig: cfg,
+  }).filter((c) => isRuleEnabledInAssistantConfig(c.ruleType, cfg));
 
   const studentMap = new Map(students.map((s) => [s.id, s]));
   const profileMap = new Map(teacherProfiles.map((p) => [p.id, p]));
@@ -314,62 +428,138 @@ export function evaluateAllCenterAssistantRuleAlerts(params: {
 
   for (const cand of ruleCandidates) {
     if (cand.ruleType === 'attendance') {
+      if (!cfg.enableAttendanceAlerts) continue;
       const abs14 = absence14dMap.get(cand.studentId);
-      if (abs14 && abs14.absenceCount >= abs14.thresholdUsed) {
+      const periodTriggered = abs14 ? abs14.absenceCount >= cfg.absenceThreshold : false;
+      const streakTriggered =
+        cfg.consecutiveAbsenceAlertEnabled &&
+        abs14 !== undefined &&
+        abs14.consecutiveCount >= cfg.consecutiveAbsenceThreshold;
+
+      if (abs14 && (periodTriggered || streakTriggered)) {
+        const urgentLimit = cfg.absenceThreshold + 2;
+        const isUrgent =
+          abs14.absenceCount >= urgentLimit ||
+          (streakTriggered && abs14.consecutiveCount >= cfg.atRiskConsecutiveAbsences);
+        const reasonSummary =
+          streakTriggered && !periodTriggered
+            ? `غياب متتالي ${abs14.consecutiveCount} حصص (الحد ${cfg.consecutiveAbsenceThreshold})${
+                abs14.absenceReasons.length > 0 ? ` — ${abs14.absenceReasons.join(' · ')}` : ''
+              }`
+            : `غياب ${abs14.absenceCount} مرات خلال آخر ${cfg.absencePeriodDays} يوم (آخرها ${abs14.latestDate})${
+                abs14.absenceReasons.length > 0 ? ` — ${abs14.absenceReasons.join(' · ')}` : ''
+              }`;
+
+        const effectiveMessage =
+          cfg.messageMode === 'template'
+            ? renderAssistantTemplate(cfg.messageTemplate, {
+                studentName: abs14.studentName,
+                count: periodTriggered ? abs14.absenceCount : abs14.consecutiveCount,
+                ruleTitle: 'الغياب',
+                groupName: abs14.groupName,
+                teacherName: abs14.teacherName,
+                periodDays: cfg.absencePeriodDays,
+                dates: abs14.dates,
+                threshold:
+                  streakTriggered && !periodTriggered
+                    ? cfg.consecutiveAbsenceThreshold
+                    : cfg.absenceThreshold,
+                gradeLevel: abs14.gradeLevel,
+              })
+            : cand.message;
+
         mergedByKey.set(cand.candidateKey, {
           ...cand,
-          priority: abs14.absenceCount >= 5 ? 'عاجل' : cand.priority,
-          reasonSummary: `غياب ${abs14.absenceCount} مرات خلال آخر 14 يوم (آخرها ${abs14.latestDate})${
-            abs14.absenceReasons.length > 0 ? ` — ${abs14.absenceReasons.join(' · ')}` : ''
-          }`,
+          parentPhone: cfg.recipientScope === 'manager_only' ? '' : cand.parentPhone,
+          priority: isUrgent ? 'عاجل' : cand.priority,
+          reasonSummary,
           sourceDate: abs14.latestDate,
           title: `تنبيه غياب (${abs14.absenceCount} حصص · آخر غياب ${abs14.latestDate}) · ${abs14.groupName}`.slice(
             0,
             FIELD_LIMITS.titleMax
           ),
+          message: effectiveMessage.slice(0, FIELD_LIMITS.alertMessageMax),
         });
         continue;
       }
     }
-    mergedByKey.set(cand.candidateKey, cand);
+    mergedByKey.set(cand.candidateKey, {
+      ...cand,
+      parentPhone: cfg.recipientScope === 'manager_only' ? '' : cand.parentPhone,
+    });
   }
 
-  // Also ensure students meeting the 14-day absence threshold are added if attendanceRule is not 'off'
-  for (const abs14 of absence14dResult.rows) {
-    if (abs14.absenceCount < abs14.thresholdUsed) continue;
-    const candKey = `${abs14.studentId}__attendance`;
-    if (mergedByKey.has(candKey)) continue;
+  // Ensure period or consecutive absences are added ONLY if attendance alerts are enabled
+  if (cfg.enableAttendanceAlerts) {
+    for (const abs14 of absence14dResult.rows) {
+      const periodTriggered = abs14.absenceCount >= cfg.absenceThreshold;
+      const streakTriggered =
+        cfg.consecutiveAbsenceAlertEnabled &&
+        abs14.consecutiveCount >= cfg.consecutiveAbsenceThreshold;
+      if (!periodTriggered && !streakTriggered) continue;
 
-    const st = studentMap.get(abs14.studentId);
-    const resolvedTid = scopedTeacherId || abs14.teacherId || st?.teacherId || '';
-    const profile = resolvedTid ? profileMap.get(resolvedTid) : undefined;
-    const rules = resolveTeacherAlertRules(profile?.alertRules);
-    if (rules.attendanceRule === 'off') continue;
+      const candKey = `${abs14.studentId}__attendance`;
+      if (mergedByKey.has(candKey)) continue;
 
-    const existingOpenAlert = findOpenRuleAlert(parentAlerts, abs14.studentId, 'attendance') || null;
-    mergedByKey.set(candKey, {
-      candidateKey: candKey,
-      ruleType: 'attendance',
-      studentId: abs14.studentId,
-      studentName: abs14.studentName,
-      parentPhone: (abs14.parentPhone || st?.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
-      gradeLevel: st?.gradeLevel || '',
-      groupName: abs14.groupName,
-      teacherId: resolvedTid,
-      priority: abs14.absenceCount >= 5 ? 'عاجل' : 'مهم',
-      reasonSummary: `غياب ${abs14.absenceCount} مرات خلال آخر 14 يوم (آخرها ${abs14.latestDate})`,
-      sourceDate: abs14.latestDate,
-      sourceLabel: abs14.groupName,
-      title: `تنبيه غياب (${abs14.absenceCount} حصص · آخر غياب ${abs14.latestDate}) · ${abs14.groupName}`.slice(
-        0,
-        FIELD_LIMITS.titleMax
-      ),
-      message: `${NUMERIC_ONLY_MESSAGE_PREFIX}غياب ${abs14.absenceCount} مرات خلال آخر 14 يوم (${abs14.dates.join('، ')})`.slice(
-        0,
-        FIELD_LIMITS.alertMessageMax
-      ),
-      existingOpenAlert,
-    });
+      const st = studentMap.get(abs14.studentId);
+      const resolvedTid = scopedTeacherId || abs14.teacherId || st?.teacherId || '';
+      const profile = resolvedTid ? profileMap.get(resolvedTid) : undefined;
+      const rules = resolveTeacherAlertRules(profile?.alertRules);
+      if (rules.attendanceRule === 'off') continue;
+
+      const existingOpenAlert =
+        findOpenRuleAlert(parentAlerts, abs14.studentId, 'attendance') || null;
+      const urgentLimit = cfg.absenceThreshold + 2;
+      const isUrgent =
+        abs14.absenceCount >= urgentLimit ||
+        (streakTriggered && abs14.consecutiveCount >= cfg.atRiskConsecutiveAbsences);
+
+      const defaultMsg = `${NUMERIC_ONLY_MESSAGE_PREFIX}غياب ${abs14.absenceCount} مرات خلال آخر ${cfg.absencePeriodDays} يوم (${abs14.dates.join('، ')})`;
+      const effectiveMsg =
+        cfg.messageMode === 'template'
+          ? renderAssistantTemplate(cfg.messageTemplate, {
+              studentName: abs14.studentName,
+              count: periodTriggered ? abs14.absenceCount : abs14.consecutiveCount,
+              ruleTitle: 'الغياب',
+              groupName: abs14.groupName,
+              teacherName: abs14.teacherName,
+              periodDays: cfg.absencePeriodDays,
+              dates: abs14.dates,
+              threshold:
+                streakTriggered && !periodTriggered
+                  ? cfg.consecutiveAbsenceThreshold
+                  : cfg.absenceThreshold,
+              gradeLevel: abs14.gradeLevel || st?.gradeLevel || '',
+            })
+          : defaultMsg;
+
+      mergedByKey.set(candKey, {
+        candidateKey: candKey,
+        ruleType: 'attendance',
+        studentId: abs14.studentId,
+        studentName: abs14.studentName,
+        parentPhone:
+          cfg.recipientScope === 'manager_only'
+            ? ''
+            : (abs14.parentPhone || st?.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
+        gradeLevel: st?.gradeLevel || '',
+        groupName: abs14.groupName,
+        teacherId: resolvedTid,
+        priority: isUrgent ? 'عاجل' : 'مهم',
+        reasonSummary:
+          streakTriggered && !periodTriggered
+            ? `غياب متتالي ${abs14.consecutiveCount} حصص (الحد ${cfg.consecutiveAbsenceThreshold})`
+            : `غياب ${abs14.absenceCount} مرات خلال آخر ${cfg.absencePeriodDays} يوم (آخرها ${abs14.latestDate})`,
+        sourceDate: abs14.latestDate,
+        sourceLabel: abs14.groupName,
+        title: `تنبيه غياب (${abs14.absenceCount} حصص · آخر غياب ${abs14.latestDate}) · ${abs14.groupName}`.slice(
+          0,
+          FIELD_LIMITS.titleMax
+        ),
+        message: effectiveMsg.slice(0, FIELD_LIMITS.alertMessageMax),
+        existingOpenAlert,
+      });
+    }
   }
 
   return {
@@ -386,8 +576,17 @@ export async function reconcileAllRuleParentAlerts(params: {
   existingParentAlerts: ParentAlert[];
   ownerId: string;
   auditActor?: AuditActorContext;
+  assistantConfig?: ResolvedCenterAssistantConfig;
 }): Promise<CenterAssistantAlertsSyncResult> {
-  const { candidates, absences14d, existingParentAlerts, ownerId, auditActor } = params;
+  const {
+    candidates,
+    absences14d,
+    existingParentAlerts,
+    ownerId,
+    auditActor,
+    assistantConfig,
+  } = params;
+  const cfg = assistantConfig || resolveAssistantConfig(null);
 
   const createdByRule: Record<CenterAlertRuleType, number> = {
     attendance: 0,
@@ -402,7 +601,12 @@ export async function reconcileAllRuleParentAlerts(params: {
   let skippedExistingOpenCount = 0;
   let aiFailedCount = 0;
 
-  if (candidates.length === 0) {
+  // Hard filter: disabled rule types NEVER emit alerts
+  const enabledCandidates = candidates.filter((cand) =>
+    isRuleEnabledInAssistantConfig(cand.ruleType, cfg)
+  );
+
+  if (enabledCandidates.length === 0) {
     return { createdCount, skippedExistingOpenCount, aiFailedCount, createdByRule };
   }
 
@@ -411,7 +615,7 @@ export async function reconcileAllRuleParentAlerts(params: {
   let batch = writeBatch(db);
   let batchOps = 0;
 
-  for (const cand of candidates) {
+  for (const cand of enabledCandidates) {
     const batchKey = `${cand.studentId}__${cand.ruleType}`;
     const alreadyOpen =
       inBatchOpenKeys.has(batchKey) ||
@@ -425,10 +629,30 @@ export async function reconcileAllRuleParentAlerts(params: {
 
     let finalMessage = cand.message;
 
-    // Enrich 14-day attendance alerts via server-side Gemini when >= threshold, with graceful fallback
-    if (cand.ruleType === 'attendance') {
+    // Hard rule: If static template mode, NEVER invoke Gemini; always format via template
+    if (cfg.messageMode === 'template') {
+      const abs14 = cand.ruleType === 'attendance' ? abs14Map.get(cand.studentId) : undefined;
+      if (abs14) {
+        finalMessage = renderAssistantTemplate(cfg.messageTemplate, {
+          studentName: abs14.studentName,
+          count: abs14.absenceCount,
+          ruleTitle: 'الغياب',
+          groupName: abs14.groupName,
+          teacherName: abs14.teacherName,
+          periodDays: cfg.absencePeriodDays,
+          dates: abs14.dates,
+          threshold: cfg.absenceThreshold,
+          gradeLevel: abs14.gradeLevel || cand.gradeLevel,
+        });
+      }
+    } else if (cand.ruleType === 'attendance') {
       const abs14 = abs14Map.get(cand.studentId);
-      if (abs14 && abs14.absenceCount >= abs14.thresholdUsed) {
+      const triggered =
+        abs14 &&
+        (abs14.absenceCount >= cfg.absenceThreshold ||
+          (cfg.consecutiveAbsenceAlertEnabled &&
+            abs14.consecutiveCount >= cfg.consecutiveAbsenceThreshold));
+      if (abs14 && triggered) {
         const aiRes = await requestCenterAssistantAbsenceMessage({
           studentName: abs14.studentName,
           groupName: abs14.groupName,
@@ -441,7 +665,7 @@ export async function reconcileAllRuleParentAlerts(params: {
           finalMessage = aiRes.message;
         } else {
           aiFailedCount += 1;
-          finalMessage = `${NUMERIC_ONLY_MESSAGE_PREFIX}غياب ${abs14.absenceCount} مرات خلال آخر 14 يوم (${abs14.dates.join('، ')})`;
+          finalMessage = `${NUMERIC_ONLY_MESSAGE_PREFIX}غياب ${abs14.absenceCount} مرات خلال آخر ${cfg.absencePeriodDays} يوم (${abs14.dates.join('، ')})`;
         }
       }
     }
@@ -450,10 +674,13 @@ export async function reconcileAllRuleParentAlerts(params: {
       buildCenterRuleAlertDocId(cand.ruleType, cand.studentId, cand.sourceDate)
     );
 
+    const effectivePhone =
+      cfg.recipientScope === 'manager_only' ? '' : cand.parentPhone?.trim() || '';
+
     batch.set(doc(db, 'parent_alerts', alertId), {
       studentId: cand.studentId.slice(0, 128),
       studentName: cand.studentName.slice(0, 120),
-      ...(cand.parentPhone ? { parentPhone: cand.parentPhone.slice(0, 32) } : {}),
+      ...(effectivePhone ? { parentPhone: effectivePhone.slice(0, 32) } : {}),
       title: cand.title.slice(0, FIELD_LIMITS.titleMax),
       message: finalMessage.slice(0, FIELD_LIMITS.alertMessageMax),
       priority: cand.priority,
@@ -501,10 +728,19 @@ export async function reconcileParentAbsenceAlerts(params: {
   periodEnd: string;
   ownerId: string;
   auditActor?: AuditActorContext;
+  assistantConfig?: ResolvedCenterAssistantConfig;
 }): Promise<CenterAssistantAlertsSyncResult> {
-  const { candidates, existingParentAlerts, periodStart, periodEnd, ownerId, auditActor } = params;
+  const {
+    candidates,
+    existingParentAlerts,
+    periodStart,
+    periodEnd,
+    ownerId,
+    auditActor,
+    assistantConfig,
+  } = params;
+  const cfg = assistantConfig || resolveAssistantConfig(null);
 
-  const overThreshold = candidates.filter((c) => c.absenceCount >= c.thresholdUsed);
   let createdCount = 0;
   let skippedExistingOpenCount = 0;
   let aiFailedCount = 0;
@@ -516,6 +752,17 @@ export async function reconcileParentAbsenceAlerts(params: {
     activity: 0,
     fees: 0,
   };
+
+  if (!cfg.enableAttendanceAlerts) {
+    return { createdCount, skippedExistingOpenCount, aiFailedCount, createdByRule: emptyByRule };
+  }
+
+  const overThreshold = candidates.filter(
+    (c) =>
+      c.absenceCount >= cfg.absenceThreshold ||
+      (cfg.consecutiveAbsenceAlertEnabled &&
+        c.consecutiveCount >= cfg.consecutiveAbsenceThreshold)
+  );
 
   if (overThreshold.length === 0) {
     return { createdCount, skippedExistingOpenCount, aiFailedCount, createdByRule: emptyByRule };
@@ -533,35 +780,58 @@ export async function reconcileParentAbsenceAlerts(params: {
       continue;
     }
 
-    const aiRes = await requestCenterAssistantAbsenceMessage({
-      studentName: cand.studentName,
-      groupName: cand.groupName,
-      teacherName: cand.teacherName,
-      absenceCount: cand.absenceCount,
-      dates: cand.dates,
-      absenceReasons: cand.absenceReasons,
-    });
+    let finalMessage: string;
+    if (cfg.messageMode === 'template') {
+      finalMessage = renderAssistantTemplate(cfg.messageTemplate, {
+        studentName: cand.studentName,
+        count: cand.absenceCount,
+        ruleTitle: 'الغياب',
+        groupName: cand.groupName,
+        teacherName: cand.teacherName,
+        periodDays: cfg.absencePeriodDays,
+        dates: cand.dates,
+        threshold: cfg.absenceThreshold,
+        gradeLevel: cand.gradeLevel,
+      });
+    } else {
+      const aiRes = await requestCenterAssistantAbsenceMessage({
+        studentName: cand.studentName,
+        groupName: cand.groupName,
+        teacherName: cand.teacherName,
+        absenceCount: cand.absenceCount,
+        dates: cand.dates,
+        absenceReasons: cand.absenceReasons,
+      });
 
-    if (!aiRes.ok) {
-      aiFailedCount += 1;
+      if (!aiRes.ok) {
+        aiFailedCount += 1;
+      }
+
+      finalMessage = aiRes.ok
+        ? aiRes.message
+        : `${NUMERIC_ONLY_MESSAGE_PREFIX}غياب ${cand.absenceCount} مرات خلال آخر ${cfg.absencePeriodDays} يوم (${cand.dates.join('، ')})`;
     }
 
     const alertId = sanitizeFirestoreId(createDocId('pa'));
-    const priority = cand.absenceCount >= 5 ? 'عاجل' : 'مهم';
+    const urgentLimit = cfg.absenceThreshold + 2;
+    const priority =
+      cand.absenceCount >= urgentLimit ||
+      (cfg.consecutiveAbsenceAlertEnabled &&
+        cand.consecutiveCount >= cfg.atRiskConsecutiveAbsences)
+        ? 'عاجل'
+        : 'مهم';
     const title = `تنبيه غياب (${cand.absenceCount} حصص · آخر غياب ${cand.latestDate}) · ${cand.groupName}`.slice(
       0,
       160
     );
-    const message = (
-      aiRes.ok
-        ? aiRes.message
-        : `${NUMERIC_ONLY_MESSAGE_PREFIX}غياب ${cand.absenceCount} مرات خلال آخر 14 يوم (${cand.dates.join('، ')})`
-    ).slice(0, 1200);
+    const message = finalMessage.slice(0, 1200);
+    const effectivePhone =
+      cfg.recipientScope === 'manager_only' ? '' : cand.parentPhone?.trim() || '';
 
     batch.set(doc(db, 'parent_alerts', alertId), {
       studentId: cand.studentId,
       studentName: cand.studentName.slice(0, 120),
-      ...(cand.parentPhone ? { parentPhone: cand.parentPhone.slice(0, 32) } : {}),
+      ...(effectivePhone ? { parentPhone: effectivePhone.slice(0, 32) } : {}),
       title,
       message,
       priority,

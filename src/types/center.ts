@@ -345,14 +345,16 @@ export function buildDayOneWelcomeWhatsAppText(
 
   const lines = [
     `أهلاً ومرحباً بولي أمر الطالب ${student.fullName} في سنتر نيو أكاديمي`,
-    `تم تسجيل الطالب بنجاح مع ${teacher.name} (${teacher.subject}):`,
+    `يسعدنا حضور الطالب الأول مع ${teacher.name} (${teacher.subject}):`,
     `• كود الطالب الدائم: #${student.studentCode}`,
     `• السنة والمجموعة: ${student.gradeLevel} — ${student.groupName}`,
-    `• بصمة الحصة الأولى (${diag?.recordedDate || student.createdAt}): ${attendance} · التفاعل المبدئي: ${engagement}`,
-    `• أول نقطة تركيز وتحسين: ${focus}`,
+    `• متابعة الحضور (${diag?.recordedDate || student.createdAt}): ${attendance}`,
   ];
+  if (focus) {
+    lines.push(`• خطة البداية: ${focus}`);
+  }
   if (extraNote) {
-    lines.push(`• ملاحظة المعلم الأولى: ${extraNote}`);
+    lines.push(`• ملاحظة المعلم: ${extraNote}`);
   }
   if (shareUrl) {
     lines.push(`يمكنكم متابعة بطاقة الأداء الرقمية أولاً بأول عبر الرابط: ${shareUrl}`);

@@ -21,9 +21,11 @@ import {
   type ClassSession,
   type NormalizedAttendance,
   type NormalizedSession,
+  type ResolvedCenterAssistantConfig,
   type Student,
   type TeacherProfile,
 } from '../../types';
+import { renderAssistantTemplate, resolveAssistantConfig } from '../../utils/assistantConfig';
 import {
   get14DayPeriodWindow,
   reconcile14DayAbsenceAlerts,
@@ -41,6 +43,7 @@ interface AbsenceAlertsScreenProps {
   teacherProfiles: TeacherProfile[];
   scopedTeacher: ScopedTeacherContext | null;
   isCenterAdmin: boolean;
+  assistantConfig?: ResolvedCenterAssistantConfig;
   ownerId: string;
 }
 
@@ -72,8 +75,10 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
   teacherProfiles,
   scopedTeacher,
   isCenterAdmin,
+  assistantConfig,
   ownerId,
 }) => {
+  const cfg = useMemo(() => assistantConfig || resolveAssistantConfig(null), [assistantConfig]);
   const [statusFilter, setStatusFilter] = useState<'الكل' | AbsenceAlertLifecycleStatus>('الكل');
   const [searchQuery, setSearchQuery] = useState('');
   const [scanning, setScanning] = useState(false);
@@ -87,7 +92,10 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
   const inFlightRef = useRef(false);
   const lastScanSignatureRef = useRef<string>('');
 
-  const { periodStart, periodEnd } = useMemo(() => get14DayPeriodWindow(), []);
+  const { periodStart, periodEnd } = useMemo(
+    () => get14DayPeriodWindow(undefined, cfg.absencePeriodDays),
+    [cfg.absencePeriodDays]
+  );
 
   const studentMap = useMemo(() => new Map(students.map((s) => [s.id, s])), [students]);
   const groupMap = useMemo(() => new Map(groups.map((g) => [g.id, g])), [groups]);
@@ -154,7 +162,16 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
       .sort()
       .join('|');
     const scopeKey = scopedTeacher?.id || (isCenterAdmin ? 'admin' : 'scoped');
-    return `${scopeKey}::${periodStart}..${periodEnd}::${sessSig}::${attSig}::${csSig}`;
+    const cfgKey = [
+      cfg.enableAttendanceAlerts ? 1 : 0,
+      cfg.absenceThreshold,
+      cfg.absencePeriodDays,
+      cfg.consecutiveAbsenceAlertEnabled ? 1 : 0,
+      cfg.consecutiveAbsenceThreshold,
+      cfg.messageMode,
+      cfg.recipientScope,
+    ].join(',');
+    return `${scopeKey}::${cfgKey}::${periodStart}..${periodEnd}::${sessSig}::${attSig}::${csSig}`;
   }, [
     normalizedSessions,
     normalizedAttendance,
@@ -163,12 +180,17 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
     periodEnd,
     scopedTeacher?.id,
     isCenterAdmin,
+    cfg,
   ]);
 
   const runScan = useCallback(
     async (force = false) => {
       if (inFlightRef.current) return;
       if (!force && lastScanSignatureRef.current === scanSignature) return;
+      if (!cfg.enableAttendanceAlerts) {
+        lastScanSignatureRef.current = scanSignature;
+        return;
+      }
 
       inFlightRef.current = true;
       lastScanSignatureRef.current = scanSignature;
@@ -186,6 +208,7 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
           teacherProfiles,
           scopedTeacherId: scopedTeacher?.id || null,
           ownerId,
+          assistantConfig: cfg,
         });
 
         if (res.aiFailedCount > 0) {
@@ -200,7 +223,7 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
           if (res.updatedCount > 0) parts.push(`تم تحديث ${res.updatedCount} تنبيه مفتوح`);
           setScanNotice(parts.join(' · '));
         } else if (force) {
-          setScanNotice('تم فحص غياب آخر 14 يوم — كل التنبيهات محدثة.');
+          setScanNotice(`تم فحص غياب آخر ${cfg.absencePeriodDays} يوم — كل التنبيهات محدثة.`);
         }
       } catch (err) {
         // Non-blocking: keep screen working even if sync encounters an issue
@@ -224,6 +247,7 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
       teacherProfiles,
       scopedTeacher?.id,
       ownerId,
+      cfg,
     ]
   );
 
@@ -300,23 +324,39 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
     const groupName = alert.group_name || grp?.title || st?.groupName || '';
     const teacherName = alert.teacher_name || prof?.name || '';
 
-    const aiRes = await requestAbsenceMessageFromServer({
-      studentName,
-      groupName,
-      teacherName,
-      absenceCount: alert.absence_count,
-      dates: alert.dates,
-    });
+    let resolvedMsg: string;
+    if (cfg.messageMode === 'template') {
+      resolvedMsg = renderAssistantTemplate(cfg.messageTemplate, {
+        studentName,
+        count: alert.absence_count,
+        ruleTitle: 'الغياب',
+        groupName,
+        teacherName,
+        periodDays: cfg.absencePeriodDays,
+        dates: alert.dates,
+        threshold: cfg.absenceThreshold,
+        gradeLevel: st?.gradeLevel || '',
+      });
+    } else {
+      const aiRes = await requestAbsenceMessageFromServer({
+        studentName,
+        groupName,
+        teacherName,
+        absenceCount: alert.absence_count,
+        dates: alert.dates,
+      });
 
-    if (!aiRes.ok) {
-      setAiWarning(`تعذر توليد الرسالة حالياً: ${aiRes.error}`);
-      setRetryingAiId(null);
-      return;
+      if (!aiRes.ok) {
+        setAiWarning(`تعذر توليد الرسالة حالياً: ${aiRes.error}`);
+        setRetryingAiId(null);
+        return;
+      }
+      resolvedMsg = aiRes.message;
     }
 
     try {
       await updateDoc(doc(db, 'alerts', alert.id), {
-        message: aiRes.message.slice(0, 1500),
+        message: resolvedMsg.slice(0, 1500),
         ai_status: 'ok',
         updated_at: serverTimestamp(),
       });
@@ -338,7 +378,17 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
           <div>
             <h1 className="font-display text-2xl font-bold text-[#0F1E2E]">التنبيهات</h1>
             <p className="text-xs text-[#64748B] mt-1">
-              متابعة الغياب خلال آخر 14 يوم ({periodStart} ← {periodEnd}) · يظهر التنبيه عند 3 غيابات فأكثر · النسخ يدوي بدون إرسال تلقائي.
+              {cfg.enableAttendanceAlerts
+                ? `متابعة الغياب خلال آخر ${cfg.absencePeriodDays} يوم (${periodStart} ← ${periodEnd}) · يظهر التنبيه عند ${cfg.absenceThreshold} غيابات فأكثر${
+                    cfg.consecutiveAbsenceAlertEnabled
+                      ? ` أو ${cfg.consecutiveAbsenceThreshold} حصص متتالية`
+                      : ''
+                  } · ${
+                    cfg.recipientScope === 'manager_only'
+                      ? 'متابعة داخلية للمدير فقط.'
+                      : 'النسخ يدوي بدون إرسال تلقائي.'
+                  }`
+                : 'تنبيهات الغياب متوقفة حالياً من إعدادات مساعد السنتر (لن تصدر تنبيهات جديدة).'}
             </p>
           </div>
         </div>
@@ -346,11 +396,11 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
         <button
           type="button"
           onClick={() => void runScan(true)}
-          disabled={scanning}
+          disabled={scanning || !cfg.enableAttendanceAlerts}
           className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#0B3B32] text-white text-xs font-semibold rounded-xl hover:bg-[#134E42] disabled:opacity-60 cursor-pointer"
         >
           <RefreshCw className={`w-4 h-4 ${scanning ? 'animate-spin' : ''}`} />
-          <span>{scanning ? 'جاري فحص الغياب...' : 'تحديث فحص الـ 14 يوم'}</span>
+          <span>{scanning ? 'جاري فحص الغياب...' : `تحديث فحص الـ ${cfg.absencePeriodDays} يوم`}</span>
         </button>
       </div>
 
@@ -437,7 +487,9 @@ export const AbsenceAlertsScreen: React.FC<AbsenceAlertsScreenProps> = ({
           <p className="text-xs text-[#64748B]">
             {roleScopedAlerts.length > 0
               ? 'لا توجد نتائج مطابقة للبحث أو حالة الفلتر المختارة.'
-              : 'عند تسجيل 3 غيابات أو أكثر لأي طالب خلال آخر 14 يوم سيظهر التنبيه هنا تلقائياً.'}
+              : cfg.enableAttendanceAlerts
+              ? `عند تسجيل ${cfg.absenceThreshold} غيابات أو أكثر لأي طالب خلال آخر ${cfg.absencePeriodDays} يوم سيظهر التنبيه هنا تلقائياً.`
+              : 'تنبيهات الغياب متوقفة حالياً من إعدادات مساعد السنتر.'}
           </p>
         </div>
       ) : (

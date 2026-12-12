@@ -76,6 +76,7 @@ export interface Student {
   teacherId?: string;
   assignedTeacherIds?: string[];
   primaryGroupId?: string;
+  parentPortalToken?: string;
   ownerId: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -93,6 +94,8 @@ export interface StudentRecord {
   statusLabel?: string;
   dateLabel: string;
   notes?: string;
+  reportStateJson?: string;
+  isLocked?: boolean;
   teacherId?: string;
   groupId?: string;
   ownerId: string;
@@ -303,8 +306,29 @@ export interface EnrollmentCard {
   dayOneFocusTopic?: string;
   dayOneWelcomeNote?: string;
   dayOneRecordedDate?: string;
+  groupName?: string;
+  absentCount?: number;
+  recitationPercent?: number;
+  activityPercent?: number;
+  parentPortalToken?: string;
+  recentExamsSummary?: string;
+  feeItemsSummary?: string;
+  monthlyReportJson?: string;
+  reportMonthLabel?: string;
+  isReportLocked?: boolean;
   reportUpdatedAt?: Timestamp;
   submittedAt?: Timestamp;
+}
+
+export interface GroupScheduleSlot {
+  day: string;
+  timeSlot: string;
+}
+
+export interface GroupFeeItem {
+  id: string;
+  name: string;
+  amount: number;
 }
 
 export interface ClassGroup {
@@ -316,12 +340,26 @@ export interface ClassGroup {
   gradeLevel: string;
   dayOfWeek: string;
   timeSlot: string;
+  scheduleDays?: GroupScheduleSlot[];
+  monthlyFee?: number;
+  extraFeeItems?: GroupFeeItem[];
   location: string;
   notes?: string;
   isActive: boolean;
   ownerId: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+export function computeGroupTotalFee(
+  group?: Pick<ClassGroup, 'monthlyFee' | 'extraFeeItems'> | null
+): number {
+  if (!group) return 0;
+  const base = Math.max(0, Number(group.monthlyFee) || 0);
+  const extras = Array.isArray(group.extraFeeItems)
+    ? group.extraFeeItems.reduce((sum, item) => sum + Math.max(0, Number(item.amount) || 0), 0)
+    : 0;
+  return base + extras;
 }
 
 export type EnrollmentLinkStatus = 'نشط' | 'مؤجل' | 'منسحب';
@@ -357,7 +395,11 @@ export type AuditActionType =
   | 'enrollment_link'
   | 'registration_convert'
   | 'registration_update'
-  | 'permission_update';
+  | 'permission_update'
+  | 'assistant_config_update'
+  | 'report_approve'
+  | 'report_lock'
+  | 'report_reopen';
 
 export interface AuditLogEntry {
   id: string;
@@ -899,10 +941,11 @@ export type SessionRecitationStatus = 'أتقن التسميع' | 'تسميع م
 export type SessionActivityStatus = 'تفاعل ممتاز' | 'متفاعل' | 'مشاركة محدودة' | 'لم يشارك';
 
 export type SessionAssessmentType =
+  | 'حصة'
+  | 'امتحان شامل'
   | 'حصة متابعة'
   | 'امتحان حصة'
   | 'تسميع'
-  | 'امتحان شامل'
   | 'نشاط تفاعلي';
 
 export type AssessmentType = SessionAssessmentType;
@@ -917,10 +960,15 @@ export type SessionCriteriaKey =
   | 'exam';
 
 export const SESSION_ASSESSMENT_TYPES: SessionAssessmentType[] = [
+  'حصة',
+  'امتحان شامل',
+];
+
+export const LEGACY_SESSION_EQUIVALENT_TYPES: SessionAssessmentType[] = [
+  'حصة',
   'حصة متابعة',
   'امتحان حصة',
   'تسميع',
-  'امتحان شامل',
   'نشاط تفاعلي',
 ];
 
@@ -930,19 +978,32 @@ export const SESSION_CRITERIA_META: {
   shortLabel: string;
 }[] = [
   { key: 'attendance', label: 'الحضور والغياب', shortLabel: 'الحضور' },
+  { key: 'recitation', label: 'تسميع', shortLabel: 'تسميع' },
+  { key: 'homework', label: 'واجب', shortLabel: 'واجب' },
+  { key: 'exam', label: 'امتحان الحصة', shortLabel: 'امتحان' },
+  { key: 'activity', label: 'تقييم', shortLabel: 'تقييم' },
   { key: 'fees', label: 'دفع المصاريف', shortLabel: 'المصاريف' },
-  { key: 'homework', label: 'الواجب المنزلي', shortLabel: 'الواجب' },
   { key: 'studied', label: 'المذاكرة والاستعداد', shortLabel: 'المذاكرة' },
-  { key: 'recitation', label: 'تقييم التسميع', shortLabel: 'التسميع' },
-  { key: 'activity', label: 'النشاط التفاعلي', shortLabel: 'النشاط' },
-  { key: 'exam', label: 'درجة الامتحان والنسبة %', shortLabel: 'الامتحان %' },
+];
+
+export const PRIMARY_SESSION_CRITERIA_META: {
+  key: SessionCriteriaKey;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { key: 'attendance', label: 'الحضور والغياب', shortLabel: 'الحضور' },
+  { key: 'recitation', label: 'تسميع', shortLabel: 'تسميع' },
+  { key: 'homework', label: 'واجب', shortLabel: 'واجب' },
+  { key: 'exam', label: 'امتحان الحصة', shortLabel: 'امتحان' },
+  { key: 'activity', label: 'تقييم', shortLabel: 'تقييم' },
 ];
 
 export const DEFAULT_CRITERIA_BY_TYPE: Record<SessionAssessmentType, SessionCriteriaKey[]> = {
+  'حصة': ['attendance', 'recitation', 'homework', 'exam', 'activity'],
+  'امتحان شامل': ['attendance', 'exam'],
   'حصة متابعة': ['attendance', 'fees', 'homework', 'studied'],
   'امتحان حصة': ['attendance', 'exam', 'homework'],
   'تسميع': ['attendance', 'recitation', 'exam'],
-  'امتحان شامل': ['attendance', 'exam'],
   'نشاط تفاعلي': ['attendance', 'activity', 'studied'],
 };
 
@@ -997,6 +1058,8 @@ export interface SessionStudentEntry {
   notes?: string;
 }
 
+export type ClassSessionFlowStatus = 'جارية' | 'مكتملة';
+
 export interface ClassSession {
   id: string;
   title: string;
@@ -1008,6 +1071,8 @@ export interface ClassSession {
   assessmentType?: SessionAssessmentType;
   enabledCriteria?: SessionCriteriaKey[];
   examMaxScore?: number;
+  sessionStatus?: ClassSessionFlowStatus;
+  isExtra?: boolean;
   entries: SessionStudentEntry[];
   teacherId?: string;
   groupId?: string;
@@ -1607,6 +1672,8 @@ export interface TeacherProfile {
   isVisible: boolean;
   hiddenBuiltInTabs?: TeacherBuiltInTabId[];
   activeGrades?: string[];
+  gradeFees?: Record<string, number>;
+  welcomeTemplate?: string;
   alertRules?: TeacherAlertRules;
   updatedBy?: string;
   createdAt?: Timestamp;
@@ -2134,4 +2201,123 @@ export interface AnalysisReportRecord {
   ownerId: string;
   createdAt?: Timestamp;
 }
+
+export type CenterAssistantExamCompareMode = 'full_score' | 'student_average';
+export type CenterAssistantMessageMode = 'ai' | 'template';
+export type CenterAssistantRecipientScope = 'manager_only' | 'manager_and_parent';
+export type CenterAssistantCardUpdateMode = 'auto_after_session' | 'manual';
+
+export interface CenterAssistantConfig {
+  // 1. Enable/disable toggles for the 6 alert rule types
+  enableAttendanceAlerts: boolean;
+  enableExamAlerts: boolean;
+  enableRecitationAlerts: boolean;
+  enableHomeworkAlerts: boolean;
+  enableActivityAlerts: boolean;
+  enableFeesAlerts: boolean;
+
+  // 2. Absence thresholds (nullable so blank input falls back to canonical default)
+  absenceThreshold?: number | null;
+  absencePeriodDays?: number | null;
+  consecutiveAbsenceAlertEnabled: boolean;
+  consecutiveAbsenceThreshold?: number | null;
+
+  // 3. Exam thresholds & comparison mode
+  examThresholdPercent?: number | null;
+  examCompareMode: CenterAssistantExamCompareMode;
+
+  // 4. Recitation, Homework, Activity numeric trigger thresholds
+  recitationTriggerCount?: number | null;
+  homeworkTriggerCount?: number | null;
+  activityTriggerCount?: number | null;
+
+  // 5. Fees delay rules
+  feesDelayDays?: number | null;
+  feesTreatPartialAsDelay: boolean;
+
+  // 6. Student risk status boundaries
+  atRiskAttendanceBelow?: number | null;
+  atRiskExamAvgBelow?: number | null;
+  atRiskConsecutiveAbsences?: number | null;
+  followupAttendanceBelow?: number | null;
+  followupExamAvgBelow?: number | null;
+
+  // 7. Message generation mode & template
+  messageMode: CenterAssistantMessageMode;
+  messageTemplate?: string | null;
+  welcomeTemplate?: string | null;
+
+  // 8. Recipients & student card sync mode
+  recipientScope: CenterAssistantRecipientScope;
+  cardUpdateMode: CenterAssistantCardUpdateMode;
+
+  updatedBy?: string;
+  updatedByEmail?: string;
+  updatedAt?: Timestamp;
+}
+
+export interface ResolvedCenterAssistantConfig {
+  enableAttendanceAlerts: boolean;
+  enableExamAlerts: boolean;
+  enableRecitationAlerts: boolean;
+  enableHomeworkAlerts: boolean;
+  enableActivityAlerts: boolean;
+  enableFeesAlerts: boolean;
+
+  absenceThreshold: number;
+  absencePeriodDays: number;
+  consecutiveAbsenceAlertEnabled: boolean;
+  consecutiveAbsenceThreshold: number;
+
+  examThresholdPercent: number;
+  examCompareMode: CenterAssistantExamCompareMode;
+
+  recitationTriggerCount: number;
+  homeworkTriggerCount: number;
+  activityTriggerCount: number;
+
+  feesDelayDays: number;
+  feesTreatPartialAsDelay: boolean;
+
+  atRiskAttendanceBelow: number;
+  atRiskExamAvgBelow: number;
+  atRiskConsecutiveAbsences: number;
+  followupAttendanceBelow: number;
+  followupExamAvgBelow: number;
+
+  messageMode: CenterAssistantMessageMode;
+  messageTemplate: string;
+  welcomeTemplate: string;
+
+  recipientScope: CenterAssistantRecipientScope;
+  cardUpdateMode: CenterAssistantCardUpdateMode;
+
+  // Tracks which fields fell back to defaults because Firestore field was blank/null/missing
+  defaultedFields: Partial<Record<keyof CenterAssistantConfig, boolean>>;
+  updatedBy?: string;
+  updatedByEmail?: string;
+}
+
+export type CenterTemplateKey =
+  | 'welcomeTemplate'
+  | 'absenceTemplate'
+  | 'examTemplate'
+  | 'reportTemplate'
+  | 'awardTemplate';
+
+export interface TeacherTemplatesSet {
+  welcomeTemplate: string;
+  absenceTemplate: string;
+  examTemplate: string;
+  reportTemplate: string;
+  awardTemplate: string;
+}
+
+export interface CenterTemplatesDoc extends TeacherTemplatesSet {
+  teacherTemplates?: Record<string, Partial<TeacherTemplatesSet>>;
+  updatedBy?: string;
+  updatedByEmail?: string;
+  updatedAt?: Timestamp;
+}
+
 

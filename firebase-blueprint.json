@@ -32,6 +32,7 @@
         "teacherId": { "type": "string", "maxLength": 128 },
         "assignedTeacherIds": { "type": "array" },
         "primaryGroupId": { "type": "string", "maxLength": 128 },
+        "parentPortalToken": { "type": "string", "maxLength": 128 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -68,6 +69,8 @@
         "statusLabel": { "type": "string", "maxLength": 80 },
         "dateLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
         "notes": { "type": "string", "maxLength": 500 },
+        "reportStateJson": { "type": "string", "maxLength": 25000 },
+        "isLocked": { "type": "boolean" },
         "teacherId": { "type": "string", "maxLength": 128 },
         "groupId": { "type": "string", "maxLength": 128 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -388,6 +391,16 @@
         "dayOneFocusTopic": { "type": "string", "maxLength": 200 },
         "dayOneWelcomeNote": { "type": "string", "maxLength": 400 },
         "dayOneRecordedDate": { "type": "string", "maxLength": 40 },
+        "groupName": { "type": "string", "maxLength": 100 },
+        "absentCount": { "type": "number" },
+        "recitationPercent": { "type": "number" },
+        "activityPercent": { "type": "number" },
+        "parentPortalToken": { "type": "string", "maxLength": 128 },
+        "recentExamsSummary": { "type": "string", "maxLength": 1200 },
+        "feeItemsSummary": { "type": "string", "maxLength": 800 },
+        "monthlyReportJson": { "type": "string", "maxLength": 20000 },
+        "reportMonthLabel": { "type": "string", "maxLength": 60 },
+        "isReportLocked": { "type": "boolean" },
         "reportUpdatedAt": { "type": "string", "format": "date-time" },
         "submittedAt": { "type": "string", "format": "date-time" }
       },
@@ -459,10 +472,15 @@
         "sessionNotes": { "type": "string", "maxLength": 500 },
         "assessmentType": {
           "type": "string",
-          "enum": ["حصة متابعة", "امتحان حصة", "تسميع", "امتحان شامل", "نشاط تفاعلي"]
+          "enum": ["حصة", "حصة متابعة", "امتحان حصة", "تسميع", "امتحان شامل", "نشاط تفاعلي"]
         },
         "enabledCriteria": { "type": "array" },
         "examMaxScore": { "type": "number" },
+        "sessionStatus": {
+          "type": "string",
+          "enum": ["جارية", "مكتملة"]
+        },
+        "isExtra": { "type": "boolean" },
         "entries": { "type": "array" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -494,6 +512,8 @@
         "isVisible": { "type": "boolean" },
         "hiddenBuiltInTabs": { "type": "array" },
         "activeGrades": { "type": "array" },
+        "gradeFees": { "type": "object" },
+        "welcomeTemplate": { "type": "string", "maxLength": 1200 },
         "alertRules": { "type": "object" },
         "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -563,6 +583,9 @@
         "gradeLevel": { "type": "string", "minLength": 1, "maxLength": 80 },
         "dayOfWeek": { "type": "string", "minLength": 1, "maxLength": 40 },
         "timeSlot": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "scheduleDays": { "type": "array" },
+        "monthlyFee": { "type": "number" },
+        "extraFeeItems": { "type": "array" },
         "location": { "type": "string", "minLength": 1, "maxLength": 120 },
         "notes": { "type": "string", "maxLength": 400 },
         "isActive": { "type": "boolean" },
@@ -596,7 +619,7 @@
       "description": "Immutable operational audit log capturing teacher/admin actions.",
       "type": "object",
       "properties": {
-        "action": { "type": "string", "enum": ["student_create", "student_update", "student_delete", "session_create", "session_update", "session_save", "session_delete", "grade_or_tuition_record", "alert_create", "alert_send", "parent_alert_send", "group_save", "enrollment_link", "registration_convert", "registration_update", "permission_update"] },
+        "action": { "type": "string", "enum": ["student_create", "student_update", "student_delete", "session_create", "session_update", "session_save", "session_delete", "grade_or_tuition_record", "alert_create", "alert_send", "parent_alert_send", "group_save", "enrollment_link", "registration_convert", "registration_update", "permission_update", "assistant_config_update", "report_approve", "report_lock", "report_reopen"] },
         "targetType": { "type": "string", "minLength": 1, "maxLength": 60 },
         "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "targetName": { "type": "string", "minLength": 1, "maxLength": 160 },
@@ -895,12 +918,90 @@
         "ownerId",
         "createdAt"
       ]
+    },
+    "CenterAssistantConfig": {
+      "title": "CenterAssistantConfig",
+      "description": "Top-admin-managed governance configuration for Center Assistant alerts, student risk classification thresholds, message templates, recipient scope, and student card sync mode stored at center_settings/assistant_config.",
+      "type": "object",
+      "properties": {
+        "enableAttendanceAlerts": { "type": "boolean" },
+        "enableExamAlerts": { "type": "boolean" },
+        "enableRecitationAlerts": { "type": "boolean" },
+        "enableHomeworkAlerts": { "type": "boolean" },
+        "enableActivityAlerts": { "type": "boolean" },
+        "enableFeesAlerts": { "type": "boolean" },
+        "absenceThreshold": { "type": "number" },
+        "absencePeriodDays": { "type": "number" },
+        "consecutiveAbsenceAlertEnabled": { "type": "boolean" },
+        "consecutiveAbsenceThreshold": { "type": "number" },
+        "examThresholdPercent": { "type": "number" },
+        "examCompareMode": { "type": "string", "enum": ["full_score", "student_average"] },
+        "recitationTriggerCount": { "type": "number" },
+        "homeworkTriggerCount": { "type": "number" },
+        "activityTriggerCount": { "type": "number" },
+        "feesDelayDays": { "type": "number" },
+        "feesTreatPartialAsDelay": { "type": "boolean" },
+        "atRiskAttendanceBelow": { "type": "number" },
+        "atRiskExamAvgBelow": { "type": "number" },
+        "atRiskConsecutiveAbsences": { "type": "number" },
+        "followupAttendanceBelow": { "type": "number" },
+        "followupExamAvgBelow": { "type": "number" },
+        "messageMode": { "type": "string", "enum": ["ai", "template"] },
+        "messageTemplate": { "type": "string", "maxLength": 1200 },
+        "welcomeTemplate": { "type": "string", "maxLength": 1200 },
+        "recipientScope": { "type": "string", "enum": ["manager_only", "manager_and_parent"] },
+        "cardUpdateMode": { "type": "string", "enum": ["auto_after_session", "manual"] },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedByEmail": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "enableAttendanceAlerts",
+        "enableExamAlerts",
+        "enableRecitationAlerts",
+        "enableHomeworkAlerts",
+        "enableActivityAlerts",
+        "enableFeesAlerts",
+        "consecutiveAbsenceAlertEnabled",
+        "examCompareMode",
+        "feesTreatPartialAsDelay",
+        "messageMode",
+        "recipientScope",
+        "cardUpdateMode",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "CenterTemplatesConfig": {
+      "title": "CenterTemplatesConfig",
+      "description": "Teacher-editable message templates (welcome, absence, exam, report, award) stored at center_settings/templates.",
+      "type": "object",
+      "properties": {
+        "welcomeTemplate": { "type": "string", "maxLength": 1200 },
+        "absenceTemplate": { "type": "string", "maxLength": 1200 },
+        "examTemplate": { "type": "string", "maxLength": 1200 },
+        "reportTemplate": { "type": "string", "maxLength": 1200 },
+        "awardTemplate": { "type": "string", "maxLength": 1200 },
+        "teacherTemplates": { "type": "object" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedByEmail": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "welcomeTemplate",
+        "absenceTemplate",
+        "examTemplate",
+        "reportTemplate",
+        "awardTemplate",
+        "updatedBy",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/center_settings/{settingId}": {
       "schema": { "$ref": "#/entities/CenterWhatsAppConfig" },
-      "description": "Private center integration settings such as linked WhatsApp sender number (admin-only)."
+      "description": "Center settings docs: whatsapp, top_admin, assistant_config, and templates (teacher-editable templates)."
     },
     "/teacher_profiles/{profileId}": {
       "schema": { "$ref": "#/entities/TeacherProfile" },

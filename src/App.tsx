@@ -28,12 +28,20 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { StudentPortal } from './components/StudentPortal';
 import { TeacherDashboard } from './components/TeacherDashboard';
 import { PublicSurveyView } from './components/PublicSurveyView';
+import { ParentLiveReportView } from './components/center/ParentLiveReportView';
 import { StudentDigitalScorecard } from './components/center/StudentDigitalScorecard';
 import {
   adaptEnrollmentCardToScorecard,
   adaptFirestoreStudentToScorecard,
 } from './utils/firestoreScorecardAdapter';
 import { buildPortalUrl, readPortalQueryParams } from './utils/portalUrls';
+import {
+  findMonthlyReportStateRecord,
+  getActiveMonthYearForStudent,
+  parseCardMonthlyReportPayload,
+  parseMonthlyReportTeacherState,
+} from './utils/monthlyParentReport';
+import { resolveMonthNumberFromLabel } from './utils/monthlyReportAutomation';
 
 type AppRoute = 'home' | 'teacher_portal';
 
@@ -358,6 +366,15 @@ const UnifiedNewAcademyApp: React.FC = () => {
   const primary = appearance.primaryColor || DEFAULT_SITE_APPEARANCE.primaryColor;
   const canvasColor = appearance.canvasColor || DEFAULT_SITE_APPEARANCE.canvasColor;
 
+  if (initialQuery.parent) {
+    return (
+      <ParentLiveReportView
+        token={initialQuery.parent}
+        brandName={appearance.brandName || 'نيو أكاديمي'}
+      />
+    );
+  }
+
   if (activeSurveyFormId) {
     const matchedForm = portalForms.find((f) => f.id === activeSurveyFormId) || null;
     return (
@@ -417,6 +434,7 @@ const UnifiedNewAcademyApp: React.FC = () => {
         },
         teacherProfiles
       );
+      const cardPayload = parseCardMonthlyReportPayload(cardScorecardData.monthlyReportJson);
       return (
         <div dir="rtl" className="min-h-screen" style={{ backgroundColor: canvasColor }}>
           <StudentDigitalScorecard
@@ -425,6 +443,17 @@ const UnifiedNewAcademyApp: React.FC = () => {
             sessions={adapted.sessions}
             term={adapted.term}
             monthLabel={initialQuery.month || adapted.monthLabel}
+            approvedNarrative={
+              cardPayload
+                ? {
+                    approved: cardPayload.narrativeApproved,
+                    strengths: cardPayload.strengths,
+                    weaknesses: cardPayload.weaknesses,
+                    recommendation: cardPayload.recommendation,
+                    isLocked: cardPayload.isLocked,
+                  }
+                : null
+            }
             onClose={() => {
               window.location.href = buildPortalUrl({});
             }}
@@ -485,6 +514,21 @@ const UnifiedNewAcademyApp: React.FC = () => {
         records: fsScorecardRecords,
         selectedMonth: initialQuery.month || undefined,
       });
+      const activePeriod = getActiveMonthYearForStudent(
+        fsScorecardStudent.id,
+        fsScorecardSessions,
+        fsScorecardRecords
+      );
+      const targetMonthNumber = initialQuery.month
+        ? resolveMonthNumberFromLabel(initialQuery.month)
+        : activePeriod.monthNumber;
+      const stateRec = findMonthlyReportStateRecord(
+        fsScorecardRecords,
+        fsScorecardStudent.id,
+        activePeriod.year,
+        targetMonthNumber
+      );
+      const teacherState = parseMonthlyReportTeacherState(stateRec);
       return (
         <div dir="rtl" className="min-h-screen" style={{ backgroundColor: canvasColor }}>
           <StudentDigitalScorecard
@@ -493,6 +537,13 @@ const UnifiedNewAcademyApp: React.FC = () => {
             sessions={adapted.sessions}
             term={adapted.term}
             monthLabel={adapted.monthLabel}
+            approvedNarrative={{
+              approved: teacherState.narrativeApproved,
+              strengths: teacherState.strengths,
+              weaknesses: teacherState.weaknesses,
+              recommendation: teacherState.recommendation,
+              isLocked: teacherState.isLocked,
+            }}
             onClose={() => {
               window.location.href = buildPortalUrl({ page: 'teacher_portal', sec: 'students' });
             }}

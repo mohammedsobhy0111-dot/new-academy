@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   BarChart3,
@@ -11,6 +11,7 @@ import {
   Copy,
   Edit3,
   ExternalLink,
+  Link2,
   Loader2,
   MessageCircle,
   Plus,
@@ -42,6 +43,7 @@ import {
   type AlertStatus,
   type CenterAlertRuleType,
   type CenterWhatsAppConfig,
+  type ClassGroup,
   type ClassSession,
   type ParentAlert,
   type PortalRegistration,
@@ -49,6 +51,7 @@ import {
   type StudentRecord,
   type TeacherPageTab,
   type TeacherProfile,
+  type TeacherTemplatesSet,
   type WhatsAppLaunchMode,
 } from '../../types';
 import { recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
@@ -56,6 +59,11 @@ import {
   extractMethodologyFromPageTabs,
   type TeacherMethodologyConfig,
 } from '../../utils/methodologyConfig';
+import {
+  buildParentPortalUrl,
+  ensureStudentParentPortalToken,
+  regenerateStudentParentPortalToken,
+} from '../../utils/parentPortalToken';
 import { buildPortalUrl } from '../../utils/portalUrls';
 import {
   buildCenterRuleAlertDocId,
@@ -73,8 +81,21 @@ import {
   type CompiledMonthlyReportItem,
 } from '../../utils/monthlyReportAutomation';
 import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
+import {
+  DEFAULT_WELCOME_ALERT_TEMPLATE,
+  renderWelcomeAlertTemplate,
+  resolveAssistantConfig,
+  WELCOME_TEMPLATE_VARIABLES,
+} from '../../utils/assistantConfig';
+import type { ResolvedCenterAssistantConfig } from '../../types';
 import { MethodologySettingsPanel } from './MethodologySettingsPanel';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
+import { MonthlyParentReportWorkbench } from './MonthlyParentReportWorkbench';
+import {
+  findMonthlyReportStateRecord,
+  isMonthlyReportStateRecord,
+  parseMonthlyReportTeacherState,
+} from '../../utils/monthlyParentReport';
 
 interface ParentAlertsManagerProps {
   alerts: ParentAlert[];
@@ -82,6 +103,7 @@ interface ParentAlertsManagerProps {
   sessions?: ClassSession[];
   records?: StudentRecord[];
   registrations?: PortalRegistration[];
+  groups?: ClassGroup[];
   whatsAppConfig?: CenterWhatsAppConfig;
   scopedTeacher?: ScopedTeacherContext | null;
   teacherProfiles?: TeacherProfile[];
@@ -92,6 +114,8 @@ interface ParentAlertsManagerProps {
   onOpenStudent?: (studentId: string) => void;
   auditActor?: AuditActorContext;
   ownerId: string;
+  assistantConfig?: ResolvedCenterAssistantConfig;
+  activeTemplates?: TeacherTemplatesSet;
 }
 
 type BridgeStatus = 'disconnected' | 'connecting' | 'qr' | 'connected' | 'error';
@@ -130,6 +154,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   sessions = [],
   records = [],
   registrations = [],
+  groups = [],
   whatsAppConfig = DEFAULT_WHATSAPP_CONFIG,
   scopedTeacher = null,
   teacherProfiles = DEFAULT_TEACHER_PROFILES,
@@ -140,7 +165,14 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   onOpenStudent,
   auditActor,
   ownerId,
+  assistantConfig,
+  activeTemplates,
 }) => {
+  const cfg = useMemo(
+    () => assistantConfig || resolveAssistantConfig(null),
+    [assistantConfig]
+  );
+  const isManagerOnly = cfg.recipientScope === 'manager_only';
   // WhatsApp linking config state (Center Admin only)
   const [showWaSetup, setShowWaSetup] = useState(
     Boolean(isCenterAdmin && !whatsAppConfig.centerPhone)
@@ -193,6 +225,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   const [ruleScannerFilter, setRuleScannerFilter] = useState<'all' | CenterAlertRuleType>('all');
   const [showReportGuide, setShowReportGuide] = useState(false);
   const [showMethodologySettings, setShowMethodologySettings] = useState(false);
+  const [showWelcomeTemplatePanel, setShowWelcomeTemplatePanel] = useState(false);
   const [methodologyOverride, setMethodologyOverride] = useState<TeacherMethodologyConfig | null>(null);
   const [showAbsenceLinkPanel, setShowAbsenceLinkPanel] = useState(true);
   const [creatingAbsenceKey, setCreatingAbsenceKey] = useState<string | null>(null);
@@ -209,6 +242,10 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   const [showMonthlyReportsPanel, setShowMonthlyReportsPanel] = useState<boolean>(true);
   const [syncingMonthlyBatch, setSyncingMonthlyBatch] = useState<boolean>(false);
   const [monthlyQueueFeedback, setMonthlyQueueFeedback] = useState<string | null>(null);
+  const [copiedPortalKey, setCopiedPortalKey] = useState<string | null>(null);
+  const [busyPortalKey, setBusyPortalKey] = useState<string | null>(null);
+  const [portalLinkNotice, setPortalLinkNotice] = useState<string | null>(null);
+  const [reportWorkbenchStudent, setReportWorkbenchStudent] = useState<Student | null>(null);
   const autoSyncedMonthlyRef = useRef<string>('');
 
   useEffect(() => {
@@ -216,6 +253,40 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
   }, [initialFilter]);
 
   const targetMethodTeacherId = scopedTeacher?.id || teacherProfiles[0]?.id || 'default';
+  const targetTeacherProfile = useMemo(
+    () => teacherProfiles.find((t) => t.id === targetMethodTeacherId) || teacherProfiles[0],
+    [teacherProfiles, targetMethodTeacherId]
+  );
+
+  const effectiveWelcomeTemplate = useMemo(
+    () =>
+      (targetTeacherProfile?.welcomeTemplate || '').trim() ||
+      cfg.welcomeTemplate ||
+      DEFAULT_WELCOME_ALERT_TEMPLATE,
+    [targetTeacherProfile?.welcomeTemplate, cfg.welcomeTemplate]
+  );
+
+  const [welcomeTemplateDraft, setWelcomeTemplateDraft] = useState<string>(effectiveWelcomeTemplate);
+  const [savingWelcomeTemplate, setSavingWelcomeTemplate] = useState(false);
+  const [welcomeTemplateFeedback, setWelcomeTemplateFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    setWelcomeTemplateDraft(effectiveWelcomeTemplate);
+  }, [effectiveWelcomeTemplate]);
+
+  const liveWelcomePreview = useMemo(
+    () =>
+      renderWelcomeAlertTemplate(welcomeTemplateDraft, {
+        studentName: 'أحمد محمد',
+        studentCode: '101',
+        gradeLevel: 'الصف الأول الإعدادي',
+        groupName: 'مجموعة السبت والثلاثاء',
+        teacherName: targetTeacherProfile?.name || scopedTeacher?.name || 'المعلم',
+        sessionTitle: 'الحصة الأولى',
+        sessionDate: new Date().toISOString().slice(0, 10),
+      }),
+    [welcomeTemplateDraft, targetTeacherProfile?.name, scopedTeacher?.name]
+  );
 
   const resolvedMethodology = useMemo<TeacherMethodologyConfig>(() => {
     if (methodologyOverride) return methodologyOverride;
@@ -432,7 +503,9 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
       const payload = {
         studentId: studentId.trim().slice(0, 128),
         studentName: studentName.trim().slice(0, FIELD_LIMITS.fullNameMax),
-        parentPhone: parentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
+        parentPhone: isManagerOnly
+          ? ''
+          : parentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
         title: title.trim().slice(0, FIELD_LIMITS.titleMax),
         message: message.trim().slice(0, FIELD_LIMITS.alertMessageMax),
         priority,
@@ -472,14 +545,17 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
         teacherId: resolvedTeacherId,
         ownerId,
       };
-      void syncStudentsProgressToCards({
-        targetStudentIds: studentId.trim() ? [studentId.trim()] : undefined,
-        students,
-        sessions,
-        records,
-        parentAlerts: [...alerts.filter((a) => a.id !== id), savedAlertObj],
-        registrations,
-      });
+      if (cfg.cardUpdateMode === 'auto_after_session') {
+        void syncStudentsProgressToCards({
+          targetStudentIds: studentId.trim() ? [studentId.trim()] : undefined,
+          students,
+          sessions,
+          records,
+          parentAlerts: [...alerts.filter((a) => a.id !== id), savedAlertObj],
+          registrations,
+          skipRecentAlertSync: isManagerOnly,
+        });
+      }
 
       setShowForm(false);
       setEditingId(null);
@@ -672,8 +748,9 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
         alerts,
         teacherProfiles,
         scopedTeacherId: scopedTeacher?.id,
+        assistantConfig: cfg,
       }),
-    [students, sessions, records, alerts, teacherProfiles, scopedTeacher?.id]
+    [students, sessions, records, alerts, teacherProfiles, scopedTeacher?.id, cfg]
   );
 
   const filteredRuleCandidates = useMemo(
@@ -713,7 +790,9 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
       await setDoc(doc(db, 'parent_alerts', alertId), {
         studentId: item.studentId.slice(0, 128),
         studentName: item.studentName.slice(0, FIELD_LIMITS.fullNameMax),
-        parentPhone: (item.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
+        parentPhone: isManagerOnly
+          ? ''
+          : (item.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
         title: item.title.slice(0, FIELD_LIMITS.titleMax),
         message: item.message.slice(0, FIELD_LIMITS.alertMessageMax),
         priority: item.priority,
@@ -757,7 +836,9 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
         batch.set(doc(db, 'parent_alerts', alertId), {
           studentId: item.studentId.slice(0, 128),
           studentName: item.studentName.slice(0, FIELD_LIMITS.fullNameMax),
-          parentPhone: (item.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
+          parentPhone: isManagerOnly
+            ? ''
+            : (item.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
           title: item.title.slice(0, FIELD_LIMITS.titleMax),
           message: item.message.slice(0, FIELD_LIMITS.alertMessageMax),
           priority: item.priority,
@@ -851,6 +932,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
       methodology: resolvedMethodology,
       existingAlerts: alerts,
       teacherId: targetMethodTeacherId,
+      reportTemplate: activeTemplates?.reportTemplate,
     });
   }, [
     students,
@@ -863,6 +945,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
     resolvedMethodology,
     alerts,
     targetMethodTeacherId,
+    activeTemplates?.reportTemplate,
   ]);
 
   const activeMonthlyReports = useMemo(
@@ -885,6 +968,16 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
     if (autoSyncedMonthlyRef.current === sig) return;
     autoSyncedMonthlyRef.current = sig;
 
+    const mm = String(resolvedReportMonthNumber).padStart(2, '0');
+    const monthPrefix = `${reportTargetYear}-${mm}`;
+    const lockedIds = new Set<string>();
+    records.forEach((r) => {
+      if (isMonthlyReportStateRecord(r) && (r.dateLabel || '').startsWith(monthPrefix)) {
+        const st = parseMonthlyReportTeacherState(r);
+        if (st.isLocked) lockedIds.add(r.studentId);
+      }
+    });
+
     let cancelled = false;
     void queueMonthlyReportsToFirestore({
       items: compiledMonthlyReports,
@@ -892,6 +985,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
       ownerId,
       onlyWithActivity: true,
       overwriteExisting: false,
+      lockedStudentIds: lockedIds,
     })
       .then((res) => {
         if (!cancelled && res.queuedCount > 0) {
@@ -917,20 +1011,132 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
     compiledMonthlyReports,
   ]);
 
+  const handleCopyStudentPortalLink = async (student: Student, keyId: string) => {
+    setBusyPortalKey(keyId);
+    setPortalLinkNotice(null);
+    try {
+      const res = await ensureStudentParentPortalToken({
+        student,
+        sessions,
+        records,
+        groups,
+        teacherProfiles,
+        parentAlerts: alerts,
+        skipRecentAlertSync: isManagerOnly,
+        auditActor,
+      });
+      await navigator.clipboard.writeText(res.url).catch(() => undefined);
+      setCopiedPortalKey(keyId);
+      setPortalLinkNotice(
+        res.createdNew
+          ? `تم توليد ونسخ رابط تقرير ولي الأمر للطالب ${student.fullName}: ${res.url}`
+          : `تم نسخ رابط تقرير ولي الأمر المباشر للطالب ${student.fullName}: ${res.url}`
+      );
+      window.setTimeout(() => {
+        setCopiedPortalKey((curr) => (curr === keyId ? null : curr));
+      }, 2600);
+    } catch (err) {
+      console.error('Failed to copy parent portal link:', err);
+      setPortalLinkNotice('تعذر إنشاء أو نسخ رابط ولي الأمر.');
+    } finally {
+      setBusyPortalKey(null);
+    }
+  };
+
+  const handleRegenerateStudentPortalLink = async (student: Student, keyId: string) => {
+    setBusyPortalKey(keyId);
+    setPortalLinkNotice(null);
+    try {
+      const res = await regenerateStudentParentPortalToken({
+        student,
+        sessions,
+        records,
+        groups,
+        teacherProfiles,
+        parentAlerts: alerts,
+        skipRecentAlertSync: isManagerOnly,
+        auditActor,
+      });
+      await navigator.clipboard.writeText(res.url).catch(() => undefined);
+      setCopiedPortalKey(keyId);
+      setPortalLinkNotice(
+        `تم إيقاف الرابط السابق وتوليد ونسخ رابط جديد للطالب ${student.fullName}: ${res.url}`
+      );
+      window.setTimeout(() => {
+        setCopiedPortalKey((curr) => (curr === keyId ? null : curr));
+      }, 2800);
+    } catch (err) {
+      console.error('Failed to regenerate parent portal link:', err);
+      setPortalLinkNotice('تعذر إعادة توليد رابط ولي الأمر، يرجى المحاولة مرة أخرى.');
+    } finally {
+      setBusyPortalKey(null);
+    }
+  };
+
   const handleQueueAllMonthlyReports = async () => {
     if (!ownerId || activeMonthlyReports.length === 0) return;
     setSyncingMonthlyBatch(true);
     setMonthlyQueueFeedback(null);
     try {
+      const updatedStudentsMap = new Map<string, Student>();
+      for (const item of activeMonthlyReports) {
+        if (!item.student.parentPortalToken) {
+          const res = await ensureStudentParentPortalToken({
+            student: item.student,
+            sessions,
+            records,
+            groups,
+            teacherProfiles,
+            parentAlerts: alerts,
+            skipRecentAlertSync: isManagerOnly,
+            auditActor,
+          }).catch(() => null);
+          if (res?.token) {
+            updatedStudentsMap.set(item.student.id, {
+              ...item.student,
+              parentPortalToken: res.token,
+            });
+          }
+        }
+      }
+
+      const itemsToQueue =
+        updatedStudentsMap.size > 0
+          ? compileMonthlyReportsForStudents({
+              students: students.map((s) => updatedStudentsMap.get(s.id) || s),
+              sessions,
+              records,
+              year: reportTargetYear,
+              monthNumber: resolvedReportMonthNumber,
+              monthName: reportMonthName,
+              teacher: activeReportTeacher,
+              methodology: resolvedMethodology,
+              existingAlerts: alerts,
+              teacherId: targetMethodTeacherId,
+              reportTemplate: activeTemplates?.reportTemplate,
+            })
+          : compiledMonthlyReports;
+
+      const mm = String(resolvedReportMonthNumber).padStart(2, '0');
+      const monthPrefix = `${reportTargetYear}-${mm}`;
+      const lockedIds = new Set<string>();
+      records.forEach((r) => {
+        if (isMonthlyReportStateRecord(r) && (r.dateLabel || '').startsWith(monthPrefix)) {
+          const st = parseMonthlyReportTeacherState(r);
+          if (st.isLocked) lockedIds.add(r.studentId);
+        }
+      });
+
       const res = await queueMonthlyReportsToFirestore({
-        items: compiledMonthlyReports,
+        items: itemsToQueue,
         teacherId: targetMethodTeacherId,
         ownerId,
         onlyWithActivity: true,
         overwriteExisting: true,
+        lockedStudentIds: lockedIds,
       });
       setMonthlyQueueFeedback(
-        `تم تحديث وإدراج ${res.queuedCount} تقرير شهري لشهر ${reportMonthName} ${reportTargetYear} بنجاح.`
+        `تم تحديث وإدراج ${res.queuedCount} تقرير شهري لشهر ${reportMonthName} ${reportTargetYear} بنجاح مع روابط أولياء الأمور المباشرة.`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'parent_alerts');
@@ -941,21 +1147,107 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
 
   const ensureMonthlyReportAlertAndMarkSent = async (item: CompiledMonthlyReportItem) => {
     try {
-      await setDoc(doc(db, 'parent_alerts', item.alertId), {
-        studentId: item.student.id.slice(0, 128),
-        studentName: item.student.fullName.slice(0, FIELD_LIMITS.fullNameMax),
-        parentPhone: (item.student.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
-        title: item.title,
-        message: item.message,
-        priority: item.priority,
+      let effectiveItem = item;
+      if (!item.student.parentPortalToken) {
+        const tokenRes = await ensureStudentParentPortalToken({
+          student: item.student,
+          sessions,
+          records,
+          groups,
+          teacherProfiles,
+          parentAlerts: alerts,
+          skipRecentAlertSync: isManagerOnly,
+          auditActor,
+        }).catch(() => null);
+        if (tokenRes?.token) {
+          const updatedStudent = { ...item.student, parentPortalToken: tokenRes.token };
+          const [recompiled] = compileMonthlyReportsForStudents({
+            students: [updatedStudent],
+            sessions,
+            records,
+            year: reportTargetYear,
+            monthNumber: resolvedReportMonthNumber,
+            monthName: reportMonthName,
+            teacher: activeReportTeacher,
+            methodology: resolvedMethodology,
+            existingAlerts: alerts,
+            teacherId: targetMethodTeacherId,
+            reportTemplate: activeTemplates?.reportTemplate,
+          });
+          if (recompiled) {
+            effectiveItem = recompiled;
+          }
+          setPortalLinkNotice(
+            `تم توليد رابط التقرير الخاص بالطالب ${item.student.fullName}: ${tokenRes.url}`
+          );
+        }
+      }
+
+      await setDoc(doc(db, 'parent_alerts', effectiveItem.alertId), {
+        studentId: effectiveItem.student.id.slice(0, 128),
+        studentName: effectiveItem.student.fullName.slice(0, FIELD_LIMITS.fullNameMax),
+        parentPhone: (effectiveItem.student.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax),
+        title: effectiveItem.title,
+        message: effectiveItem.message,
+        priority: effectiveItem.priority,
         status: 'تم الإرسال' as const,
-        teacherId: (item.student.teacherId || targetMethodTeacherId || '').slice(0, 128),
+        teacherId: (effectiveItem.student.teacherId || targetMethodTeacherId || '').slice(0, 128),
         ownerId,
-        createdAt: item.existingAlert?.createdAt || serverTimestamp(),
+        createdAt: effectiveItem.existingAlert?.createdAt || serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `parent_alerts/${item.alertId}`);
+    }
+  };
+
+  const handleSaveWelcomeTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = welcomeTemplateDraft.trim().slice(0, 1200) || DEFAULT_WELCOME_ALERT_TEMPLATE;
+    setSavingWelcomeTemplate(true);
+    setWelcomeTemplateFeedback(null);
+    try {
+      const teacherRef = doc(db, 'teacher_profiles', targetMethodTeacherId);
+      const snap = await getDoc(teacherRef);
+      if (snap.exists()) {
+        await updateDoc(teacherRef, {
+          welcomeTemplate: cleaned,
+          updatedBy: ownerId,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const base = targetTeacherProfile || DEFAULT_TEACHER_PROFILES[0];
+        await setDoc(teacherRef, {
+          name: base.name,
+          subject: base.subject,
+          title: base.title,
+          bio: base.bio,
+          highlights: base.highlights,
+          phone: base.phone,
+          photoUrl: base.photoUrl,
+          displayOrder: base.displayOrder,
+          isVisible: base.isVisible,
+          welcomeTemplate: cleaned,
+          updatedBy: ownerId,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (auditActor) {
+        await recordAuditLog(auditActor, {
+          action: 'assistant_config_update',
+          targetType: 'teacher_profiles',
+          targetId: targetMethodTeacherId,
+          targetName: targetTeacherProfile?.name || targetMethodTeacherId,
+          teacherId: targetMethodTeacherId,
+          summary: 'تحديث قالب رسالة الترحيب عند أول حضور للطلاب',
+        });
+      }
+      setWelcomeTemplateFeedback('تم حفظ قالب الترحيب بنجاح — سيُستخدم تلقائياً عند تسجيل أول حضور لأي طالب.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `teacher_profiles/${targetMethodTeacherId}`);
+    } finally {
+      setSavingWelcomeTemplate(false);
     }
   };
 
@@ -972,6 +1264,22 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setShowWelcomeTemplatePanel((v) => !v);
+              setWelcomeTemplateFeedback(null);
+            }}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg border cursor-pointer ${
+              showWelcomeTemplatePanel
+                ? 'bg-[#ECFDF5] border-[#0D6E52] text-[#0B3B32]'
+                : 'bg-white border-[#D8D1C4] text-[#0F1E2E] hover:bg-[#FAF8F5]'
+            }`}
+          >
+            <BellRing className="w-4 h-4 text-[#0D6E52]" />
+            <span>قالب الترحيب</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowMethodologySettings((v) => !v)}
@@ -1017,6 +1325,93 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
         </div>
       </div>
 
+      {showWelcomeTemplatePanel && (
+        <form
+          onSubmit={handleSaveWelcomeTemplate}
+          className="bg-white border border-[#0D6E52]/35 rounded-2xl p-5 space-y-3.5 shadow-sm"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#E5E0D5]">
+            <div>
+              <h3 className="font-display text-base font-bold text-[#0F1E2E]">
+                قالب رسالة الترحيب عند أول حضور للطالب
+              </h3>
+              <p className="text-xs text-[#64748B]">
+                أول مرة يُسجَّل فيها حضور أي طالب في حصة، يُنشأ تنبيه في هذه الشاشة بحالة «جديد» دون تكرار ودون إرسال تلقائي.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowWelcomeTemplatePanel(false)}
+              className="self-end sm:self-auto p-1.5 text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {WELCOME_TEMPLATE_VARIABLES.map((v) => (
+              <button
+                key={v.token}
+                type="button"
+                onClick={() => {
+                  const base = welcomeTemplateDraft || '';
+                  const spacer = base.endsWith(' ') || base.length === 0 ? '' : ' ';
+                  setWelcomeTemplateDraft(`${base}${spacer}${v.token}`);
+                  setWelcomeTemplateFeedback(null);
+                }}
+                className="px-2 py-1 rounded-md bg-[#FAF8F5] hover:bg-[#EFECE4] border border-[#D7D0C3] text-[11px] font-mono text-[#0B3B32] font-bold cursor-pointer"
+              >
+                {v.token} · {v.label}
+              </button>
+            ))}
+          </div>
+
+          <textarea
+            rows={3}
+            maxLength={1200}
+            value={welcomeTemplateDraft}
+            onChange={(e) => {
+              setWelcomeTemplateDraft(e.target.value);
+              setWelcomeTemplateFeedback(null);
+            }}
+            placeholder={DEFAULT_WELCOME_ALERT_TEMPLATE}
+            className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#D8D1C4] rounded-xl text-sm text-[#0F1E2E] focus:outline-none focus:ring-2 focus:ring-[#0B3B32]/25 focus:border-[#0B3B32]"
+          />
+
+          <div className="bg-[#ECFDF5]/60 border border-[#A7F3D0] rounded-xl p-3">
+            <div className="text-[11px] font-bold text-[#065F46] mb-1">معاينة رسالة الترحيب:</div>
+            <p className="text-xs text-[#0F1E2E] leading-relaxed">{liveWelcomePreview}</p>
+          </div>
+
+          {welcomeTemplateFeedback && (
+            <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#0D6E52] px-3.5 py-2 rounded-lg text-xs font-bold">
+              {welcomeTemplateFeedback}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setWelcomeTemplateDraft(DEFAULT_WELCOME_ALERT_TEMPLATE);
+                setWelcomeTemplateFeedback(null);
+              }}
+              className="px-3 py-2 text-xs font-semibold text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
+            >
+              استعادة النص الافتراضي
+            </button>
+            <button
+              type="submit"
+              disabled={savingWelcomeTemplate}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0B3B32] text-white text-xs font-bold rounded-lg hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>{savingWelcomeTemplate ? 'جاري الحفظ...' : 'حفظ قالب الترحيب'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
       {showMethodologySettings && (
         <MethodologySettingsPanel
           teacherId={targetMethodTeacherId}
@@ -1052,6 +1447,12 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
         </div>
       )}
 
+      {isManagerOnly && (
+        <div className="bg-[#FAF5EB] border border-[#9E7221]/40 text-[#8A641E] px-4 py-3 rounded-xl text-xs font-semibold">
+          نطاق الاستلام مضبوط حالياً على «المدير فقط» من إعدادات مساعد السنتر؛ أزرار إرسال رسائل أولياء الأمور عبر واتساب معطّلة والاكتفاء بالمتابعة الداخلية.
+        </div>
+      )}
+
       {/* Pending Queue Indicator Banner & Filter Bar */}
       <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 space-y-3">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -1068,17 +1469,19 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
             <div>
               <p className="text-sm font-bold text-[#0F1E2E]">
                 {pendingAlerts.length > 0
-                  ? `يوجد ${pendingAlerts.length} تنبيهات بانتظار الإرسال لولي الأمر`
-                  : 'جميع تنبيهات أولياء الأمور مرسلة ومكتملة'}
+                  ? isManagerOnly
+                    ? `يوجد ${pendingAlerts.length} تنبيهات بانتظار متابعة المدير`
+                    : `يوجد ${pendingAlerts.length} تنبيهات بانتظار الإرسال لولي الأمر`
+                  : 'جميع التنبيهات مكتملة ومراجَعة'}
               </p>
               <p className="text-xs text-[#64748B]">
-                أي غياب أو درجة امتحان تحددها في الحصة تصل هنا فوراً بعلامة «جديد» حتى ترسلها عبر الواتساب.
+                أي غياب أو مخالفة قاعدة تُرصد تلقائياً تصل هنا بعلامة «جديد».
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {pendingAlerts.length > 0 && isBridgeConnected && (
+            {!isManagerOnly && pendingAlerts.length > 0 && isBridgeConnected && (
               <button
                 type="button"
                 disabled={batchUpdating}
@@ -1303,16 +1706,18 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                             ممنوع التكرار (مفتوح)
                           </span>
                         )}
-                        <a
-                          href={waHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={() => void ensureRuleCandidateAlertCreated(item, 'تم الإرسال')}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-semibold rounded-lg hover:opacity-90 cursor-pointer"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                          <span>{openAlert ? 'إرسال واتساب' : 'إنشاء وإرسال واتساب'}</span>
-                        </a>
+                        {!isManagerOnly && (
+                          <a
+                            href={waHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => void ensureRuleCandidateAlertCreated(item, 'تم الإرسال')}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-semibold rounded-lg hover:opacity-90 cursor-pointer"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            <span>{openAlert ? 'إرسال واتساب' : 'إنشاء وإرسال واتساب'}</span>
+                          </a>
+                        )}
                         {onOpenStudent && (
                           <button
                             type="button"
@@ -1349,6 +1754,11 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
               </p>
               {monthlyQueueFeedback && (
                 <p className="text-xs font-semibold text-[#0D6E52] mt-1">{monthlyQueueFeedback}</p>
+              )}
+              {portalLinkNotice && (
+                <p className="text-xs font-semibold text-[#0F1E2E] bg-white border border-[#9E7221]/40 rounded-lg px-2.5 py-1 mt-1 select-all">
+                  {portalLinkNotice}
+                </p>
               )}
             </div>
           </div>
@@ -1411,12 +1821,15 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                     item.message,
                     activeConfig
                   );
-                  const scorecardLink = buildPortalUrl({
-                    scorecard: item.student.id,
-                    source: 'firestore',
-                    month: reportMonthName,
-                    teacher: item.student.teacherId || targetMethodTeacherId,
-                  });
+                  const scorecardLink = item.student.parentPortalToken
+                    ? buildParentPortalUrl(item.student.parentPortalToken)
+                    : buildPortalUrl({
+                        scorecard: item.student.id,
+                        source: 'firestore',
+                        month: reportMonthName,
+                        teacher: item.student.teacherId || targetMethodTeacherId,
+                      });
+                  const portalBtnKey = `mrep_${item.alertId}`;
                   const statusText = !item.existingAlert
                     ? 'غير مدرج بعد'
                     : item.existingAlert.status === 'جديد'
@@ -1442,6 +1855,11 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                           <span className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${statusCls}`}>
                             {statusText}
                           </span>
+                          {item.student.parentPortalToken && (
+                            <span className="px-2 py-0.5 rounded-md border border-[#A7F3D0] bg-[#ECFDF5] text-[#0D6E52] text-[10px] font-semibold">
+                              رابط مباشر مفعّل
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-[#4A5568] tabular-nums">
                           الحضور: <strong className="text-[#0D6E52]">{item.metrics.attendancePercent ?? '—'}%</strong> ·{' '}
@@ -1451,6 +1869,29 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {(() => {
+                          const stateRec = findMonthlyReportStateRecord(
+                            records,
+                            item.student.id,
+                            reportTargetYear,
+                            resolvedReportMonthNumber
+                          );
+                          const st = parseMonthlyReportTeacherState(stateRec);
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => setReportWorkbenchStudent(item.student)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold rounded-lg border cursor-pointer ${
+                                st.isLocked
+                                  ? 'bg-[#FEF3C7] border-[#F59E0B]/50 text-[#92400E]'
+                                  : 'bg-[#FAF5EB] border-[#9E7221]/45 text-[#8A641E] hover:bg-[#F3ECD9]'
+                              }`}
+                            >
+                              <BarChart3 className="w-3.5 h-3.5" />
+                              <span>{st.isLocked ? 'التقرير مقفل (إدارة/فتح)' : 'مراجعة واعتماد وإقفال'}</span>
+                            </button>
+                          );
+                        })()}
                         <a
                           href={scorecardLink}
                           target="_blank"
@@ -1458,19 +1899,45 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-semibold rounded-lg hover:border-[#0B3B32]"
                         >
                           <BarChart3 className="w-3.5 h-3.5 text-[#8A641E]" />
-                          <span>التقرير الرقمي</span>
+                          <span>معاينة التقرير</span>
                           <ExternalLink className="w-3 h-3 opacity-70" />
                         </a>
-                        <a
-                          href={waHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={() => void ensureMonthlyReportAlertAndMarkSent(item)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-semibold rounded-lg hover:opacity-90"
+                        <button
+                          type="button"
+                          disabled={busyPortalKey === portalBtnKey}
+                          onClick={() => void handleCopyStudentPortalLink(item.student, portalBtnKey)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-bold rounded-lg hover:border-[#0B3B32] disabled:opacity-50 cursor-pointer"
+                          title="نسخ رابط تقرير ولي الأمر المباشر (بدون تسجيل دخول)"
                         >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                          <span>إرسال تقرير الشهر واتساب</span>
-                        </a>
+                          {copiedPortalKey === portalBtnKey ? (
+                            <Check className="w-3.5 h-3.5 text-[#0D6E52]" />
+                          ) : (
+                            <Link2 className="w-3.5 h-3.5 text-[#9E7221]" />
+                          )}
+                          <span>{copiedPortalKey === portalBtnKey ? 'تم النسخ ✓' : 'نسخ اللينك'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyPortalKey === portalBtnKey}
+                          onClick={() => void handleRegenerateStudentPortalLink(item.student, portalBtnKey)}
+                          className="inline-flex items-center gap-1 px-2 py-1.5 bg-white border border-[#D8D1C4] text-[#4A5568] text-[11px] font-semibold rounded-lg hover:text-[#B91C1C] hover:border-[#FECACA] disabled:opacity-50 cursor-pointer"
+                          title="إيقاف الرابط السابق وإنشاء رابط جديد"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>إعادة توليد اللينك</span>
+                        </button>
+                        {!isManagerOnly && (
+                          <a
+                            href={waHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => void ensureMonthlyReportAlertAndMarkSent(item)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-semibold rounded-lg hover:opacity-90"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            <span>إرسال تقرير الشهر واتساب</span>
+                          </a>
+                        )}
                       </div>
                     </div>
                   );
@@ -2037,7 +2504,9 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#E5E0D5]">
             <p className="text-xs text-[#64748B]">
-              {parentPhone.trim()
+              {isManagerOnly
+                ? 'نطاق الاستلام: المدير فقط (متابعة داخلية دون إرسال لولي الأمر)'
+                : parentPhone.trim()
                 ? `المستلم: ${normalizePhoneForWhatsApp(parentPhone, countryCode)}`
                 : 'بدون رقم محدد، يمكنك فتح واتساب لاختيار الجروب أو المحادثة يدوياً'}
             </p>
@@ -2058,7 +2527,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                 {saving ? 'جاري الحفظ...' : 'حفظ فقط'}
               </button>
 
-              {canSendFormWhatsApp && (
+              {!isManagerOnly && canSendFormWhatsApp && (
                 <button
                   type="button"
                   onClick={() =>
@@ -2076,7 +2545,7 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                 </button>
               )}
 
-              {isBridgeConnected && canSendFormWhatsApp && parentPhone.trim() && (
+              {!isManagerOnly && isBridgeConnected && canSendFormWhatsApp && parentPhone.trim() && (
                 <button
                   type="button"
                   disabled={sendingDirectId === 'composer'}
@@ -2094,25 +2563,26 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                 </button>
               )}
 
-              {canSendFormWhatsApp ? (
-                <a
-                  href={draftWhatsAppUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => {
-                    void persistAlert('تم الإرسال');
-                  }}
-                  className="inline-flex items-center gap-2 px-5 py-2 bg-[#0D6E52] text-white text-sm font-semibold rounded-lg hover:opacity-90 cursor-pointer"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                  <span>حفظ وفتح واتساب الآن</span>
-                </a>
-              ) : (
-                <span className="inline-flex items-center gap-2 px-5 py-2 bg-[#0D6E52]/40 text-white text-sm font-semibold rounded-lg cursor-not-allowed">
-                  <Send className="w-4 h-4" />
-                  <span>حفظ وفتح واتساب الآن</span>
-                </span>
-              )}
+              {!isManagerOnly &&
+                (canSendFormWhatsApp ? (
+                  <a
+                    href={draftWhatsAppUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => {
+                      void persistAlert('تم الإرسال');
+                    }}
+                    className="inline-flex items-center gap-2 px-5 py-2 bg-[#0D6E52] text-white text-sm font-semibold rounded-lg hover:opacity-90 cursor-pointer"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    <span>حفظ وفتح واتساب الآن</span>
+                  </a>
+                ) : (
+                  <span className="inline-flex items-center gap-2 px-5 py-2 bg-[#0D6E52]/40 text-white text-sm font-semibold rounded-lg cursor-not-allowed">
+                    <Send className="w-4 h-4" />
+                    <span>حفظ وفتح واتساب الآن</span>
+                  </span>
+                ))}
             </div>
           </div>
         </form>
@@ -2144,6 +2614,10 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
             const waText = formatAlertMessage(alert.studentName, alert.title, alert.message);
             const waHref = buildWhatsAppUrl(alert.parentPhone, waText, activeConfig);
             const linkedSession = sessions.find((s) => alert.id.includes(s.id));
+            const linkedStudent = alert.studentId
+              ? students.find((s) => s.id === alert.studentId)
+              : undefined;
+            const alertPortalKey = `alert_${alert.id}`;
 
             return (
               <div
@@ -2155,10 +2629,14 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                     <span className={`font-bold ${priorityColor}`}>
                       أولوية: {alert.priority} · {alert.studentName}
                     </span>
-                    {alert.parentPhone && (
-                      <span className="font-mono text-[#64748B] tabular-nums">
-                        {alert.parentPhone}
-                      </span>
+                    {isManagerOnly ? (
+                      <span className="text-[11px] font-semibold text-[#64748B]">للمدير فقط</span>
+                    ) : (
+                      alert.parentPhone && (
+                        <span className="font-mono text-[#64748B] tabular-nums">
+                          {alert.parentPhone}
+                        </span>
+                      )
                     )}
                   </div>
                   <h3 className="font-display text-lg font-bold text-[#0F1E2E]">{alert.title}</h3>
@@ -2202,11 +2680,45 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                           <span>ملف الطالب</span>
                         </button>
                       )}
+                      {linkedStudent && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busyPortalKey === alertPortalKey}
+                            onClick={() =>
+                              void handleCopyStudentPortalLink(linkedStudent, alertPortalKey)
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-bold rounded hover:border-[#0B3B32] disabled:opacity-50 cursor-pointer"
+                            title="نسخ رابط تقرير ولي الأمر المباشر"
+                          >
+                            {copiedPortalKey === alertPortalKey ? (
+                              <Check className="w-3.5 h-3.5 text-[#0D6E52]" />
+                            ) : (
+                              <Link2 className="w-3.5 h-3.5 text-[#9E7221]" />
+                            )}
+                            <span>
+                              {copiedPortalKey === alertPortalKey ? 'تم النسخ' : 'نسخ اللينك'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyPortalKey === alertPortalKey}
+                            onClick={() =>
+                              void handleRegenerateStudentPortalLink(linkedStudent, alertPortalKey)
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#4A5568] text-[11px] font-semibold rounded hover:text-[#B91C1C] hover:border-[#FECACA] disabled:opacity-50 cursor-pointer"
+                            title="إعادة توليد اللينك وإيقاف القديم"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>تجديد اللينك</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {isBridgeConnected && alert.parentPhone && (
+                    {!isManagerOnly && isBridgeConnected && alert.parentPhone && (
                       <button
                         type="button"
                         disabled={sendingDirectId === alert.id}
@@ -2226,20 +2738,22 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
                       </button>
                     )}
 
-                    <a
-                      href={waHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => {
-                        if (alert.status === 'جديد') {
-                          void handleQuickStatus(alert, 'تم الإرسال');
-                        }
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0D6E52] text-white text-xs font-semibold rounded hover:opacity-90 cursor-pointer"
-                    >
-                      <MessageCircle className="w-3.5 h-3.5" />
-                      <span>فتح واتساب</span>
-                    </a>
+                    {!isManagerOnly && (
+                      <a
+                        href={waHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => {
+                          if (alert.status === 'جديد') {
+                            void handleQuickStatus(alert, 'تم الإرسال');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0D6E52] text-white text-xs font-semibold rounded hover:opacity-90 cursor-pointer"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>فتح واتساب</span>
+                      </a>
+                    )}
 
                     <button
                       type="button"
@@ -2352,6 +2866,24 @@ export const ParentAlertsManager: React.FC<ParentAlertsManagerProps> = ({
             </a>
           </div>
         </div>
+      )}
+      {reportWorkbenchStudent && (
+        <MonthlyParentReportWorkbench
+          student={reportWorkbenchStudent}
+          sessions={sessions}
+          records={records}
+          groups={groups}
+          teacherProfiles={teacherProfiles}
+          parentAlerts={alerts}
+          methodology={resolvedMethodology}
+          teacherId={targetMethodTeacherId}
+          ownerId={ownerId}
+          auditActor={auditActor}
+          isManagerOnly={isManagerOnly}
+          initialMonthName={reportMonthName}
+          initialYear={reportTargetYear}
+          onClose={() => setReportWorkbenchStudent(null)}
+        />
       )}
     </div>
   );

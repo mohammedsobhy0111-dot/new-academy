@@ -285,6 +285,7 @@ export function computeTeacher360Diagnostics({
 
   // 2. Compute core academic, attendance, criteria, & financial totals
   const sessionsByType: Record<SessionAssessmentType, number> = {
+    'حصة': 0,
     'حصة متابعة': 0,
     'امتحان حصة': 0,
     'امتحان شامل': 0,

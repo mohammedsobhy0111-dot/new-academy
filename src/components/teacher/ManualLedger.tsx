@@ -1,26 +1,39 @@
 import React, { useMemo, useState } from 'react';
 import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Edit3, FilePlus2, Plus, Search, Trash2, X } from 'lucide-react';
+import { Check, Edit3, FilePlus2, Plus, Search, Trash2, Wallet, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../firebase';
 import {
   calcExamPercentage,
+  computeGroupTotalFee,
   createDocId,
   FIELD_LIMITS,
   getPercentageTierLabel,
   RECORD_TYPE_LABELS,
   todayIsoDate,
+  type ClassGroup,
+  type ClassSession,
+  type GroupFeeItem,
+  type ParentAlert,
+  type PortalRegistration,
   type RecordType,
   type Student,
   type StudentRecord,
+  type TeacherProfile,
   type TuitionStatus,
 } from '../../types';
 import { recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
+import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
 import type { ScopedTeacherContext } from './TeachersRosterManager';
 import { TableExportActions } from '../center/TableExportActions';
 
 interface ManualLedgerProps {
   students: Student[];
   records: StudentRecord[];
+  groups?: ClassGroup[];
+  sessions?: ClassSession[];
+  parentAlerts?: ParentAlert[];
+  registrations?: PortalRegistration[];
+  teacherProfiles?: TeacherProfile[];
   scopedTeacher?: ScopedTeacherContext | null;
   auditActor?: AuditActorContext;
   ownerId: string;
@@ -29,6 +42,11 @@ interface ManualLedgerProps {
 export const ManualLedger: React.FC<ManualLedgerProps> = ({
   students,
   records,
+  groups = [],
+  sessions = [],
+  parentAlerts = [],
+  registrations = [],
+  teacherProfiles = [],
   scopedTeacher = null,
   auditActor,
   ownerId,
@@ -49,6 +67,114 @@ export const ManualLedger: React.FC<ManualLedgerProps> = ({
   const [notes, setNotes] = useState('');
   const [syncTuitionBalance, setSyncTuitionBalance] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  // Per-group fees + extra fee items management state
+  const [editingFeeGroupId, setEditingFeeGroupId] = useState<string | null>(null);
+  const [draftGroupBaseFee, setDraftGroupBaseFee] = useState<string>('0');
+  const [draftExtraItems, setDraftExtraItems] = useState<GroupFeeItem[]>([]);
+  const [newExtraName, setNewExtraName] = useState('');
+  const [newExtraAmount, setNewExtraAmount] = useState('');
+  const [savingGroupFee, setSavingGroupFee] = useState(false);
+  const [groupFeeFeedback, setGroupFeeFeedback] = useState<string | null>(null);
+
+  const scopedGroups = useMemo(() => {
+    return groups.filter((g) => !scopedTeacher || g.teacherId === scopedTeacher.id);
+  }, [groups, scopedTeacher]);
+
+  const openGroupFeeEditor = (grp: ClassGroup) => {
+    setEditingFeeGroupId(grp.id);
+    setDraftGroupBaseFee(String(Math.max(0, Number(grp.monthlyFee) || 0)));
+    setDraftExtraItems(
+      Array.isArray(grp.extraFeeItems)
+        ? grp.extraFeeItems.map((it) => ({ ...it }))
+        : []
+    );
+    setNewExtraName('');
+    setNewExtraAmount('');
+    setGroupFeeFeedback(null);
+  };
+
+  const handleAddDraftExtraItem = () => {
+    const cleanName = newExtraName.trim().slice(0, 80);
+    const cleanAmt = Math.min(1000000, Math.max(0, Math.round(Number(newExtraAmount) || 0)));
+    if (!cleanName || draftExtraItems.length >= 15) return;
+    setDraftExtraItems((prev) => [
+      ...prev,
+      { id: createDocId('fee'), name: cleanName, amount: cleanAmt },
+    ]);
+    setNewExtraName('');
+    setNewExtraAmount('');
+  };
+
+  const handleSaveGroupFees = async (grp: ClassGroup) => {
+    const baseFee = Math.min(1000000, Math.max(0, Math.round(Number(draftGroupBaseFee) || 0)));
+    const cleanExtras: GroupFeeItem[] = draftExtraItems
+      .map((item) => ({
+        id: (item.id || createDocId('fee')).slice(0, 64),
+        name: String(item.name || '').trim().slice(0, 80),
+        amount: Math.min(1000000, Math.max(0, Math.round(Number(item.amount) || 0))),
+      }))
+      .filter((item) => item.name.length > 0)
+      .slice(0, 15);
+
+    setSavingGroupFee(true);
+    setGroupFeeFeedback(null);
+    const path = `groups_or_classes/${grp.id}`;
+    try {
+      await updateDoc(doc(db, 'groups_or_classes', grp.id), {
+        monthlyFee: baseFee,
+        extraFeeItems: cleanExtras,
+        updatedAt: serverTimestamp(),
+      });
+
+      const updatedGroupObj: ClassGroup = {
+        ...grp,
+        monthlyFee: baseFee,
+        extraFeeItems: cleanExtras,
+      };
+      const totalFee = computeGroupTotalFee(updatedGroupObj);
+
+      await recordAuditLog(auditActor, {
+        action: 'group_save',
+        targetType: 'class_group',
+        targetId: grp.id,
+        targetName: grp.title,
+        teacherId: grp.teacherId || scopedTeacher?.id || '',
+        summary: `تحديث مصروفات مجموعة ${grp.title}: أساسي ${baseFee} ج.م + ${cleanExtras.length} بند إضافي (الإجمالي ${totalFee} ج.م)`,
+      });
+
+      // Live sync for any students in this group with a parent portal card
+      const groupStudentIds = students
+        .filter(
+          (s) =>
+            (s.primaryGroupId === grp.id || s.groupName === grp.title) &&
+            (Boolean(s.parentPortalToken) || registrations.length > 0)
+        )
+        .map((s) => s.id);
+      if (groupStudentIds.length > 0) {
+        const updatedGroupsList = groups.map((g) => (g.id === grp.id ? updatedGroupObj : g));
+        void syncStudentsProgressToCards({
+          targetStudentIds: groupStudentIds,
+          students,
+          sessions,
+          records,
+          parentAlerts,
+          registrations,
+          groups: updatedGroupsList,
+          teacherProfiles,
+        });
+      }
+
+      setEditingFeeGroupId(null);
+      setGroupFeeFeedback(
+        `تم حفظ مصروفات مجموعة «${grp.title}» بنجاح — الإجمالي: ${totalFee.toLocaleString('en-US')} ج.م.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setSavingGroupFee(false);
+    }
+  };
 
   const filteredRecords = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -167,6 +293,7 @@ export const ManualLedger: React.FC<ManualLedgerProps> = ({
 
       payload.statusLabel = computedStatus.slice(0, FIELD_LIMITS.statusLabelMax);
 
+      let updatedStudentsForSync = students;
       if (editingId) {
         await updateDoc(doc(db, 'student_records', editingId), payload);
       } else {
@@ -188,6 +315,11 @@ export const ManualLedger: React.FC<ManualLedgerProps> = ({
             tuitionStatus: nextStatus,
             updatedAt: serverTimestamp(),
           });
+          updatedStudentsForSync = students.map((st) =>
+            st.id === targetStudent.id
+              ? { ...st, tuitionAmountPaid: newPaid, tuitionStatus: nextStatus }
+              : st
+          );
         }
       }
 
@@ -199,6 +331,37 @@ export const ManualLedger: React.FC<ManualLedgerProps> = ({
         teacherId: resolvedTeacherId,
         summary: `${editingId ? 'تعديل' : 'إضافة'} ${RECORD_TYPE_LABELS[recordType]}: ${title.trim()} (${targetStudent.fullName})`,
       });
+
+      if (targetStudent.parentPortalToken || registrations.length > 0) {
+        const syncedRecord: StudentRecord = {
+          id,
+          studentId: targetStudent.id,
+          studentName: targetStudent.fullName,
+          recordType,
+          title: String(payload.title),
+          score: payload.score as number | undefined,
+          maxScore: payload.maxScore as number | undefined,
+          amount: payload.amount as number | undefined,
+          statusLabel: String(payload.statusLabel),
+          dateLabel: String(payload.dateLabel),
+          notes: String(payload.notes),
+          teacherId: resolvedTeacherId,
+          ownerId,
+        };
+        const nextRecords = editingId
+          ? records.map((r) => (r.id === editingId ? { ...r, ...syncedRecord } : r))
+          : [syncedRecord, ...records];
+        void syncStudentsProgressToCards({
+          targetStudentIds: [targetStudent.id],
+          students: updatedStudentsForSync,
+          sessions,
+          records: nextRecords,
+          parentAlerts,
+          registrations,
+          groups,
+          teacherProfiles,
+        });
+      }
 
       setShowForm(false);
       setEditingId(null);
@@ -221,6 +384,19 @@ export const ManualLedger: React.FC<ManualLedgerProps> = ({
         teacherId: scopedTeacher?.id || rec.teacherId || '',
         summary: `حذف سجل ${rec.title} للطالب ${rec.studentName}`,
       });
+      const targetStudent = students.find((s) => s.id === rec.studentId);
+      if (targetStudent && (targetStudent.parentPortalToken || registrations.length > 0)) {
+        void syncStudentsProgressToCards({
+          targetStudentIds: [targetStudent.id],
+          students,
+          sessions,
+          records: records.filter((r) => r.id !== rec.id),
+          parentAlerts,
+          registrations,
+          groups,
+          teacherProfiles,
+        });
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);
     }
@@ -305,6 +481,227 @@ export const ManualLedger: React.FC<ManualLedgerProps> = ({
           </p>
         </div>
       </div>
+
+      {groupFeeFeedback && (
+        <div className="p-3 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] text-xs font-bold text-[#065F46] flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5">
+            <Check className="w-4 h-4 text-[#0D6E52]" />
+            {groupFeeFeedback}
+          </span>
+          <button type="button" onClick={() => setGroupFeeFeedback(null)} className="cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Group Annual/Base Tuition + Extra Fee Items */}
+      {scopedGroups.length > 0 && (
+        <div className="bg-white border border-[#E5E0D5] rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-base font-bold text-[#0F1E2E] flex items-center gap-2">
+                <Wallet className="w-4 h-4 text-[#9E7221]" />
+                <span>مصروفات السنة الدراسية للمجموعات والبنود الإضافية</span>
+              </h3>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                حدّد المصروف الأساسي لكل مجموعة مع إمكانية إضافة بنود إضافية (مثل: مذكرات، امتحانات، مراجعات) محفوظة مباشرة على وثيقة المجموعة.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {scopedGroups.map((grp) => {
+              const baseFee = Math.max(0, Number(grp.monthlyFee) || 0);
+              const extras = Array.isArray(grp.extraFeeItems) ? grp.extraFeeItems : [];
+              const totalFee = computeGroupTotalFee(grp);
+              const isEditingThis = editingFeeGroupId === grp.id;
+
+              return (
+                <div
+                  key={grp.id}
+                  className={`rounded-xl border p-4 space-y-3 transition-colors ${
+                    isEditingThis
+                      ? 'bg-[#FAF5EB]/55 border-[#9E7221]'
+                      : 'bg-[#FAF8F5] border-[#E5E0D5]'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-[11px] font-bold text-[#8A641E]">{grp.gradeLevel}</p>
+                      <h4 className="font-display text-sm font-bold text-[#0F1E2E] mt-0.5">
+                        {grp.title}
+                      </h4>
+                      <p className="text-[11px] text-[#64748B]">
+                        {grp.teacherName} · {grp.subject}
+                      </p>
+                    </div>
+                    {!isEditingThis && (
+                      <button
+                        type="button"
+                        onClick={() => openGroupFeeEditor(grp)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-[#D8D1C4] text-[11px] font-semibold text-[#0F1E2E] rounded-lg hover:bg-[#F3F0EA] cursor-pointer"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>تعديل</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {!isEditingThis ? (
+                    <div className="space-y-2 pt-2 border-t border-[#E5E0D5] text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#4A5568]">المبلغ الأساسي:</span>
+                        <span className="font-mono font-bold text-[#0F1E2E] tabular-nums">
+                          {baseFee.toLocaleString('en-US')} ج.م
+                        </span>
+                      </div>
+                      {extras.length > 0 && (
+                        <div className="space-y-1">
+                          {extras.map((ex) => (
+                            <div key={ex.id} className="flex items-center justify-between text-[11px] text-[#4A5568]">
+                              <span>+ {ex.name}</span>
+                              <span className="font-mono font-semibold tabular-nums">
+                                {Number(ex.amount).toLocaleString('en-US')} ج.م
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between pt-1.5 border-t border-[#E5E0D5]/70 font-bold">
+                        <span className="text-[#0B3B32]">إجمالي المجموعة:</span>
+                        <span className="font-mono text-sm text-[#0D6E52] tabular-nums">
+                          {totalFee.toLocaleString('en-US')} ج.م
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-3 pt-2 border-t border-[#E5E0D5]">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-[#334155] mb-1">
+                          المصروف الأساسي للمجموعة (ج.م)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1000000}
+                          value={draftGroupBaseFee}
+                          onChange={(e) => setDraftGroupBaseFee(e.target.value)}
+                          className="w-full px-3 py-1.5 bg-white border border-[#D8D1C4] rounded-lg text-xs font-mono font-bold tabular-nums"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-[#334155]">
+                          <span>بنود إضافية ({draftExtraItems.length}/15)</span>
+                        </div>
+                        {draftExtraItems.map((ex, idx) => (
+                          <div key={ex.id} className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              maxLength={80}
+                              value={ex.name}
+                              onChange={(e) =>
+                                setDraftExtraItems((prev) =>
+                                  prev.map((it, i) => (i === idx ? { ...it, name: e.target.value } : it))
+                                )
+                              }
+                              placeholder="اسم البند"
+                              className="flex-1 min-w-0 px-2.5 py-1 bg-white border border-[#D8D1C4] rounded text-[11px]"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={1000000}
+                              value={ex.amount}
+                              onChange={(e) =>
+                                setDraftExtraItems((prev) =>
+                                  prev.map((it, i) =>
+                                    i === idx ? { ...it, amount: Number(e.target.value) || 0 } : it
+                                  )
+                                )
+                              }
+                              className="w-20 px-2 py-1 bg-white border border-[#D8D1C4] rounded text-[11px] font-mono tabular-nums"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDraftExtraItems((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="p-1 text-[#B91C1C] hover:bg-[#FEF2F2] rounded cursor-pointer"
+                              title="حذف البند"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+
+                        {draftExtraItems.length < 15 && (
+                          <div className="flex items-center gap-1.5 pt-1">
+                            <input
+                              type="text"
+                              maxLength={80}
+                              value={newExtraName}
+                              onChange={(e) => setNewExtraName(e.target.value)}
+                              placeholder="بند جديد (مثال: ملزمة)"
+                              className="flex-1 min-w-0 px-2.5 py-1 bg-white border border-[#D8D1C4] rounded text-[11px]"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={1000000}
+                              value={newExtraAmount}
+                              onChange={(e) => setNewExtraAmount(e.target.value)}
+                              placeholder="المبلغ"
+                              className="w-20 px-2 py-1 bg-white border border-[#D8D1C4] rounded text-[11px] font-mono tabular-nums"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleAddDraftExtraItem}
+                              disabled={!newExtraName.trim()}
+                              className="px-2 py-1 bg-[#0B3B32] text-white text-[11px] font-bold rounded disabled:opacity-40 cursor-pointer"
+                            >
+                              +
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs font-bold text-[#0B3B32] pt-1 border-t border-[#E5E0D5]">
+                        <span>الإجمالي بعد الحفظ:</span>
+                        <span className="font-mono tabular-nums">
+                          {computeGroupTotalFee({
+                            monthlyFee: Number(draftGroupBaseFee) || 0,
+                            extraFeeItems: draftExtraItems,
+                          }).toLocaleString('en-US')}{' '}
+                          ج.م
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingFeeGroupId(null)}
+                          className="px-3 py-1.5 bg-white border border-[#D8D1C4] text-[11px] rounded-lg cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingGroupFee}
+                          onClick={() => void handleSaveGroupFees(grp)}
+                          className="px-3.5 py-1.5 bg-[#0D6E52] text-white text-[11px] font-bold rounded-lg hover:bg-[#0B5942] disabled:opacity-50 cursor-pointer"
+                        >
+                          {savingGroupFee ? 'جاري الحفظ...' : 'حفظ مصروفات المجموعة'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {students.length === 0 && (
         <div className="bg-[#FAF5EB] border border-[#9E7221]/40 rounded-xl p-5 text-sm text-[#0F1E2E]">

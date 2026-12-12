@@ -35,6 +35,11 @@ import {
   validateCenterAssistantAbsenceBody,
   validateCenterPulseBody,
 } from './server/centerAssistantAi.ts';
+import {
+  GeminiMonthlyNarrativeError,
+  generateMonthlyParentNarrativeWithGemini,
+  validateMonthlyNarrativeBody,
+} from './server/monthlyParentNarrativeAi.ts';
 
 interface AuthenticatedRequest extends Request {
   teacherIdentity?: ResolvedTeacherIdentity;
@@ -348,6 +353,29 @@ async function bootstrap() {
       }
       const msg =
         err instanceof Error ? err.message : 'تعذر تشغيل تحليل نبض السنتر عبر الذكاء الاصطناعي.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/reports/monthly-narrative', requireAuthorizedTeacher, async (req, res) => {
+    const payload = validateMonthlyNarrativeBody(req.body);
+    if (!payload) {
+      res.status(400).json({ error: 'بيانات التقرير الشهري المطلوبة للصياغة غير مكتملة.' });
+      return;
+    }
+
+    try {
+      const result = await generateMonthlyParentNarrativeWithGemini(payload);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GeminiMonthlyNarrativeError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'تعذر توليد نقاط القوة والتوصيات للتقرير الشهري.';
       res.status(502).json({ error: msg });
     }
   });

@@ -1,5 +1,6 @@
 import { doc, serverTimestamp, setDoc, type WriteBatch } from 'firebase/firestore';
 import { db } from '../firebase';
+import type { Timestamp } from 'firebase/firestore';
 import {
   buildWhatsAppUrl,
   calcExamPercentage,
@@ -14,6 +15,7 @@ import {
   type CenterWhatsAppConfig,
   type ClassSession,
   type ParentAlert,
+  type ResolvedCenterAssistantConfig,
   type SessionCriteriaKey,
   type SessionStudentEntry,
   type Student,
@@ -22,6 +24,12 @@ import {
   type TeacherAlertRules,
   type TeacherProfile,
 } from '../types';
+import { getLocalTodayIso, subtractIsoDays } from './absenceAlertsEngine';
+import {
+  isRuleEnabledInAssistantConfig,
+  renderAssistantTemplate,
+  resolveAssistantConfig,
+} from './assistantConfig';
 import {
   extractCustomRatingsFromNotes,
   getCriterionLabel,
@@ -67,6 +75,7 @@ export function buildPrepTaskDescriptor(
         title: `تحضير أوراق وأدوات النشاط التفاعلي: ${cleanTitle}${gradeSuffix}`.slice(0, 200),
         category: 'تحضير',
       };
+    case 'حصة':
     case 'حصة متابعة':
     default:
       return {
@@ -325,9 +334,21 @@ export function evaluateEntryAlertReasons(params: {
   rules: TeacherAlertRules;
   methodology?: TeacherMethodologyConfig;
   extendedRules?: ExtendedTeacherAlertRules;
+  assistantConfig?: ResolvedCenterAssistantConfig;
 }): EntryAlertEvaluation {
-  const { entry, enabledCriteria, examMaxScore, rules, methodology, extendedRules } = params;
-  const effectiveThreshold = methodology?.thresholds?.examPassPercent ?? rules.examThresholdPercent;
+  const {
+    entry,
+    enabledCriteria,
+    examMaxScore,
+    rules,
+    methodology,
+    extendedRules,
+    assistantConfig,
+  } = params;
+  const cfg = assistantConfig || resolveAssistantConfig(null);
+  const effectiveThreshold = assistantConfig
+    ? cfg.examThresholdPercent
+    : methodology?.thresholds?.examPassPercent ?? cfg.examThresholdPercent;
   const has = (k: SessionCriteriaKey) => {
     if (!enabledCriteria.includes(k)) return false;
     const crit = methodology?.criteria.find((c) => c.key === k);
@@ -338,7 +359,7 @@ export function evaluateEntryAlertReasons(params: {
   let hasLowScoreIssue = false;
 
   // 1. Attendance rule
-  if (has('attendance') && rules.attendanceRule !== 'off') {
+  if (cfg.enableAttendanceAlerts && has('attendance') && rules.attendanceRule !== 'off') {
     if (entry.attendance === 'غاب') {
       hasAbsenceIssue = true;
       const reasonSuffix = entry.absenceReason?.trim()
@@ -363,7 +384,7 @@ export function evaluateEntryAlertReasons(params: {
       ? entry.examPercentage ?? calcExamPercentage(entry.examScore, entry.examMaxScore || examMaxScore)
       : null;
 
-  if (has('exam') && rules.examRule !== 'off' && examPct !== null) {
+  if (cfg.enableExamAlerts && has('exam') && rules.examRule !== 'off' && examPct !== null) {
     if (examPct < effectiveThreshold) {
       hasLowScoreIssue = true;
       reasons.push(
@@ -378,7 +399,7 @@ export function evaluateEntryAlertReasons(params: {
 
   if (isPresent) {
     // 3. Recitation rule
-    if (has('recitation') && rules.recitationRule !== 'off') {
+    if (cfg.enableRecitationAlerts && has('recitation') && rules.recitationRule !== 'off') {
       const rec = entry.recitationStatus || 'أتقن التسميع';
       if (rec === 'لم يُسمّع') {
         reasons.push('لم يُسمّع المقرر');
@@ -388,7 +409,7 @@ export function evaluateEntryAlertReasons(params: {
     }
 
     // 4. Homework rule
-    if (has('homework') && rules.homeworkRule !== 'off') {
+    if (cfg.enableHomeworkAlerts && has('homework') && rules.homeworkRule !== 'off') {
       if (entry.homeworkStatus === 'لم يعمل الواجب') {
         reasons.push('لم يعمل الواجب المنزلي');
       } else if (
@@ -400,7 +421,7 @@ export function evaluateEntryAlertReasons(params: {
     }
 
     // 5. Activity rule
-    if (has('activity') && rules.activityRule !== 'off') {
+    if (cfg.enableActivityAlerts && has('activity') && rules.activityRule !== 'off') {
       const act = entry.activityStatus || 'متفاعل';
       if (act === 'لم يشارك') {
         reasons.push('لم يشارك في التفاعل داخل الحصة');
@@ -410,12 +431,12 @@ export function evaluateEntryAlertReasons(params: {
     }
   }
 
-  // 6. Fees rule (applies even if excused/present, or skip if absent unless explicitly desired)
-  if (has('fees') && rules.feesRule !== 'off' && isPresent) {
+  // 6. Fees rule
+  if (cfg.enableFeesAlerts && has('fees') && rules.feesRule !== 'off' && isPresent) {
     const fee = entry.feeStatus || (entry.tuitionPaidAmount > 0 ? 'دفع' : 'لم يدفع');
     if (fee === 'لم يدفع') {
       reasons.push('لم يدفع مصاريف الحصة/الشهر');
-    } else if (fee === 'دفع جزئي' && rules.feesRule === 'unpaid_or_partial') {
+    } else if (fee === 'دفع جزئي' && cfg.feesTreatPartialAsDelay) {
       reasons.push(`دفع جزئي للمصاريف (${entry.tuitionPaidAmount || 0} ج.م)`);
     }
   }
@@ -426,7 +447,7 @@ export function evaluateEntryAlertReasons(params: {
     methodology &&
     (!extendedRules || extendedRules.customCriteriaRule !== 'off')
   ) {
-    const threshold = extendedRules?.customCriteriaThreshold ?? 70;
+    const threshold = extendedRules?.customCriteriaThreshold ?? cfg.followupExamAvgBelow;
     const customRatings = extractCustomRatingsFromNotes(entry.notes);
     methodology.criteria
       .filter((c) => c.isCustom && c.enabled)
@@ -648,10 +669,12 @@ export function evaluateStudentLiveInstantAlert(params: {
   rules: TeacherAlertRules;
   methodology?: TeacherMethodologyConfig;
   extendedRules?: ExtendedTeacherAlertRules;
+  assistantConfig?: ResolvedCenterAssistantConfig;
   whatsAppConfig?: CenterWhatsAppConfig;
   teacherId: string;
   ownerId: string;
 }): LiveStudentInstantAlert {
+  const cfg = params.assistantConfig || resolveAssistantConfig(null);
   const evaluation = evaluateEntryAlertReasons({
     entry: params.entry,
     enabledCriteria: params.enabledCriteria,
@@ -659,11 +682,12 @@ export function evaluateStudentLiveInstantAlert(params: {
     rules: params.rules,
     methodology: params.methodology,
     extendedRules: params.extendedRules,
+    assistantConfig: cfg,
   });
 
   const payload = buildRuleTriggeredAlertFields({
     entry: params.entry,
-    parentPhone: params.parentPhone,
+    parentPhone: cfg.recipientScope === 'manager_only' ? '' : params.parentPhone,
     sessionTitle: params.sessionTitle,
     assessmentType: params.assessmentType,
     gradeLevel: params.gradeLevel,
@@ -678,16 +702,33 @@ export function evaluateStudentLiveInstantAlert(params: {
     ownerId: params.ownerId,
   });
 
+  if (cfg.messageMode === 'template' && evaluation.reasons.length > 0) {
+    payload.message = renderAssistantTemplate(cfg.messageTemplate, {
+      studentName: params.entry.studentName,
+      count: evaluation.reasons.length,
+      ruleTitle: evaluation.hasAbsenceIssue ? 'الغياب' : params.assessmentType,
+      groupName: params.sessionTitle,
+      teacherName: '',
+      periodDays: cfg.absencePeriodDays,
+      dates: params.sessionDate,
+      threshold: evaluation.hasLowScoreIssue ? cfg.examThresholdPercent : cfg.absenceThreshold,
+      gradeLevel: params.gradeLevel,
+    });
+  }
+
   const alertId = buildSessionAlertDocId(
     params.sessionId,
     params.entry.studentId,
     evaluation.hasAbsenceIssue ? 'absence' : 'report'
   );
-  const waUrl = buildWhatsAppUrl(
-    params.parentPhone,
-    payload.message,
-    params.whatsAppConfig || DEFAULT_WHATSAPP_CONFIG
-  );
+  const waUrl =
+    cfg.recipientScope === 'manager_only'
+      ? ''
+      : buildWhatsAppUrl(
+          params.parentPhone,
+          payload.message,
+          params.whatsAppConfig || DEFAULT_WHATSAPP_CONFIG
+        );
 
   return {
     alertId,
@@ -802,6 +843,27 @@ export function hasOpenRuleAlert(
   return Boolean(findOpenRuleAlert(alerts, studentId, ruleType));
 }
 
+function tsToIsoDate(ts?: Timestamp): string {
+  if (!ts) return '';
+  try {
+    if (typeof ts.toDate === 'function') {
+      return ts.toDate().toISOString().slice(0, 10);
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function diffIsoDays(endIso: string, startIso: string): number {
+  const m1 = /^(\d{4})-(\d{2})-(\d{2})$/.exec((endIso || '').trim().slice(0, 10));
+  const m2 = /^(\d{4})-(\d{2})-(\d{2})$/.exec((startIso || '').trim().slice(0, 10));
+  if (!m1 || !m2) return 0;
+  const d1 = Date.UTC(Number(m1[1]), Number(m1[2]) - 1, Number(m1[3]));
+  const d2 = Date.UTC(Number(m2[1]), Number(m2[2]) - 1, Number(m2[3]));
+  return Math.max(0, Math.floor((d1 - d2) / 86400000));
+}
+
 export function scanAllRuleAlertTriggers(params: {
   students: Student[];
   sessions: ClassSession[];
@@ -809,8 +871,27 @@ export function scanAllRuleAlertTriggers(params: {
   alerts: ParentAlert[];
   teacherProfiles: TeacherProfile[];
   scopedTeacherId?: string;
+  assistantConfig?: ResolvedCenterAssistantConfig;
 }): CenterRuleAlertCandidate[] {
-  const { students, sessions, records, alerts, teacherProfiles, scopedTeacherId } = params;
+  const {
+    students,
+    sessions,
+    records,
+    alerts,
+    teacherProfiles,
+    scopedTeacherId,
+    assistantConfig,
+  } = params;
+  const cfg = assistantConfig || resolveAssistantConfig(null);
+  const today = getLocalTodayIso();
+  const periodStart = subtractIsoDays(today, Math.max(1, cfg.absencePeriodDays) - 1);
+
+  const inLookback = (dateStr?: string): boolean => {
+    const clean = (dateStr || '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return false;
+    return clean >= periodStart && clean <= today;
+  };
+
   const profileMap = new Map<string, TeacherProfile>();
   teacherProfiles.forEach((p) => profileMap.set(p.id, p));
 
@@ -840,8 +921,12 @@ export function scanAllRuleAlertTriggers(params: {
   for (const student of targetStudents) {
     const resolvedTeacherId = scopedTeacherId || student.teacherId || '';
     const profile = resolvedTeacherId ? profileMap.get(resolvedTeacherId) : undefined;
+    const teacherName = profile?.name || 'المعلم';
     const rules = resolveTeacherAlertRules(profile?.alertRules);
-    const parentPhone = (student.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax);
+    const parentPhone =
+      cfg.recipientScope === 'manager_only'
+        ? ''
+        : (student.parentPhone || '').slice(0, FIELD_LIMITS.parentPhoneMax);
 
     const studentSessions = sortedSessions
       .map((s) => ({
@@ -852,8 +937,6 @@ export function scanAllRuleAlertTriggers(params: {
         Boolean(item.entry)
       );
 
-    const latestSessionItem = studentSessions[0];
-
     const pushCandidate = (
       ruleType: CenterAlertRuleType,
       priority: AlertPriority,
@@ -861,9 +944,38 @@ export function scanAllRuleAlertTriggers(params: {
       sourceDate: string,
       sourceLabel: string,
       title: string,
-      message: string
+      defaultMessage: string,
+      templateVars: {
+        count: number | string;
+        dates: string[] | string;
+        threshold: number | string;
+      }
     ) => {
+      if (!isRuleEnabledInAssistantConfig(ruleType, cfg)) return;
       const existingOpenAlert = findOpenRuleAlert(alerts, student.id, ruleType) || null;
+      const ruleTitles: Record<CenterAlertRuleType, string> = {
+        attendance: 'الغياب',
+        exam: 'نتيجة الامتحان',
+        recitation: 'التسميع',
+        homework: 'الواجب المنزلي',
+        activity: 'التفاعل والنشاط',
+        fees: 'تأخر المصاريف',
+      };
+      const resolvedMessage =
+        cfg.messageMode === 'template'
+          ? renderAssistantTemplate(cfg.messageTemplate, {
+              studentName: student.fullName,
+              count: templateVars.count,
+              ruleTitle: ruleTitles[ruleType],
+              groupName: student.groupName,
+              teacherName,
+              periodDays: cfg.absencePeriodDays,
+              dates: templateVars.dates,
+              threshold: templateVars.threshold,
+              gradeLevel: student.gradeLevel,
+            })
+          : defaultMessage;
+
       candidates.push({
         candidateKey: `${student.id}__${ruleType}`,
         ruleType,
@@ -878,237 +990,325 @@ export function scanAllRuleAlertTriggers(params: {
         sourceDate,
         sourceLabel,
         title: title.slice(0, FIELD_LIMITS.titleMax),
-        message: message.slice(0, FIELD_LIMITS.alertMessageMax),
+        message: resolvedMessage.slice(0, FIELD_LIMITS.alertMessageMax),
         existingOpenAlert,
       });
     };
 
-    // 1. Attendance rule (latest recorded session)
-    if (rules.attendanceRule !== 'off' && latestSessionItem) {
-      const { session, entry } = latestSessionItem;
-      const att = String(entry.attendance || '').trim();
-      const isAbsent = att === 'غاب' || att === 'غايب';
-      const isExcusedTriggered =
-        att === 'اعتذر' && rules.attendanceRule === 'absent_or_excused';
-      if (isAbsent || isExcusedTriggered) {
-        const reasonSnippet = entry.absenceReason?.trim()
-          ? ` (السبب: ${entry.absenceReason.trim()})`
-          : '';
-        const priority: AlertPriority = isAbsent && !entry.absenceReason?.trim() ? 'عاجل' : 'مهم';
-        const statusWord = isAbsent ? 'تغيب' : 'اعتذر عن حضور';
+    // 1. Attendance rule (lookback period absences OR consecutive absences)
+    if (cfg.enableAttendanceAlerts && rules.attendanceRule !== 'off' && studentSessions.length > 0) {
+      const absencesInPeriod = studentSessions.filter(({ session, entry }) => {
+        if (!inLookback(session.sessionDate)) return false;
+        const att = String(entry.attendance || '').trim();
+        const isAbs = att === 'غاب' || att === 'غايب';
+        const isExc = att === 'اعتذر' && rules.attendanceRule === 'absent_or_excused';
+        return isAbs || isExc;
+      });
+
+      let consecutiveCount = 0;
+      const consecutiveDates: string[] = [];
+      for (const { session, entry } of studentSessions) {
+        const att = String(entry.attendance || '').trim();
+        const isAbs = att === 'غاب' || att === 'غايب';
+        const isExc = att === 'اعتذر' && rules.attendanceRule === 'absent_or_excused';
+        if (isAbs || isExc) {
+          consecutiveCount += 1;
+          consecutiveDates.push(session.sessionDate);
+        } else {
+          break;
+        }
+      }
+
+      const periodTriggered = absencesInPeriod.length >= cfg.absenceThreshold;
+      const streakTriggered =
+        cfg.consecutiveAbsenceAlertEnabled &&
+        consecutiveCount >= cfg.consecutiveAbsenceThreshold;
+
+      if (periodTriggered || streakTriggered) {
+        const hitList = periodTriggered
+          ? absencesInPeriod
+          : studentSessions.slice(0, consecutiveCount);
+        const dates = hitList.map((h) => h.session.sessionDate).reverse();
+        const latestItem = hitList[0];
+        const latestReasons = Array.from(
+          new Set(hitList.map((h) => (h.entry.absenceReason || '').trim()).filter(Boolean))
+        );
+        const reasonSnippet =
+          latestReasons.length > 0 ? ` (${latestReasons.join(' · ')})` : '';
+        const effectiveCount = periodTriggered ? absencesInPeriod.length : consecutiveCount;
+        const urgentLimit = cfg.absenceThreshold + 2;
+        const priority: AlertPriority =
+          effectiveCount >= urgentLimit ||
+          (streakTriggered && consecutiveCount >= cfg.atRiskConsecutiveAbsences)
+            ? 'عاجل'
+            : 'مهم';
+
+        const reasonSummary = streakTriggered && !periodTriggered
+          ? `غياب متتالي ${consecutiveCount} حصص (الحد ${cfg.consecutiveAbsenceThreshold})${reasonSnippet}`
+          : `غياب ${absencesInPeriod.length} مرات خلال آخر ${cfg.absencePeriodDays} يوم (الحد ${cfg.absenceThreshold})${reasonSnippet}`;
+
         pushCandidate(
           'attendance',
           priority,
-          isAbsent ? `غياب عن ${session.title}${reasonSnippet}` : `اعتذار عن ${session.title}${reasonSnippet}`,
-          session.sessionDate,
-          session.title,
-          `تنبيه غياب: ${student.fullName} — ${session.title}`,
-          `تحية طيبة لولي أمر الطالب ${student.fullName} (${student.gradeLevel})، نحيطكم علماً بأن الطالب ${statusWord} حصة «${session.title}» بتاريخ ${session.sessionDate}${reasonSnippet}. نرجو المتابعة والتواصل مع إدارة السنتر.`
+          reasonSummary,
+          latestItem.session.sessionDate,
+          latestItem.session.title,
+          `تنبيه غياب (${effectiveCount} حصص): ${student.fullName} — ${student.groupName}`,
+          `تحية طيبة لولي أمر الطالب ${student.fullName} (${student.gradeLevel})، نحيطكم علماً بتسجيل ${reasonSummary} في مجموعة ${student.groupName}. نرجو المتابعة والتواصل مع إدارة السنتر.`,
+          {
+            count: effectiveCount,
+            dates,
+            threshold: streakTriggered && !periodTriggered ? cfg.consecutiveAbsenceThreshold : cfg.absenceThreshold,
+          }
         );
       }
     }
 
-    // 2. Exam rule (most recent exam from student_records or class_sessions)
-    if (rules.examRule !== 'off') {
-      const latestRecExam = sortedExamRecords.find((r) => r.studentId === student.id);
-      const latestSessExam = studentSessions.find(
-        (item) => typeof item.entry.examScore === 'number'
-      );
-
-      let examCandidate: {
-        title: string;
-        score: number;
-        maxScore: number;
-        percent: number;
-        date: string;
-      } | null = null;
-
-      if (latestRecExam && latestSessExam) {
-        const recDate = latestRecExam.dateLabel || '';
-        const sessDate = latestSessExam.session.sessionDate || '';
-        if (sessDate > recDate) {
-          const maxScore = latestSessExam.entry.examMaxScore || latestSessExam.session.examMaxScore || 100;
-          const score = latestSessExam.entry.examScore ?? 0;
-          const percent = latestSessExam.entry.examPercentage ?? calcExamPercentage(score, maxScore) ?? 0;
-          examCandidate = {
-            title: latestSessExam.session.title,
+    // 2. Exam rule (full_score vs student_average comparison)
+    if (cfg.enableExamAlerts && rules.examRule !== 'off') {
+      const recExams = sortedExamRecords
+        .filter((r) => r.studentId === student.id)
+        .map((r) => {
+          const score = Number(r.score);
+          const maxScore = Number(r.maxScore);
+          return {
+            title: r.title,
             score,
             maxScore,
-            percent,
-            date: sessDate,
+            percent: calcExamPercentage(score, maxScore) ?? 0,
+            date: r.dateLabel || '',
           };
-        } else {
-          const score = Number(latestRecExam.score);
-          const maxScore = Number(latestRecExam.maxScore);
-          const percent = calcExamPercentage(score, maxScore) ?? 0;
-          examCandidate = {
-            title: latestRecExam.title,
+        });
+
+      const sessExams = studentSessions
+        .filter((item) => typeof item.entry.examScore === 'number')
+        .map((item) => {
+          const maxScore = item.entry.examMaxScore || item.session.examMaxScore || 100;
+          const score = item.entry.examScore ?? 0;
+          return {
+            title: item.session.title,
             score,
             maxScore,
-            percent,
-            date: recDate,
+            percent: item.entry.examPercentage ?? calcExamPercentage(score, maxScore) ?? 0,
+            date: item.session.sessionDate || '',
           };
-        }
-      } else if (latestRecExam) {
-        const score = Number(latestRecExam.score);
-        const maxScore = Number(latestRecExam.maxScore);
-        const percent = calcExamPercentage(score, maxScore) ?? 0;
-        examCandidate = {
-          title: latestRecExam.title,
-          score,
-          maxScore,
-          percent,
-          date: latestRecExam.dateLabel,
-        };
-      } else if (latestSessExam) {
-        const maxScore = latestSessExam.entry.examMaxScore || latestSessExam.session.examMaxScore || 100;
-        const score = latestSessExam.entry.examScore ?? 0;
-        const percent = latestSessExam.entry.examPercentage ?? calcExamPercentage(score, maxScore) ?? 0;
-        examCandidate = {
-          title: latestSessExam.session.title,
-          score,
-          maxScore,
-          percent,
-          date: latestSessExam.session.sessionDate,
-        };
-      }
+        });
 
-      if (examCandidate) {
-        const isBelow = examCandidate.percent < rules.examThresholdPercent;
+      const allExams = [...recExams, ...sessExams].sort((a, b) => b.date.localeCompare(a.date));
+      const latestExam = allExams[0] || null;
+
+      if (latestExam) {
+        const priorExams = allExams.slice(1);
+        const priorAvg =
+          priorExams.length > 0
+            ? Math.round(priorExams.reduce((sum, x) => sum + x.percent, 0) / priorExams.length)
+            : null;
+        const effectiveExamThreshold =
+          cfg.examCompareMode === 'student_average' && priorAvg !== null
+            ? Math.round(priorAvg * (cfg.examThresholdPercent / 100))
+            : cfg.examThresholdPercent;
+
+        const isBelow = latestExam.percent < effectiveExamThreshold;
         if (isBelow || rules.examRule === 'all_scored') {
           const priority: AlertPriority = isBelow ? 'مهم' : 'عادي';
+          const compareLabel =
+            cfg.examCompareMode === 'student_average' && priorAvg !== null
+              ? `متوسطه السابق ${priorAvg}% (حد ${cfg.examThresholdPercent}% من المتوسط = ${effectiveExamThreshold}%)`
+              : `${effectiveExamThreshold}% من الدرجة الكاملة`;
           const reasonSummary = isBelow
-            ? `درجة أقل من ${rules.examThresholdPercent}% (${examCandidate.percent}%)`
-            : `رصد نتيجة امتحان (${examCandidate.percent}%)`;
+            ? `درجة أقل من ${compareLabel} (حصل على ${latestExam.percent}%)`
+            : `رصد نتيجة امتحان (${latestExam.percent}%)`;
           const title = isBelow
-            ? `تنبيه امتحان (${examCandidate.percent}%): ${student.fullName}`
-            : `تقرير نتيجة امتحان (${examCandidate.percent}%): ${student.fullName}`;
+            ? `تنبيه امتحان (${latestExam.percent}%): ${student.fullName}`
+            : `تقرير نتيجة امتحان (${latestExam.percent}%): ${student.fullName}`;
           const message = isBelow
-            ? `تحية طيبة لولي أمر الطالب ${student.fullName}، حصل الطالب على ${examCandidate.score} من ${examCandidate.maxScore} (${examCandidate.percent}%) في «${examCandidate.title}» بتاريخ ${examCandidate.date}، وهي أقل من الحد المحدد (${rules.examThresholdPercent}%). نوصي بمتابعة المراجعة مع المعلم.`
-            : `تحية طيبة لولي أمر الطالب ${student.fullName}، نحيطكم بنتيجة الطالب في «${examCandidate.title}» بتاريخ ${examCandidate.date}: ${examCandidate.score} من ${examCandidate.maxScore} (${examCandidate.percent}%).`;
+            ? `تحية طيبة لولي أمر الطالب ${student.fullName}، حصل الطالب على ${latestExam.score} من ${latestExam.maxScore} (${latestExam.percent}%) في «${latestExam.title}» بتاريخ ${latestExam.date}، وهي أقل من الحد المطلوب (${compareLabel}). نوصي بمتابعة المراجعة مع المعلم.`
+            : `تحية طيبة لولي أمر الطالب ${student.fullName}، نحيطكم بنتيجة الطالب في «${latestExam.title}» بتاريخ ${latestExam.date}: ${latestExam.score} من ${latestExam.maxScore} (${latestExam.percent}%).`;
+
           pushCandidate(
             'exam',
             priority,
             reasonSummary,
-            examCandidate.date,
-            examCandidate.title,
+            latestExam.date,
+            latestExam.title,
             title,
-            message
+            message,
+            {
+              count: `${latestExam.percent}%`,
+              dates: latestExam.date,
+              threshold: `${effectiveExamThreshold}%`,
+            }
           );
         }
       }
     }
 
-    // 3. Recitation rule (latest present session with recitationStatus)
-    if (rules.recitationRule !== 'off') {
-      const latestRecItem = studentSessions.find((item) => {
+    // 3. Recitation rule (enabled + trigger count within lookback window)
+    if (cfg.enableRecitationAlerts && rules.recitationRule !== 'off') {
+      const recHits = studentSessions.filter((item) => {
+        if (!inLookback(item.session.sessionDate)) return false;
         const att = String(item.entry.attendance || '').trim();
-        return (att === 'حضر' || att === 'حاضر') && Boolean(item.entry.recitationStatus);
-      });
-      if (latestRecItem) {
-        const recStatus = latestRecItem.entry.recitationStatus;
-        const triggered =
+        if (att !== 'حضر' && att !== 'حاضر') return false;
+        const recStatus = item.entry.recitationStatus;
+        if (!recStatus) return false;
+        return (
           recStatus === 'لم يُسمّع' ||
-          (recStatus === 'تسميع متوسط' && rules.recitationRule === 'medium_or_below');
-        if (triggered) {
-          pushCandidate(
-            'recitation',
-            recStatus === 'لم يُسمّع' ? 'مهم' : 'عادي',
-            `التسميع: ${recStatus} (${latestRecItem.session.title})`,
-            latestRecItem.session.sessionDate,
-            latestRecItem.session.title,
-            `تنبيه تسميع (${recStatus}): ${student.fullName}`,
-            `تحية طيبة لولي أمر الطالب ${student.fullName}، نحيطكم علماً بأن حالة التسميع في حصة «${latestRecItem.session.title}» بتاريخ ${latestRecItem.session.sessionDate} كانت: «${recStatus}». نرجو المتابعة لضمان التحضير قبل الحصة القادمة.`
-          );
-        }
+          (recStatus === 'تسميع متوسط' && rules.recitationRule === 'medium_or_below')
+        );
+      });
+
+      if (recHits.length >= cfg.recitationTriggerCount) {
+        const latestRecItem = recHits[0];
+        const recStatus = latestRecItem.entry.recitationStatus || 'لم يُسمّع';
+        const dates = recHits.map((h) => h.session.sessionDate).reverse();
+        pushCandidate(
+          'recitation',
+          recStatus === 'لم يُسمّع' ? 'مهم' : 'عادي',
+          `التسميع: ${recHits.length} مرة (${recStatus}) — ${latestRecItem.session.title}`,
+          latestRecItem.session.sessionDate,
+          latestRecItem.session.title,
+          `تنبيه تسميع (${recHits.length} حصص · ${recStatus}): ${student.fullName}`,
+          `تحية طيبة لولي أمر الطالب ${student.fullName}، تم تسجيل عدم إتقان التسميع (${recStatus}) ${recHits.length} مرة خلال آخر ${cfg.absencePeriodDays} يوم (آخرها حصة «${latestRecItem.session.title}» بتاريخ ${latestRecItem.session.sessionDate}). نرجو المتابعة لضمان التحضير قبل الحصة القادمة.`,
+          {
+            count: recHits.length,
+            dates,
+            threshold: cfg.recitationTriggerCount,
+          }
+        );
       }
     }
 
-    // 4. Homework rule (latest present session)
-    if (rules.homeworkRule !== 'off') {
-      const latestHwItem = studentSessions.find((item) => {
+    // 4. Homework rule (enabled + trigger count within lookback window)
+    if (cfg.enableHomeworkAlerts && rules.homeworkRule !== 'off') {
+      const hwHits = studentSessions.filter((item) => {
+        if (!inLookback(item.session.sessionDate)) return false;
         const att = String(item.entry.attendance || '').trim();
-        return att === 'حضر' || att === 'حاضر';
-      });
-      if (latestHwItem) {
-        const hw = latestHwItem.entry.homeworkStatus;
-        const triggered =
+        if (att !== 'حضر' && att !== 'حاضر') return false;
+        const hw = item.entry.homeworkStatus;
+        return (
           hw === 'لم يعمل الواجب' ||
-          (hw === 'غير مكتمل' && rules.homeworkRule === 'incomplete_or_below');
-        if (triggered) {
-          pushCandidate(
-            'homework',
-            hw === 'لم يعمل الواجب' ? 'مهم' : 'عادي',
-            `الواجب: ${hw} (${latestHwItem.session.title})`,
-            latestHwItem.session.sessionDate,
-            latestHwItem.session.title,
-            `تنبيه واجب (${hw}): ${student.fullName}`,
-            `تحية طيبة لولي أمر الطالب ${student.fullName}، نحيطكم علماً بأن حالة الواجب المنزلي في حصة «${latestHwItem.session.title}» بتاريخ ${latestHwItem.session.sessionDate} كانت: «${hw}». نرجو متابعة إنجاز الواجب المنزلي بانتظام.`
-          );
-        }
-      }
-    }
-
-    // 5. Activity rule (latest present session with activityStatus)
-    if (rules.activityRule !== 'off') {
-      const latestActItem = studentSessions.find((item) => {
-        const att = String(item.entry.attendance || '').trim();
-        return (att === 'حضر' || att === 'حاضر') && Boolean(item.entry.activityStatus);
+          (hw === 'غير مكتمل' && rules.homeworkRule === 'incomplete_or_below')
+        );
       });
-      if (latestActItem) {
-        const act = latestActItem.entry.activityStatus;
-        const triggered =
-          act === 'لم يشارك' ||
-          (act === 'مشاركة محدودة' && rules.activityRule === 'limited_or_below');
-        if (triggered) {
-          pushCandidate(
-            'activity',
-            'عادي',
-            `النشاط: ${act} (${latestActItem.session.title})`,
-            latestActItem.session.sessionDate,
-            latestActItem.session.title,
-            `تنبيه نشاط (${act}): ${student.fullName}`,
-            `تحية طيبة لولي أمر الطالب ${student.fullName}، نحيطكم علماً بأن مستوى التفاعل والنشاط في حصة «${latestActItem.session.title}» بتاريخ ${latestActItem.session.sessionDate} كان: «${act}». نشجع الطالب على المشاركة المستمرة داخل الحصة.`
-          );
-        }
+
+      if (hwHits.length >= cfg.homeworkTriggerCount) {
+        const latestHwItem = hwHits[0];
+        const hw = latestHwItem.entry.homeworkStatus;
+        const dates = hwHits.map((h) => h.session.sessionDate).reverse();
+        pushCandidate(
+          'homework',
+          hw === 'لم يعمل الواجب' ? 'مهم' : 'عادي',
+          `الواجب: ${hwHits.length} مرة (${hw}) — ${latestHwItem.session.title}`,
+          latestHwItem.session.sessionDate,
+          latestHwItem.session.title,
+          `تنبيه واجب (${hwHits.length} حصص · ${hw}): ${student.fullName}`,
+          `تحية طيبة لولي أمر الطالب ${student.fullName}، تكرر تقصير الواجب المنزلي («${hw}») ${hwHits.length} مرة خلال آخر ${cfg.absencePeriodDays} يوم (آخرها حصة «${latestHwItem.session.title}» بتاريخ ${latestHwItem.session.sessionDate}). نرجو متابعة إنجاز الواجب بانتظام.`,
+          {
+            count: hwHits.length,
+            dates,
+            threshold: cfg.homeworkTriggerCount,
+          }
+        );
       }
     }
 
-    // 6. Fees rule (student tuitionStatus first, fallback to latest session feeStatus)
-    if (rules.feesRule !== 'off') {
+    // 5. Activity rule (enabled + trigger count within lookback window)
+    if (cfg.enableActivityAlerts && rules.activityRule !== 'off') {
+      const actHits = studentSessions.filter((item) => {
+        if (!inLookback(item.session.sessionDate)) return false;
+        const att = String(item.entry.attendance || '').trim();
+        if (att !== 'حضر' && att !== 'حاضر') return false;
+        const act = item.entry.activityStatus;
+        if (!act) return false;
+        return (
+          act === 'لم يشارك' ||
+          (act === 'مشاركة محدودة' && rules.activityRule === 'limited_or_below')
+        );
+      });
+
+      if (actHits.length >= cfg.activityTriggerCount) {
+        const latestActItem = actHits[0];
+        const act = latestActItem.entry.activityStatus || 'لم يشارك';
+        const dates = actHits.map((h) => h.session.sessionDate).reverse();
+        pushCandidate(
+          'activity',
+          'عادي',
+          `النشاط: ${actHits.length} مرة (${act}) — ${latestActItem.session.title}`,
+          latestActItem.session.sessionDate,
+          latestActItem.session.title,
+          `تنبيه نشاط (${actHits.length} حصص · ${act}): ${student.fullName}`,
+          `تحية طيبة لولي أمر الطالب ${student.fullName}، لوحظ ضعف التفاعل والنشاط («${act}») ${actHits.length} مرة خلال آخر ${cfg.absencePeriodDays} يوم (آخرها حصة «${latestActItem.session.title}» بتاريخ ${latestActItem.session.sessionDate}). نشجع الطالب على المشاركة المستمرة داخل الحصة.`,
+          {
+            count: actHits.length,
+            dates,
+            threshold: cfg.activityTriggerCount,
+          }
+        );
+      }
+    }
+
+    // 6. Fees rule (delay days threshold + whether partial counts as delayed)
+    if (cfg.enableFeesAlerts && rules.feesRule !== 'off') {
       const isStudentUnpaid = student.tuitionStatus === 'غير مدفوع';
-      const isStudentPartial =
-        student.tuitionStatus === 'جزئي' && rules.feesRule === 'unpaid_or_partial';
+      const isStudentPartial = student.tuitionStatus === 'جزئي' && cfg.feesTreatPartialAsDelay;
       const remaining = Math.max(
         0,
         (Number(student.tuitionAmountDue) || 0) - (Number(student.tuitionAmountPaid) || 0)
       );
 
-      if (isStudentUnpaid || isStudentPartial) {
+      const latestPaymentRec = records
+        .filter((r) => r.studentId === student.id && r.recordType === 'tuition_payment')
+        .sort((a, b) => (b.dateLabel || '').localeCompare(a.dateLabel || ''))[0];
+
+      const unpaidSessions = studentSessions.filter((item) => {
+        const f = item.entry.feeStatus;
+        return f === 'لم يدفع' || (f === 'دفع جزئي' && cfg.feesTreatPartialAsDelay);
+      });
+      const oldestUnpaidSession = unpaidSessions[unpaidSessions.length - 1];
+
+      const refDate =
+        latestPaymentRec?.dateLabel ||
+        oldestUnpaidSession?.session.sessionDate ||
+        student.dayOneRecordedDate ||
+        tsToIsoDate(student.createdAt) ||
+        today;
+
+      const delayDays = diffIsoDays(today, refDate);
+
+      if ((isStudentUnpaid || isStudentPartial) && delayDays >= cfg.feesDelayDays) {
         const feeDesc = isStudentUnpaid ? 'غير مدفوع' : 'دفع جزئي';
         pushCandidate(
           'fees',
           isStudentUnpaid ? 'مهم' : 'عادي',
-          `المصاريف: ${feeDesc} (متبقي ${remaining} ج.م)`,
-          todayIsoDate(),
+          `المصاريف: ${feeDesc} (متبقي ${remaining} ج.م · تأخير ${delayDays} يوم)`,
+          refDate,
           student.groupName,
           `تنبيه مصاريف (${feeDesc}): ${student.fullName}`,
-          `تحية طيبة لولي أمر الطالب ${student.fullName}، نذكّركم بحالة سداد المصاريف (${feeDesc}) — المبلغ المتبقي ${remaining} ج.م من إجمالي ${student.tuitionAmountDue} ج.م. نرجو تسوية المتبقي مع إدارة السنتر.`
+          `تحية طيبة لولي أمر الطالب ${student.fullName}، نذكّركم بحالة سداد المصاريف (${feeDesc}) المتأخرة منذ ${delayDays} يوم — المبلغ المتبقي ${remaining} ج.م من إجمالي ${student.tuitionAmountDue} ج.م. نرجو تسوية المتبقي مع إدارة السنتر.`,
+          {
+            count: `${remaining} ج.م`,
+            dates: refDate,
+            threshold: `${cfg.feesDelayDays} يوم`,
+          }
         );
-      } else if (student.tuitionStatus !== 'مدفوع' && latestSessionItem) {
-        const feeStatus = latestSessionItem.entry.feeStatus;
-        const triggered =
-          feeStatus === 'لم يدفع' ||
-          (feeStatus === 'دفع جزئي' && rules.feesRule === 'unpaid_or_partial');
-        if (triggered) {
+      } else if (student.tuitionStatus !== 'مدفوع' && unpaidSessions.length > 0) {
+        const targetSess = unpaidSessions[0];
+        const sessDelayDays = diffIsoDays(today, targetSess.session.sessionDate);
+        if (sessDelayDays >= cfg.feesDelayDays) {
+          const feeStatus = targetSess.entry.feeStatus || 'لم يدفع';
           pushCandidate(
             'fees',
             feeStatus === 'لم يدفع' ? 'مهم' : 'عادي',
-            `مصاريف الحصة: ${feeStatus}`,
-            latestSessionItem.session.sessionDate,
-            latestSessionItem.session.title,
+            `مصاريف الحصة: ${feeStatus} (تأخير ${sessDelayDays} يوم)`,
+            targetSess.session.sessionDate,
+            targetSess.session.title,
             `تنبيه مصاريف (${feeStatus}): ${student.fullName}`,
-            `تحية طيبة لولي أمر الطالب ${student.fullName}، نحيطكم علماً بأن مصاريف حصة «${latestSessionItem.session.title}» بتاريخ ${latestSessionItem.session.sessionDate} مسجلة بحالة: «${feeStatus}». نرجو المتابعة مع إدارة السنتر.`
+            `تحية طيبة لولي أمر الطالب ${student.fullName}، نحيطكم علماً بأن مصاريف حصة «${targetSess.session.title}» بتاريخ ${targetSess.session.sessionDate} مسجلة بحالة: «${feeStatus}» (تأخير ${sessDelayDays} يوم). نرجو المتابعة مع إدارة السنتر.`,
+            {
+              count: `${sessDelayDays} يوم`,
+              dates: targetSess.session.sessionDate,
+              threshold: `${cfg.feesDelayDays} يوم`,
+            }
           );
         }
       }

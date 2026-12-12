@@ -31,15 +31,20 @@ import {
   type EnrollmentCard,
   type ParentAlert,
   type PortalRegistration,
+  type ResolvedCenterAssistantConfig,
   type Student,
   type StudentRecord,
   type StudentTeacherLink,
   type TeacherProfile,
 } from '../../types';
+import {
+  isRuleEnabledInAssistantConfig,
+  renderAssistantTemplate,
+  resolveAssistantConfig,
+} from '../../utils/assistantConfig';
 import type { AuditActorContext } from '../../utils/auditLog';
 import {
   computeCenterPulse30DayComparison,
-  DEFAULT_ATTENDANCE_ALERT_THRESHOLD,
   detectRuleCategoriesFromAlert,
   evaluateAllCenterAssistantRuleAlerts,
   NUMERIC_ONLY_MESSAGE_PREFIX,
@@ -63,6 +68,7 @@ interface CenterAssistantScreenProps {
   analysisReports: AnalysisReportRecord[];
   scopedTeacher: ScopedTeacherContext | null;
   isCenterAdmin: boolean;
+  assistantConfig?: ResolvedCenterAssistantConfig;
   auditActor: AuditActorContext;
   ownerId: string;
 }
@@ -138,9 +144,11 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
   analysisReports,
   scopedTeacher,
   isCenterAdmin,
+  assistantConfig,
   auditActor,
   ownerId,
 }) => {
+  const cfg = useMemo(() => assistantConfig || resolveAssistantConfig(null), [assistantConfig]);
   const canSeePulse = isCenterAdmin && !scopedTeacher;
   const [activeTab, setActiveTab] = useState<'alerts' | 'pulse'>('alerts');
 
@@ -181,7 +189,7 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
     [teacherProfiles]
   );
 
-  // Evaluate ALL 6 rules from teacher_profiles.alertRules
+  // Evaluate ALL 6 rules from center_settings/assistant_config + teacher_profiles.alertRules
   const ruleEvaluation = useMemo(
     () =>
       evaluateAllCenterAssistantRuleAlerts({
@@ -192,8 +200,9 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
         parentAlerts,
         teacherProfiles,
         scopedTeacherId: scopedTeacher?.id || null,
+        assistantConfig: cfg,
       }),
-    [students, classSessions, records, groups, parentAlerts, teacherProfiles, scopedTeacher]
+    [students, classSessions, records, groups, parentAlerts, teacherProfiles, scopedTeacher, cfg]
   );
 
   const summaryByStudentId = useMemo(
@@ -206,11 +215,13 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
       ? teacherProfiles.find((tp) => tp.id === scopedTeacher.id)
       : teacherProfiles[0];
     const rules = resolveTeacherAlertRules(targetProfile?.alertRules);
-    const absenceLimit = scopedTeacher
-      ? resolveAttendanceThresholdFromProfile(scopedTeacher.id, teacherProfiles)
-      : DEFAULT_ATTENDANCE_ALERT_THRESHOLD;
+    const absenceLimit = resolveAttendanceThresholdFromProfile(
+      scopedTeacher?.id,
+      teacherProfiles,
+      cfg
+    );
     return { rules, absenceLimit };
-  }, [scopedTeacher, teacherProfiles]);
+  }, [scopedTeacher, teacherProfiles, cfg]);
 
   const scanSignature = useMemo(() => {
     const scopeKey = scopedTeacher?.id || 'admin';
@@ -218,8 +229,29 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
       .map((c) => `${c.candidateKey}:${c.sourceDate}:${c.priority}`)
       .sort()
       .join('|');
-    return `${scopeKey}::${ruleEvaluation.periodStart}..${ruleEvaluation.periodEnd}::${candSig}`;
-  }, [scopedTeacher, ruleEvaluation]);
+    const cfgSig = [
+      cfg.enableAttendanceAlerts ? 1 : 0,
+      cfg.enableExamAlerts ? 1 : 0,
+      cfg.enableRecitationAlerts ? 1 : 0,
+      cfg.enableHomeworkAlerts ? 1 : 0,
+      cfg.enableActivityAlerts ? 1 : 0,
+      cfg.enableFeesAlerts ? 1 : 0,
+      cfg.absenceThreshold,
+      cfg.absencePeriodDays,
+      cfg.consecutiveAbsenceAlertEnabled ? 1 : 0,
+      cfg.consecutiveAbsenceThreshold,
+      cfg.examThresholdPercent,
+      cfg.examCompareMode,
+      cfg.recitationTriggerCount,
+      cfg.homeworkTriggerCount,
+      cfg.activityTriggerCount,
+      cfg.feesDelayDays,
+      cfg.feesTreatPartialAsDelay ? 1 : 0,
+      cfg.messageMode,
+      cfg.recipientScope,
+    ].join(',');
+    return `${scopeKey}::${cfgSig}::${ruleEvaluation.periodStart}..${ruleEvaluation.periodEnd}::${candSig}`;
+  }, [scopedTeacher, ruleEvaluation, cfg]);
 
   latestSignatureRef.current = scanSignature;
 
@@ -238,6 +270,7 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
         existingParentAlerts: parentAlerts,
         ownerId,
         auditActor,
+        assistantConfig: cfg,
       });
 
       if (res.aiFailedCount > 0) {
@@ -272,7 +305,7 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
         pendingRescanRef.current = false;
       }
     }
-  }, [ruleEvaluation, parentAlerts, ownerId, auditActor]);
+  }, [ruleEvaluation, parentAlerts, ownerId, auditActor, cfg]);
 
   useEffect(() => {
     if (activeTab !== 'alerts') return;
@@ -393,12 +426,31 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
       '';
     const gName =
       summary?.groupName || studentMap.get(alert.studentId || '')?.groupName || '';
-    const count = summary?.absenceCount || 3;
+    const count = summary?.absenceCount || cfg.absenceThreshold;
     const dates = summary?.dates.length ? summary.dates : [ruleEvaluation.periodEnd];
 
     setRetryingAiId(alert.id);
     setAiWarning(null);
     try {
+      if (cfg.messageMode === 'template') {
+        const rendered = renderAssistantTemplate(cfg.messageTemplate, {
+          studentName: alert.studentName,
+          count,
+          ruleTitle: 'الغياب',
+          groupName: gName,
+          teacherName: tName,
+          periodDays: cfg.absencePeriodDays,
+          dates,
+          threshold: cfg.absenceThreshold,
+          gradeLevel: studentMap.get(alert.studentId || '')?.gradeLevel || '',
+        });
+        await updateDoc(doc(db, 'parent_alerts', alert.id), {
+          message: rendered.slice(0, 1200),
+          updatedAt: serverTimestamp(),
+        });
+        return;
+      }
+
       const res = await requestCenterAssistantAbsenceMessage({
         studentName: alert.studentName,
         groupName: gName,
@@ -549,41 +601,61 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
           <div className="bg-white border border-[#E5E0D5] rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1.5">
               <p className="text-xs font-bold text-[#0F1E2E]">
-                فحص القواعد الست من <span className="font-mono">teacher_profiles.alertRules</span> (نافذة الغياب: {ruleEvaluation.periodStart} إلى {ruleEvaluation.periodEnd})
+                فحص القواعد المفعّلة من إعدادات مساعد السنتر (نافذة الغياب: {ruleEvaluation.periodStart} إلى {ruleEvaluation.periodEnd})
               </p>
-              {scopedTeacher ? (
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#4A5568]">
-                  <span>
-                    الغياب: {activeProfileRulesSummary.rules.attendanceRule === 'off' ? 'متوقف' : `مفعّل (${activeProfileRulesSummary.absenceLimit}+ / 14 يوم أو آخر حصة)`}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    الامتحان: {activeProfileRulesSummary.rules.examRule === 'off' ? 'متوقف' : `أقل من ${activeProfileRulesSummary.rules.examThresholdPercent}%`}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    التسميع: {activeProfileRulesSummary.rules.recitationRule === 'off' ? 'متوقف' : 'مفعّل'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    الواجب: {activeProfileRulesSummary.rules.homeworkRule === 'off' ? 'متوقف' : 'مفعّل'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    النشاط: {activeProfileRulesSummary.rules.activityRule === 'off' ? 'متوقف' : 'مفعّل'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    المصاريف: {activeProfileRulesSummary.rules.feesRule === 'off' ? 'متوقف' : 'مفعّل'}
-                  </span>
-                </div>
-              ) : (
-                <p className="text-[11px] text-[#4A5568]">
-                  تُفحص قواعد كل معلم المسجلة في <span className="font-mono">teacher_profiles.alertRules</span> (الغياب بحد المعلم أو 3، الامتحان، التسميع، الواجب، النشاط، والمصاريف).
-                </p>
-              )}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#4A5568]">
+                <span>
+                  الغياب:{' '}
+                  {!cfg.enableAttendanceAlerts ||
+                  activeProfileRulesSummary.rules.attendanceRule === 'off'
+                    ? 'متوقف'
+                    : `${cfg.absenceThreshold}+ / ${cfg.absencePeriodDays} يوم${
+                        cfg.consecutiveAbsenceAlertEnabled
+                          ? ` (أو ${cfg.consecutiveAbsenceThreshold} متتالي)`
+                          : ''
+                      }`}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  الامتحان:{' '}
+                  {!cfg.enableExamAlerts || activeProfileRulesSummary.rules.examRule === 'off'
+                    ? 'متوقف'
+                    : `أقل من ${cfg.examThresholdPercent}% (${
+                        cfg.examCompareMode === 'student_average' ? 'من متوسط الطالب' : 'من الكاملة'
+                      })`}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  التسميع:{' '}
+                  {isRuleEnabledInAssistantConfig('recitation', cfg)
+                    ? `مفعّل (${cfg.recitationTriggerCount}+)`
+                    : 'متوقف'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  الواجب:{' '}
+                  {isRuleEnabledInAssistantConfig('homework', cfg)
+                    ? `مفعّل (${cfg.homeworkTriggerCount}+)`
+                    : 'متوقف'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  النشاط:{' '}
+                  {isRuleEnabledInAssistantConfig('activity', cfg)
+                    ? `مفعّل (${cfg.activityTriggerCount}+)`
+                    : 'متوقف'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  المصاريف:{' '}
+                  {isRuleEnabledInAssistantConfig('fees', cfg)
+                    ? `تأخير ${cfg.feesDelayDays}+ يوم${cfg.feesTreatPartialAsDelay ? ' + جزئي' : ''}`
+                    : 'متوقف'}
+                </span>
+              </div>
               <p className="text-[11px] text-[#64748B]">
-                بدون تكرار أي تنبيه مفتوح لنفس الطالب ونفس النوع، والنسخ لولي الأمر يدوي فقط.
+                أسلوب الرسالة: {cfg.messageMode === 'template' ? 'قالب ثابت (بدون AI)' : 'الذكاء الاصطناعي'} · المستلم:{' '}
+                {cfg.recipientScope === 'manager_only' ? 'المدير فقط (متابعة داخلية)' : 'المدير وولي الأمر'} · بدون تكرار تنبيه مفتوح لنفس الطالب والنوع.
               </p>
             </div>
 
@@ -716,10 +788,14 @@ export const CenterAssistantScreen: React.FC<CenterAssistantScreenProps> = ({
                         <tr key={al.id} className="align-top hover:bg-[#FAF8F5]/50">
                           <td className="py-3.5 px-4">
                             <p className="font-bold text-[#0F1E2E]">{al.studentName}</p>
-                            {al.parentPhone && (
-                              <p className="text-[11px] text-[#64748B] font-mono tabular-nums mt-0.5">
-                                {al.parentPhone}
-                              </p>
+                            {cfg.recipientScope === 'manager_only' ? (
+                              <p className="text-[11px] text-[#64748B] mt-0.5">متابعة داخلية للمدير</p>
+                            ) : (
+                              al.parentPhone && (
+                                <p className="text-[11px] text-[#64748B] font-mono tabular-nums mt-0.5">
+                                  {al.parentPhone}
+                                </p>
+                              )
                             )}
                           </td>
                           <td className="py-3.5 px-4 max-w-[230px]">

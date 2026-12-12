@@ -1,18 +1,24 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import {
+  ArrowLeft,
   Award,
   BarChart3,
   BellRing,
   Calendar,
+  Check,
   CheckCircle2,
   ClipboardCheck,
+  Copy,
   Edit3,
   ExternalLink,
   FilePlus2,
   FileSpreadsheet,
   FolderOpen,
+  Layers,
+  Link2,
   MessageCircle,
+  Plus,
   RefreshCw,
   Search,
   Sliders,
@@ -30,6 +36,7 @@ import {
   ACADEMIC_STATUSES,
   calcExamPercentage,
   CALENDAR_MONTH_NAME_TO_NUMBER,
+  computeGroupTotalFee,
   computeStudentMetrics,
   computeStudentMonthlyMetrics,
   createDocId,
@@ -64,6 +71,7 @@ import {
   type StudentTeacherLink,
   type TeacherPageTab,
   type TeacherProfile,
+  type TeacherTemplatesSet,
   type TuitionStatus,
 } from '../../types';
 import { attachAuditToBatch, recordAuditLog, type AuditActorContext } from '../../utils/auditLog';
@@ -74,6 +82,8 @@ import {
   type DeterministicStudentEvaluation,
 } from '../../utils/studentAnalysisEngine';
 import { syncStudentsProgressToCards } from '../../utils/studentCardSync';
+import { resolveAssistantConfig } from '../../utils/assistantConfig';
+import type { ResolvedCenterAssistantConfig } from '../../types';
 import {
   resolveTeacherForRegistration,
   syncRegistrationsToTeacherSheets,
@@ -86,7 +96,6 @@ import {
 } from '../../utils/firestoreScorecardAdapter';
 import {
   buildCenterWhatsAppLink,
-  buildDayOneWelcomeWhatsAppText,
   buildScorecardShareUrl,
 } from '../../types/center';
 import {
@@ -97,12 +106,29 @@ import {
 } from '../../utils/methodologyConfig';
 import { buildPortalUrl } from '../../utils/portalUrls';
 import {
+  buildParentPortalUrl,
+  ensureStudentParentPortalToken,
+  regenerateStudentParentPortalToken,
+} from '../../utils/parentPortalToken';
+import {
+  DEFAULT_TEACHER_TEMPLATES,
+  renderCenterTemplate,
+} from '../../utils/templatesConfig';
+import {
   compileMonthlyReportsForStudents,
   loadAutoMonthlyReportsEnabled,
   queueMonthlyReportsToFirestore,
   saveAutoMonthlyReportsEnabled,
 } from '../../utils/monthlyReportAutomation';
 import { MethodologySettingsPanel } from './MethodologySettingsPanel';
+import { GroupLeaderboardPanel } from './GroupLeaderboardPanel';
+import { MonthlyParentReportWorkbench } from './MonthlyParentReportWorkbench';
+import { InlineGroupSetupPanel } from './InlineGroupSetupPanel';
+import {
+  findMonthlyReportStateRecord,
+  isMonthlyReportStateRecord,
+  parseMonthlyReportTeacherState,
+} from '../../utils/monthlyParentReport';
 
 interface StudentManagerProps {
   students: Student[];
@@ -130,34 +156,15 @@ interface StudentManagerProps {
   allowAddStudent?: boolean;
   auditActor?: AuditActorContext;
   ownerId: string;
+  assistantConfig?: ResolvedCenterAssistantConfig;
+  activeTemplates?: TeacherTemplatesSet;
 }
-
-const FOCUS_SUGGESTIONS_BY_SUBJECT: Record<string, string[]> = {
-  الرياضيات: [
-    'تأسيس العمليات الجبرية والإشارات',
-    'حل المعادلات والمسائل اللفظية',
-    'قوانين الهندسة وخطوات البرهان',
-    'النسب المثلثية وتطبيقات الميل',
-  ],
-  العلوم: [
-    'ربط المفاهيم العلمية بالتطبيقات العملية',
-    'حل مسائل السرعة والكثافة والمعادلات',
-    'التوزيع الإلكتروني وخواص العناصر',
-  ],
-  'اللغة الإنجليزية': [
-    'تأسيس الأزمنة والقواعد الأساسية',
-    'بناء حصيلة المفردات وفهم القطعة',
-  ],
-  'اللغة العربية': [
-    'الإعراب وضبط قواعد النحو الأساسية',
-    'فهم النصوص والتعبير الإبداعي',
-  ],
-};
 
 const emptyStudentForm = {
   fullName: '',
   studentCode: '',
   gradeLevel: GRADE_LEVELS[3] as string,
+  primaryGroupId: '',
   groupName: '',
   studentPhone: '',
   parentName: '',
@@ -169,11 +176,11 @@ const emptyStudentForm = {
   attendanceNote: '',
   generalNote: '',
   sheetTeacherId: '',
-  enableDayOne: true,
+  enableDayOne: false,
   dayOneAttendance: 'حضر' as 'حضر' | 'اعتذر' | 'غاب',
   dayOneEngagement: 'تفاعل ممتاز' as 'تفاعل ممتاز' | 'تفاعل جيد' | 'يحتاج تشجيع',
-  dayOneFocusTopic: 'تأسيس الأساسيات وحل التدريبات المتدرجة',
-  dayOneWelcomeNote: 'بداية مبشرة، نبدأ معاً بخطة متابعة أسبوعية لضمان التفوق منذ الحصة الأولى.',
+  dayOneFocusTopic: '',
+  dayOneWelcomeNote: '',
   dayOneRecordedDate: todayIsoDate(),
 };
 
@@ -203,7 +210,14 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   allowAddStudent = true,
   auditActor,
   ownerId,
+  assistantConfig,
+  activeTemplates,
 }) => {
+  const cfg = useMemo(
+    () => assistantConfig || resolveAssistantConfig(null),
+    [assistantConfig]
+  );
+  const isManagerOnly = cfg.recipientScope === 'manager_only';
   const [search, setSearch] = useState('');
   const [activeSheetTeacherId, setActiveSheetTeacherId] = useState<string>(
     scopedTeacher?.id || selectedSheetTeacherId || teacherProfiles[0]?.id || 'all'
@@ -224,6 +238,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [analysisSuccessNotice, setAnalysisSuccessNotice] = useState<string | null>(null);
   const [showGradeCustomizer, setShowGradeCustomizer] = useState(false);
+  const [showInlineGroupPanel, setShowInlineGroupPanel] = useState(false);
+  const [inlineGroupGrade, setInlineGroupGrade] = useState<string>('');
+  const [editingInlineGroup, setEditingInlineGroup] = useState<ClassGroup | null>(null);
+  const [groupSetupPrompt, setGroupSetupPrompt] = useState<string | null>(null);
+  const [pendingResumeAddStudent, setPendingResumeAddStudent] = useState(false);
+  const [gradeSetupNotice, setGradeSetupNotice] = useState<string | null>(null);
   const [showMethodologyPanel, setShowMethodologyPanel] = useState(false);
   const [methodologyOverride, setMethodologyOverride] = useState<TeacherMethodologyConfig | null>(
     null
@@ -234,16 +254,25 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   const [form, setForm] = useState(emptyStudentForm);
   const [saving, setSaving] = useState(false);
   const [syncingSheet, setSyncingSheet] = useState(false);
+  const [syncingManualCard, setSyncingManualCard] = useState(false);
+  const [manualCardNotice, setManualCardNotice] = useState<string | null>(null);
   const [sheetNotice, setSheetNotice] = useState<string | null>(null);
+  const [copiedPortalStudentId, setCopiedPortalStudentId] = useState<string | null>(null);
+  const [busyPortalStudentId, setBusyPortalStudentId] = useState<string | null>(null);
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [recordError, setRecordError] = useState<string | null>(null);
-  const [yearSectionTab, setYearSectionTab] = useState<'roster' | 'months'>('months');
+  const [yearSectionTab, setYearSectionTab] = useState<'roster' | 'months' | 'leaderboard'>('months');
   const [autoMonthlyEnabled, setAutoMonthlyEnabled] = useState<boolean>(() =>
     loadAutoMonthlyReportsEnabled(scopedTeacher?.id || selectedSheetTeacherId || 'default')
   );
   const [syncingMonthlyReports, setSyncingMonthlyReports] = useState(false);
   const [monthlyReportNotice, setMonthlyReportNotice] = useState<string | null>(null);
+  const [reportWorkbenchTarget, setReportWorkbenchTarget] = useState<{
+    student: Student;
+    monthName?: string;
+    year?: number;
+  } | null>(null);
   const lastAutoSyncKeyRef = useRef<string>('');
 
   const nowDate = new Date();
@@ -260,11 +289,6 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   const [payingStudentId, setPayingStudentId] = useState<string | null>(null);
   const [payingAmount, setPayingAmount] = useState('');
   const [savingMonthlyPay, setSavingMonthlyPay] = useState(false);
-
-  const [dayOneCreatedBanner, setDayOneCreatedBanner] = useState<{
-    student: Student;
-    teacher: TeacherProfile | null;
-  } | null>(null);
 
   useEffect(() => {
     if (prefillStudentId) {
@@ -345,6 +369,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     return counts;
   }, [sheetStudents]);
 
+  const hasConfiguredGrades = Boolean(
+    activeSheetTeacher?.activeGrades && activeSheetTeacher.activeGrades.length > 0
+  );
+
   const visibleGradeTabs = useMemo(() => {
     const selectedGrades = activeSheetTeacher?.activeGrades;
     if (!selectedGrades || selectedGrades.length === 0) {
@@ -355,16 +383,59 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     );
   }, [activeSheetTeacher?.activeGrades, gradeCountInSheet]);
 
+  const sheetGroups = useMemo(() => {
+    return groups.filter(
+      (g) =>
+        g.isActive !== false &&
+        (!activeSheetTeacher || !g.teacherId || g.teacherId === activeSheetTeacher.id)
+    );
+  }, [groups, activeSheetTeacher]);
+
+  const targetGradeForSetup = useMemo(() => {
+    if (gradeFilter !== 'الكل') return gradeFilter;
+    if (activeSheetTeacher?.activeGrades && activeSheetTeacher.activeGrades.length > 0) {
+      return activeSheetTeacher.activeGrades[0];
+    }
+    return visibleGradeTabs[0] || GRADE_LEVELS[3];
+  }, [gradeFilter, activeSheetTeacher?.activeGrades, visibleGradeTabs]);
+
+  const groupsInTargetGrade = useMemo(
+    () => sheetGroups.filter((g) => g.gradeLevel === targetGradeForSetup),
+    [sheetGroups, targetGradeForSetup]
+  );
+
+  const missingSetupStep: 'grades' | 'group' | null = useMemo(() => {
+    if (!allowAddStudent) return null;
+    if (activeSheetTeacher && !hasConfiguredGrades) return 'grades';
+    if (sheetGroups.length === 0) return 'group';
+    if (gradeFilter !== 'الكل' && groupsInTargetGrade.length === 0) return 'group';
+    return null;
+  }, [
+    allowAddStudent,
+    activeSheetTeacher,
+    hasConfiguredGrades,
+    sheetGroups.length,
+    gradeFilter,
+    groupsInTargetGrade.length,
+  ]);
+
+  const scrollToPanelById = (elId: string) => {
+    if (typeof window === 'undefined') return;
+    window.setTimeout(() => {
+      document.getElementById(elId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 60);
+  };
+
   const handleToggleTeacherGrade = async (grade: string) => {
     if (!activeSheetTeacher || effectiveSheetTeacherId === 'all') return;
     const current =
       activeSheetTeacher.activeGrades && activeSheetTeacher.activeGrades.length > 0
         ? activeSheetTeacher.activeGrades
-        : [...GRADE_LEVELS];
+        : [];
     const next = current.includes(grade)
       ? current.filter((item) => item !== grade)
       : GRADE_LEVELS.filter((item) => current.includes(item) || item === grade);
-    if (next.length === 0) return;
+    if (current.length > 0 && next.length === 0) return;
 
     setSavingGrades(true);
     const ref = doc(db, 'teacher_profiles', activeSheetTeacher.id);
@@ -459,11 +530,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           records,
           parentAlerts,
           methodology,
+          assistantConfig: cfg,
         })
       );
     });
     return map;
-  }, [students, enrollmentCards, registrations, sessions, records, parentAlerts, methodology]);
+  }, [students, enrollmentCards, registrations, sessions, records, parentAlerts, methodology, cfg]);
 
   const filteredStudents = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -555,7 +627,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   };
 
   const selectedStudentRecords = useMemo(
-    () => records.filter((r) => r.studentId === selectedStudentId),
+    () =>
+      records.filter(
+        (r) => r.studentId === selectedStudentId && !isMonthlyReportStateRecord(r)
+      ),
     [records, selectedStudentId]
   );
 
@@ -690,28 +765,35 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       });
       const avgAtt =
         totalRollSum > 0 ? Math.round((presentSum / totalRollSum) * 100) : null;
+      const gradeGroupsCount = sheetGroups.filter((g) => g.gradeLevel === grade).length;
       return {
         grade,
         studentCount: gradeStudents.length,
+        groupsCount: gradeGroupsCount,
         sessionsCount: gradeSessionsInMonth.length,
         avgAttendance: avgAtt,
         absentCount: absentInMonth,
       };
     });
-  }, [visibleGradeTabs, sheetStudents, sessions, selectedMonthPrefix, activeSheetTeacher]);
+  }, [visibleGradeTabs, sheetStudents, sheetGroups, sessions, selectedMonthPrefix, activeSheetTeacher]);
 
   const monthTabFilteredStudents = useMemo(() => {
     const q = monthSearch.trim().toLowerCase();
-    if (!q) return activeGradeStudents;
-    return activeGradeStudents.filter(
-      (s) =>
+    return activeGradeStudents.filter((s) => {
+      const riskEval = analysisEvalByStudentId.get(s.id);
+      if (riskStatusFilter !== 'الكل' && riskEval?.status !== riskStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         s.fullName.toLowerCase().includes(q) ||
         s.studentCode.toLowerCase().includes(q) ||
         s.groupName.toLowerCase().includes(q) ||
         (s.studentPhone || '').toLowerCase().includes(q) ||
         (s.parentPhone || '').toLowerCase().includes(q)
-    );
-  }, [activeGradeStudents, monthSearch]);
+      );
+    });
+  }, [activeGradeStudents, monthSearch, analysisEvalByStudentId, riskStatusFilter]);
 
   const selectedMonthAggregate = useMemo(() => {
     const enrolledCount = activeGradeStudents.length;
@@ -777,6 +859,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       methodology,
       existingAlerts: parentAlerts,
       teacherId: methodologyTargetTeacherId,
+      reportTemplate: activeTemplates?.reportTemplate,
     });
   }, [
     activeGradeStudents,
@@ -789,6 +872,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     methodology,
     parentAlerts,
     methodologyTargetTeacherId,
+    activeTemplates?.reportTemplate,
   ]);
 
   const activeMonthlyReportItems = useMemo(
@@ -822,6 +906,14 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     if (lastAutoSyncKeyRef.current === sig) return;
     lastAutoSyncKeyRef.current = sig;
 
+    const lockedIdsForMonth = new Set<string>();
+    records.forEach((r) => {
+      if (isMonthlyReportStateRecord(r) && (r.dateLabel || '').startsWith(selectedMonthPrefix)) {
+        const st = parseMonthlyReportTeacherState(r);
+        if (st.isLocked) lockedIdsForMonth.add(r.studentId);
+      }
+    });
+
     let cancelled = false;
     setSyncingMonthlyReports(true);
     void queueMonthlyReportsToFirestore({
@@ -830,6 +922,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       ownerId,
       onlyWithActivity: true,
       overwriteExisting: false,
+      lockedStudentIds: lockedIdsForMonth,
     })
       .then((res) => {
         if (!cancelled && res.queuedCount > 0) {
@@ -871,6 +964,13 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     if (!ownerId || activeMonthlyReportItems.length === 0) return;
     setSyncingMonthlyReports(true);
     setMonthlyReportNotice(null);
+    const lockedIdsForMonth = new Set<string>();
+    records.forEach((r) => {
+      if (isMonthlyReportStateRecord(r) && (r.dateLabel || '').startsWith(selectedMonthPrefix)) {
+        const st = parseMonthlyReportTeacherState(r);
+        if (st.isLocked) lockedIdsForMonth.add(r.studentId);
+      }
+    });
     try {
       const res = await queueMonthlyReportsToFirestore({
         items: compiledMonthlyReports,
@@ -878,6 +978,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         ownerId,
         onlyWithActivity: true,
         overwriteExisting: true,
+        lockedStudentIds: lockedIdsForMonth,
       });
       setMonthlyReportNotice(
         `تم تحديث وإدراج ${res.queuedCount} تقرير شهري لشهر ${selectedMonthName} ${selectedMonthTargetYear} في تنبيهات أولياء الأمور.`
@@ -899,34 +1000,121 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     return calcExamPercentage(Number(quickScore), Number(quickMaxScore));
   }, [quickRecordType, quickScore, quickMaxScore]);
 
-  const openAdd = () => {
+  const openInlineGroupCreator = (
+    presetGrade: string,
+    promptMsg?: string | null,
+    resumeStudent = false
+  ) => {
+    setShowForm(false);
+    setShowGradeCustomizer(false);
+    setEditingInlineGroup(null);
+    setInlineGroupGrade(presetGrade);
+    setGroupSetupPrompt(promptMsg || null);
+    setPendingResumeAddStudent(resumeStudent);
+    setShowInlineGroupPanel(true);
+    scrollToPanelById('inline-group-panel');
+  };
+
+  const openAddForSpecificGroup = (grp: ClassGroup) => {
     if (!allowAddStudent) return;
     setEditingId(null);
     setSaveError(null);
-    setDayOneCreatedBanner(null);
+    setShowInlineGroupPanel(false);
+    setShowGradeCustomizer(false);
+    setPendingResumeAddStudent(false);
+    const defaultTeacherId =
+      grp.teacherId ||
+      scopedTeacher?.id ||
+      (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : teacherProfiles[0]?.id || '');
+    const defaultTeacher = teacherProfiles.find((t) => t.id === defaultTeacherId);
+    const hasGroupFee =
+      typeof grp.monthlyFee === 'number' ||
+      (grp.extraFeeItems && grp.extraFeeItems.length > 0);
+    const autoFee = hasGroupFee
+      ? computeGroupTotalFee(grp)
+      : typeof defaultTeacher?.gradeFees?.[grp.gradeLevel] === 'number'
+      ? defaultTeacher.gradeFees[grp.gradeLevel]
+      : 0;
+    setGradeFilter(grp.gradeLevel);
+    setForm({
+      ...emptyStudentForm,
+      studentCode: getNextSequentialStudentCode(students),
+      gradeLevel: grp.gradeLevel,
+      primaryGroupId: grp.id,
+      groupName: grp.title,
+      tuitionAmountDue: autoFee,
+      sheetTeacherId: defaultTeacherId,
+      enableDayOne: false,
+    });
+    setShowForm(true);
+    scrollToPanelById('add-student-form-panel');
+  };
+
+  const goToNextRequiredStep = (resumeStudent = true) => {
+    if (!allowAddStudent) return;
+    if (activeSheetTeacher && !hasConfiguredGrades) {
+      setShowForm(false);
+      setShowInlineGroupPanel(false);
+      setShowGradeCustomizer(true);
+      setPendingResumeAddStudent(resumeStudent);
+      setGradeSetupNotice(
+        'الخطوة ١ المطلوبة: حدّد الصفوف الدراسية التي تدرّسها أولاً، وسننقلك مباشرة لإضافة مجموعاتها.'
+      );
+      scrollToPanelById('grade-setup-panel');
+      return;
+    }
+    if (sheetGroups.length === 0 || (gradeFilter !== 'الكل' && groupsInTargetGrade.length === 0)) {
+      openInlineGroupCreator(
+        targetGradeForSetup,
+        `الخطوة ٢ المطلوبة: أضف مجموعة لصف «${targetGradeForSetup}» بمصروفاتها وأيام عملها أولاً — وبعد الحفظ سيُفتح تسجيل الطالب بكل البيانات محددة تلقائياً.`,
+        resumeStudent
+      );
+      return;
+    }
+    openAddForSpecificGroup(groupsInTargetGrade[0] || sheetGroups[0]);
+  };
+
+  const openAdd = () => {
+    if (!allowAddStudent) return;
+    if (missingSetupStep) {
+      goToNextRequiredStep(true);
+      return;
+    }
+    setEditingId(null);
+    setSaveError(null);
     const defaultTeacherId =
       scopedTeacher?.id ||
       (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : teacherProfiles[0]?.id || '');
     const defaultTeacher = teacherProfiles.find((t) => t.id === defaultTeacherId);
-    const subjectChips = defaultTeacher?.subject
-      ? FOCUS_SUGGESTIONS_BY_SUBJECT[defaultTeacher.subject] || []
-      : [];
+    const initialGrade =
+      gradeFilter !== 'الكل' ? gradeFilter : visibleGradeTabs[0] || GRADE_LEVELS[3];
+    const matchingGradeGroups = groups.filter(
+      (g) =>
+        g.isActive !== false &&
+        (!defaultTeacherId || g.teacherId === defaultTeacherId) &&
+        g.gradeLevel === initialGrade
+    );
+    const firstGroup = matchingGradeGroups[0];
+    const hasFirstGroupFee =
+      typeof firstGroup?.monthlyFee === 'number' ||
+      (firstGroup?.extraFeeItems && firstGroup.extraFeeItems.length > 0);
+    const autoFee = hasFirstGroupFee
+      ? computeGroupTotalFee(firstGroup)
+      : typeof defaultTeacher?.gradeFees?.[initialGrade] === 'number'
+      ? defaultTeacher.gradeFees[initialGrade]
+      : 0;
     setForm({
       ...emptyStudentForm,
       studentCode: getNextSequentialStudentCode(students),
-      gradeLevel: gradeFilter !== 'الكل' ? gradeFilter : visibleGradeTabs[0] || GRADE_LEVELS[3],
-      groupName: defaultTeacher ? `مادة ${defaultTeacher.subject}` : '',
+      gradeLevel: initialGrade,
+      primaryGroupId: firstGroup?.id || '',
+      groupName: firstGroup?.title || (defaultTeacher ? `مادة ${defaultTeacher.subject}` : ''),
+      tuitionAmountDue: autoFee,
       sheetTeacherId: defaultTeacherId,
-      enableDayOne: true,
-      dayOneAttendance: 'حضر',
-      dayOneEngagement: 'تفاعل ممتاز',
-      dayOneFocusTopic:
-        subjectChips[0] || 'تأسيس الأساسيات وحل التدريبات المتدرجة',
-      dayOneWelcomeNote:
-        'بداية مبشرة، نبدأ معاً بخطة متابعة أسبوعية لضمان التفوق منذ الحصة الأولى.',
-      dayOneRecordedDate: todayIsoDate(),
+      enableDayOne: false,
     });
     setShowForm(true);
+    scrollToPanelById('add-student-form-panel');
   };
 
   const openEdit = (student: Student) => {
@@ -936,6 +1124,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       fullName: student.fullName,
       studentCode: student.studentCode,
       gradeLevel: student.gradeLevel,
+      primaryGroupId: student.primaryGroupId || '',
       groupName: student.groupName,
       studentPhone: student.studentPhone || '',
       parentName: student.parentName || '',
@@ -956,8 +1145,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         student.dayOneEngagement === 'تفاعل جيد' || student.dayOneEngagement === 'يحتاج تشجيع'
           ? student.dayOneEngagement
           : 'تفاعل ممتاز',
-      dayOneFocusTopic:
-        student.dayOneFocusTopic || 'تأسيس الأساسيات وحل التدريبات المتدرجة',
+      dayOneFocusTopic: student.dayOneFocusTopic || '',
       dayOneWelcomeNote: student.dayOneWelcomeNote || '',
       dayOneRecordedDate: student.dayOneRecordedDate || todayIsoDate(),
     });
@@ -965,10 +1153,19 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   };
 
   const availableGroups = useMemo(() => {
-    const tid = scopedTeacher?.id || (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : '');
+    const tid =
+      scopedTeacher?.id ||
+      form.sheetTeacherId ||
+      (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : '');
     if (!tid) return groups;
     return groups.filter((g) => g.teacherId === tid);
-  }, [groups, scopedTeacher, effectiveSheetTeacherId]);
+  }, [groups, scopedTeacher, form.sheetTeacherId, effectiveSheetTeacherId]);
+
+  const groupsForSelectedGrade = useMemo(() => {
+    return availableGroups.filter(
+      (g) => g.isActive !== false && g.gradeLevel === form.gradeLevel
+    );
+  }, [availableGroups, form.gradeLevel]);
 
   const handleSaveStudent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -988,7 +1185,14 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       ''
     ).slice(0, 128);
     const matchedTeacher = teacherProfiles.find((t) => t.id === resolvedTeacherId);
-    const matchedGroup = availableGroups.find((g) => g.title === form.groupName.trim());
+    const matchedGroup =
+      (form.primaryGroupId
+        ? availableGroups.find((g) => g.id === form.primaryGroupId)
+        : undefined) ||
+      availableGroups.find(
+        (g) => g.gradeLevel === form.gradeLevel && g.title === form.groupName.trim()
+      ) ||
+      availableGroups.find((g) => g.title === form.groupName.trim());
 
     try {
       const dayOneActive = form.enableDayOne && form.dayOneFocusTopic.trim().length > 0;
@@ -1058,14 +1262,19 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             dayOneWelcomeNote: dayOneActive ? dayOneFields.dayOneWelcomeNote : undefined,
             dayOneRecordedDate: dayOneActive ? dayOneFields.dayOneRecordedDate : undefined,
           };
-          void syncStudentsProgressToCards({
-            targetStudentIds: [editingId],
-            students: [...students.filter((s) => s.id !== editingId), updatedStudent],
-            sessions,
-            records,
-            parentAlerts,
-            registrations,
-          });
+          if (cfg.cardUpdateMode === 'auto_after_session') {
+            void syncStudentsProgressToCards({
+              targetStudentIds: [editingId],
+              students: [...students.filter((s) => s.id !== editingId), updatedStudent],
+              sessions,
+              records,
+              parentAlerts,
+              registrations,
+              groups,
+              teacherProfiles,
+              skipRecentAlertSync: isManagerOnly,
+            });
+          }
         }
       } else {
         const batch = writeBatch(db);
@@ -1091,50 +1300,6 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-        }
-
-        let createdDayOneAlert: ParentAlert | null = null;
-        if (dayOneActive) {
-          const alertId = `palert_d1_${id}`.slice(0, 128);
-          const alertTitle = `بصمة الحصة الأولى: ${form.fullName.trim()}`.slice(
-            0,
-            FIELD_LIMITS.titleMax
-          );
-          const alertMsg = [
-            `أهلاً بولي أمر الطالب ${form.fullName.trim()} (كود #${form.studentCode.trim()}) مع ${matchedTeacher?.name || scopedTeacher?.name || 'المعلم'}.`,
-            `تفاعل الحصة الأولى: ${dayOneFields.dayOneEngagement} (${dayOneFields.dayOneAttendance}).`,
-            `أول نقطة تركيز وتحسين: ${dayOneFields.dayOneFocusTopic}.`,
-            dayOneFields.dayOneWelcomeNote ? `ملاحظة المعلم: ${dayOneFields.dayOneWelcomeNote}` : '',
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .slice(0, 1200);
-
-          batch.set(doc(db, 'parent_alerts', alertId), {
-            studentId: id,
-            studentName: form.fullName.trim().slice(0, FIELD_LIMITS.fullNameMax),
-            parentPhone: form.parentPhone.trim().slice(0, FIELD_LIMITS.parentPhoneMax),
-            title: alertTitle,
-            message: alertMsg,
-            priority: 'عادي',
-            status: 'جديد',
-            teacherId: resolvedTeacherId,
-            ownerId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          createdDayOneAlert = {
-            id: alertId,
-            studentId: id,
-            studentName: form.fullName.trim(),
-            parentPhone: form.parentPhone.trim(),
-            title: alertTitle,
-            message: alertMsg,
-            priority: 'عادي',
-            status: 'جديد',
-            teacherId: resolvedTeacherId,
-            ownerId,
-          };
         }
 
         attachAuditToBatch(batch, auditActor, {
@@ -1173,22 +1338,21 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           ownerId,
         };
 
-        void syncStudentsProgressToCards({
-          targetStudentIds: [id],
-          students: [createdStudentObj, ...students],
-          sessions,
-          records,
-          parentAlerts: createdDayOneAlert ? [createdDayOneAlert, ...parentAlerts] : parentAlerts,
-          registrations,
-        });
-
-        setSelectedStudentId(id);
-        if (dayOneActive) {
-          setDayOneCreatedBanner({
-            student: createdStudentObj,
-            teacher: matchedTeacher || null,
+        if (cfg.cardUpdateMode === 'auto_after_session') {
+          void syncStudentsProgressToCards({
+            targetStudentIds: [id],
+            students: [createdStudentObj, ...students],
+            sessions,
+            records,
+            parentAlerts,
+            registrations,
+            groups,
+            teacherProfiles,
+            skipRecentAlertSync: isManagerOnly,
           });
         }
+
+        setSelectedStudentId(id);
       }
       setShowForm(false);
       setEditingId(null);
@@ -1264,6 +1428,36 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         summary: `تسجيل مصاريف شهر ${selectedMonthName} (${amt} ج.م) للطالب ${student.fullName}`,
       });
 
+      if (student.parentPortalToken || registrations.length > 0) {
+        const updatedStudents = students.map((st) =>
+          st.id === student.id ? { ...st, tuitionAmountPaid: newPaid, tuitionStatus: nextStatus } : st
+        );
+        const newPayRec: StudentRecord = {
+          id: recId,
+          studentId: student.id,
+          studentName: student.fullName,
+          recordType: 'tuition_payment',
+          title: `مصاريف شهر ${selectedMonthName} ${selectedMonthTargetYear}`,
+          amount: amt,
+          statusLabel: `${amt} ج.م`,
+          dateLabel,
+          notes: `سداد شهري — ${selectedMonthName} ${selectedMonthTargetYear}`,
+          teacherId: resolvedTeacherId,
+          ownerId,
+        };
+        void syncStudentsProgressToCards({
+          targetStudentIds: [student.id],
+          students: updatedStudents,
+          sessions,
+          records: [newPayRec, ...records],
+          parentAlerts,
+          registrations,
+          groups,
+          teacherProfiles,
+          skipRecentAlertSync: isManagerOnly,
+        });
+      }
+
       setPayingStudentId(null);
       setPayingAmount('');
       setSheetNotice(`تم تسجيل سداد ${amt} ج.م للطالب ${student.fullName} لشهر ${selectedMonthName}.`);
@@ -1293,6 +1487,68 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     } catch (err) {
       console.error('Failed to delete student:', path, err);
       setSheetNotice('تعذر حذف الطالب، تأكد من الصلاحيات ثم حاول مجدداً.');
+    }
+  };
+
+  const handleCopyParentPortalLink = async (student: Student) => {
+    setBusyPortalStudentId(student.id);
+    try {
+      const res = await ensureStudentParentPortalToken({
+        student,
+        sessions,
+        records,
+        groups,
+        teacherProfiles,
+        parentAlerts,
+        skipRecentAlertSync: isManagerOnly,
+        auditActor,
+      });
+      await navigator.clipboard.writeText(res.url).catch(() => undefined);
+      setCopiedPortalStudentId(student.id);
+      setSheetNotice(
+        res.createdNew
+          ? `تم توليد ونسخ رابط تقرير ولي الأمر المباشر للطالب ${student.fullName}: ${res.url}`
+          : `تم نسخ رابط تقرير ولي الأمر المباشر للطالب ${student.fullName}.`
+      );
+      setManualCardNotice(`تم نسخ رابط بوابة ولي الأمر: ${res.url}`);
+      window.setTimeout(() => {
+        setCopiedPortalStudentId((curr) => (curr === student.id ? null : curr));
+      }, 2600);
+    } catch (err) {
+      console.error('Failed to copy parent portal link:', err);
+      setSheetNotice('تعذر إنشاء أو نسخ رابط ولي الأمر، حاول مرة أخرى.');
+    } finally {
+      setBusyPortalStudentId(null);
+    }
+  };
+
+  const handleRegenerateParentPortalLink = async (student: Student) => {
+    setBusyPortalStudentId(student.id);
+    try {
+      const res = await regenerateStudentParentPortalToken({
+        student,
+        sessions,
+        records,
+        groups,
+        teacherProfiles,
+        parentAlerts,
+        skipRecentAlertSync: isManagerOnly,
+        auditActor,
+      });
+      await navigator.clipboard.writeText(res.url).catch(() => undefined);
+      setCopiedPortalStudentId(student.id);
+      setSheetNotice(
+        `تم إيقاف الرابط السابق وتوليد ونسخ رابط جديد للطالب ${student.fullName}: ${res.url}`
+      );
+      setManualCardNotice(`تم تجديد رابط ولي الأمر وإيقاف الرابط السابق: ${res.url}`);
+      window.setTimeout(() => {
+        setCopiedPortalStudentId((curr) => (curr === student.id ? null : curr));
+      }, 2800);
+    } catch (err) {
+      console.error('Failed to regenerate parent portal link:', err);
+      setSheetNotice('تعذر إعادة توليد رابط ولي الأمر، يرجى المحاولة مرة أخرى.');
+    } finally {
+      setBusyPortalStudentId(null);
     }
   };
 
@@ -1369,14 +1625,17 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         teacherId: resolvedTeacherId,
         ownerId,
       };
-      void syncStudentsProgressToCards({
-        targetStudentIds: [selectedStudent.id],
-        students,
-        sessions,
-        records: [savedRecObj, ...records],
-        parentAlerts,
-        registrations,
-      });
+      if (cfg.cardUpdateMode === 'auto_after_session') {
+        void syncStudentsProgressToCards({
+          targetStudentIds: [selectedStudent.id],
+          students,
+          sessions,
+          records: [savedRecObj, ...records],
+          parentAlerts,
+          registrations,
+          skipRecentAlertSync: isManagerOnly,
+        });
+      }
 
       void isCenterAdmin;
 
@@ -1712,8 +1971,116 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         </div>
       </div>
 
-      {/* STEP 2: Grades / Years inside Selected Month (Student Count FIRST) */}
-      <div className="bg-white border border-[#E5E0D5] rounded-2xl p-4 sm:p-5 space-y-4">
+      {/* STEP 2: Grades & Groups Setup inside Selected Month */}
+      <div id="grade-setup-panel" className="bg-white border border-[#E5E0D5] rounded-2xl p-4 sm:p-5 space-y-4">
+        {/* Guided 3-Step Workflow Banner + Direct Auto-Route */}
+        {allowAddStudent && (
+          <div className="bg-[#FAF8F5] border border-[#E5E0D5] rounded-2xl p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-extrabold text-[#0F1E2E]">
+                خطوات تجهيز شيت المعلم بالترتيب:
+              </p>
+              {missingSetupStep && (
+                <button
+                  type="button"
+                  onClick={() => goToNextRequiredStep(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#0B3B32] text-white text-xs font-bold rounded-xl hover:opacity-95 cursor-pointer"
+                >
+                  <span>
+                    {missingSetupStep === 'grades'
+                      ? 'ودّني للخطوة ١: أضف صفوفك الآن'
+                      : `ودّني للخطوة ٢: أضف مجموعة لصف «${targetGradeForSetup}»`}
+                  </span>
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#F5D08A]" />
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {/* Step 1: Grades */}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowGradeCustomizer(true);
+                  setShowInlineGroupPanel(false);
+                  scrollToPanelById('grade-setup-panel');
+                }}
+                className={`text-right p-3 rounded-xl border transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                  hasConfiguredGrades
+                    ? 'bg-white border-[#A7F3D0]'
+                    : 'bg-[#FAF5EB] border-[#9E7221]'
+                }`}
+              >
+                <div>
+                  <p className="text-[11px] font-bold text-[#8A641E]">١. الصفوف التي أدرّسها</p>
+                  <p className="text-xs font-bold text-[#0F1E2E] mt-0.5">
+                    {hasConfiguredGrades
+                      ? `${activeSheetTeacher?.activeGrades?.length} صفوف مضافة`
+                      : 'اضغط لاختيار صفوفك أولاً'}
+                  </p>
+                </div>
+                {hasConfiguredGrades ? (
+                  <CheckCircle2 className="w-5 h-5 text-[#0D6E52] shrink-0" />
+                ) : (
+                  <Plus className="w-5 h-5 text-[#9E7221] shrink-0" />
+                )}
+              </button>
+
+              {/* Step 2: Groups inside Grade */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeSheetTeacher && !hasConfiguredGrades) {
+                    goToNextRequiredStep(false);
+                  } else {
+                    openInlineGroupCreator(
+                      targetGradeForSetup,
+                      `أنشئ مجموعة داخل «${targetGradeForSetup}» بمصروفاتها وأيام عملها.`,
+                      false
+                    );
+                  }
+                }}
+                className={`text-right p-3 rounded-xl border transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                  sheetGroups.length > 0 && (gradeFilter === 'الكل' || groupsInTargetGrade.length > 0)
+                    ? 'bg-white border-[#A7F3D0]'
+                    : 'bg-[#FAF5EB] border-[#9E7221]'
+                }`}
+              >
+                <div>
+                  <p className="text-[11px] font-bold text-[#8A641E]">
+                    ٢. مجموعات الصف (المصروفات + الأيام)
+                  </p>
+                  <p className="text-xs font-bold text-[#0F1E2E] mt-0.5">
+                    {sheetGroups.length > 0
+                      ? `${sheetGroups.length} مجموعة (${groupsInTargetGrade.length} في ${targetGradeForSetup})`
+                      : 'أضف أول مجموعة داخل الصف'}
+                  </p>
+                </div>
+                {sheetGroups.length > 0 && (gradeFilter === 'الكل' || groupsInTargetGrade.length > 0) ? (
+                  <CheckCircle2 className="w-5 h-5 text-[#0D6E52] shrink-0" />
+                ) : (
+                  <Plus className="w-5 h-5 text-[#9E7221] shrink-0" />
+                )}
+              </button>
+
+              {/* Step 3: Add Student */}
+              <button
+                type="button"
+                onClick={openAdd}
+                className="text-right p-3 rounded-xl border bg-white border-[#D8D1C4] hover:border-[#0B3B32] transition-colors cursor-pointer flex items-center justify-between gap-2"
+              >
+                <div>
+                  <p className="text-[11px] font-bold text-[#0D6E52]">٣. إضافة الطالب</p>
+                  <p className="text-xs font-bold text-[#0F1E2E] mt-0.5">
+                    يُحدد له الصف والمجموعة والمصروفات والأيام تلقائياً
+                  </p>
+                </div>
+                <UserPlus className="w-5 h-5 text-[#0B3B32] shrink-0" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <span className="w-7 h-7 rounded-lg bg-[#9E7221] text-white font-mono text-xs font-bold flex items-center justify-center shrink-0">
@@ -1721,10 +2088,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             </span>
             <div>
               <h3 className="font-display text-base font-bold text-[#0F1E2E]">
-                ثانياً: السنين والصفوف الدراسية في {selectedMonthName} (الأولوية لعدد الطلاب)
+                ثانياً: الصفوف الدراسية والمجموعات في {selectedMonthName}
               </h3>
               <p className="text-[11px] text-[#64748B]">
-                اضغط على أي صف لمعرفة عدد طلابه وحصصه وإحصائياتهم أو إضافة حصة له مباشرة.
+                اختر صفاً لعرض مجموعاته (بمصروفاتها وأيامها) وإضافة طلابه أو إنشاء مجموعة جديدة بداخله.
               </p>
             </div>
           </div>
@@ -1751,31 +2118,49 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 <span>تخصيص صفوفي</span>
               </button>
             )}
+            {allowAddStudent && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeSheetTeacher && !hasConfiguredGrades) {
+                    goToNextRequiredStep(false);
+                  } else {
+                    openInlineGroupCreator(targetGradeForSetup, null, false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#0B3B32] text-white text-xs font-bold rounded-xl hover:opacity-95 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#F5D08A]" />
+                <span>+ إضافة مجموعة في {targetGradeForSetup}</span>
+              </button>
+            )}
           </div>
         </div>
 
-        {showGradeCustomizer && activeSheetTeacher && (
-          <div className="p-3.5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl space-y-2.5">
+        {(showGradeCustomizer || (allowAddStudent && activeSheetTeacher && !hasConfiguredGrades)) && activeSheetTeacher && (
+          <div className="p-4 bg-[#FAF8F5] border-2 border-[#9E7221]/50 rounded-xl space-y-3">
+            {gradeSetupNotice && (
+              <div className="p-2.5 rounded-lg bg-[#FAF5EB] border border-[#9E7221]/50 text-xs font-bold text-[#8A641E]">
+                {gradeSetupNotice}
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-bold text-[#0F1E2E]">
-                حدد الصفوف الدراسية التي تدرّسها لتظهر في شيتك:
+                ١) حدّد الصفوف الدراسية التي تدرّسها لتظهر في شيتك:
               </p>
               {savingGrades && <span className="text-[11px] text-[#8A641E]">جاري الحفظ...</span>}
             </div>
             <div className="flex flex-wrap gap-2">
               {GRADE_LEVELS.map((g) => {
-                const selectedSet =
-                  activeSheetTeacher.activeGrades && activeSheetTeacher.activeGrades.length > 0
-                    ? activeSheetTeacher.activeGrades
-                    : [...GRADE_LEVELS];
+                const selectedSet = activeSheetTeacher.activeGrades || [];
                 const isChecked = selectedSet.includes(g);
                 return (
                   <label
                     key={g}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
                       isChecked
-                        ? 'bg-white border-[#0B3B32] text-[#0B3B32]'
-                        : 'bg-[#F3F0EA] border-[#E5E0D5] text-[#64748B]'
+                        ? 'bg-[#0B3B32] border-[#0B3B32] text-white'
+                        : 'bg-white border-[#D8D1C4] text-[#4A5568] hover:border-[#0B3B32]'
                     }`}
                   >
                     <input
@@ -1783,17 +2168,94 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                       checked={isChecked}
                       disabled={savingGrades}
                       onChange={() => void handleToggleTeacherGrade(g)}
-                      className="accent-[#0B3B32] w-3.5 h-3.5"
+                      className="accent-[#F5D08A] w-3.5 h-3.5"
                     />
                     <span>{g}</span>
                   </label>
                 );
               })}
             </div>
+            {hasConfiguredGrades && (
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E5E0D5]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowGradeCustomizer(false);
+                    setGradeSetupNotice(null);
+                  }}
+                  className="px-3 py-1.5 border border-[#D8D1C4] text-xs font-semibold rounded-lg bg-white cursor-pointer"
+                >
+                  إغلاق
+                </button>
+                {allowAddStudent && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowGradeCustomizer(false);
+                      setGradeSetupNotice(null);
+                      const firstGrade = activeSheetTeacher.activeGrades![0];
+                      setGradeFilter(firstGrade);
+                      const firstGradeGroups = sheetGroups.filter((grp) => grp.gradeLevel === firstGrade);
+                      if (firstGradeGroups.length === 0) {
+                        openInlineGroupCreator(
+                          firstGrade,
+                          `ممتاز! الآن أضف أول مجموعة داخل «${firstGrade}» وحدّد مصروفاتها وأيام عملها.`,
+                          pendingResumeAddStudent
+                        );
+                      } else if (pendingResumeAddStudent) {
+                        openAddForSpecificGroup(firstGradeGroups[0]);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-[#0B3B32] text-white text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    <span>متابعة لإضافة المجموعات داخل الصفوف</span>
+                    <ArrowLeft className="w-3.5 h-3.5 text-[#F5D08A]" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 
-        {/* Large Spacious Grade Cards with Student Count First */}
+        {/* Inline Group Setup Panel inside StudentManager */}
+        {showInlineGroupPanel && (
+          <InlineGroupSetupPanel
+            teacherId={
+              scopedTeacher?.id ||
+              activeSheetTeacher?.id ||
+              teacherProfiles[0]?.id ||
+              ''
+            }
+            teacherProfiles={teacherProfiles}
+            availableGrades={visibleGradeTabs}
+            initialGrade={inlineGroupGrade || targetGradeForSetup}
+            editingGroup={editingInlineGroup}
+            ownerId={ownerId}
+            auditActor={auditActor}
+            promptBanner={groupSetupPrompt}
+            onCancel={() => {
+              setShowInlineGroupPanel(false);
+              setEditingInlineGroup(null);
+              setGroupSetupPrompt(null);
+              setPendingResumeAddStudent(false);
+            }}
+            onSaved={(savedGroup) => {
+              setShowInlineGroupPanel(false);
+              setEditingInlineGroup(null);
+              setGroupSetupPrompt(null);
+              setGradeFilter(savedGroup.gradeLevel);
+              setSheetNotice(
+                `تم حفظ مجموعة «${savedGroup.title}» (${savedGroup.gradeLevel} · ${computeGroupTotalFee(savedGroup)} ج.م) ومواعيدها بنجاح.`
+              );
+              if (pendingResumeAddStudent && allowAddStudent) {
+                setPendingResumeAddStudent(false);
+                openAddForSpecificGroup(savedGroup);
+              }
+            }}
+          />
+        )}
+
+        {/* Large Spacious Grade Cards with Student Count + Groups Count */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {gradeMonthlyCards.map((card) => {
             const active = gradeFilter === card.grade;
@@ -1818,6 +2280,18 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                       السنة / الصف الدراسي
                     </p>
                     <h4 className="font-display text-base font-bold mt-0.5">{card.grade}</h4>
+                    <p
+                      className={`text-[11px] font-semibold mt-1 inline-flex items-center gap-1 ${
+                        active ? 'text-white/85' : 'text-[#4A5568]'
+                      }`}
+                    >
+                      <Layers className="w-3 h-3" />
+                      <span>
+                        {card.groupsCount > 0
+                          ? `${card.groupsCount} مجموعة مضافة`
+                          : 'بدون مجموعات بعد'}
+                      </span>
+                    </p>
                   </div>
                   <div className="text-left">
                     <p
@@ -1864,6 +2338,123 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             );
           })}
         </div>
+
+        {/* Groups inside Selected Grade (Fees + Days + Quick Add Student) */}
+        {(gradeFilter !== 'الكل' || sheetGroups.length > 0) && (
+          <div className="bg-[#FAF8F5] border border-[#E5E0D5] rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#0B3B32]" />
+                <h4 className="text-sm font-bold text-[#0F1E2E]">
+                  {gradeFilter === 'الكل'
+                    ? `المجموعات المضافة (${sheetGroups.length})`
+                    : `مجموعات صف ${gradeFilter} (${groupsInTargetGrade.length})`}
+                </h4>
+              </div>
+              {allowAddStudent && (
+                <button
+                  type="button"
+                  onClick={() => openInlineGroupCreator(targetGradeForSetup, null, false)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-[#0B3B32] text-[#0B3B32] text-xs font-bold rounded-lg hover:bg-[#0B3B32] hover:text-white transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>+ إضافة مجموعة في {targetGradeForSetup}</span>
+                </button>
+              )}
+            </div>
+
+            {(gradeFilter === 'الكل' ? sheetGroups : groupsInTargetGrade).length === 0 ? (
+              <div className="bg-white border border-dashed border-[#9E7221]/60 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-[#8A641E] font-semibold">
+                  لا توجد مجموعات داخل «{targetGradeForSetup}» بعد — أضف المجموعة الآن وحدّد مصروفاتها وأيامها ليتم تعيينها تلقائياً لكل طالب جديد.
+                </p>
+                {allowAddStudent && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openInlineGroupCreator(
+                        targetGradeForSetup,
+                        `أضف مجموعة لصف «${targetGradeForSetup}» وحدّد مصروفاتها وأيام عملها.`,
+                        false
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0B3B32] text-white text-xs font-bold rounded-xl shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-[#F5D08A]" />
+                    <span>إضافة أول مجموعة الآن</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {(gradeFilter === 'الكل' ? sheetGroups : groupsInTargetGrade).map((grp) => {
+                  const totalFee = computeGroupTotalFee(grp);
+                  const slotsText =
+                    grp.scheduleDays && grp.scheduleDays.length > 0
+                      ? grp.scheduleDays.map((s) => `${s.day} ${s.timeSlot}`).join(' · ')
+                      : `${grp.dayOfWeek} ${grp.timeSlot}`;
+                  const grpStudentsCount = sheetStudents.filter(
+                    (st) => st.primaryGroupId === grp.id || (st.gradeLevel === grp.gradeLevel && st.groupName === grp.title)
+                  ).length;
+                  return (
+                    <div
+                      key={grp.id}
+                      className="bg-white border border-[#E5E0D5] rounded-xl p-3.5 space-y-2.5 flex flex-col justify-between"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <span className="text-[10px] font-bold text-[#8A641E]">
+                              {grp.gradeLevel}
+                            </span>
+                            <h5 className="text-sm font-bold text-[#0F1E2E]">{grp.title}</h5>
+                          </div>
+                          <span className="px-2 py-0.5 rounded bg-[#ECFDF5] border border-[#A7F3D0] text-[#0D6E52] font-mono text-xs font-bold tabular-nums shrink-0">
+                            {totalFee > 0 ? `${totalFee} ج.م` : 'مجانية'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#4A5568] flex items-center gap-1">
+                          <Calendar className="w-3 h-3 text-[#0B3B32] shrink-0" />
+                          <span>{slotsText}</span>
+                        </p>
+                        <p className="text-[11px] text-[#64748B]">
+                          عدد طلاب المجموعة: <strong className="font-mono text-[#0F1E2E]">{grpStudentsCount}</strong>
+                        </p>
+                      </div>
+
+                      {allowAddStudent && (
+                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E5E0D5]">
+                          <button
+                            type="button"
+                            onClick={() => openAddForSpecificGroup(grp)}
+                            className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-[#0D6E52] text-white text-[11px] font-bold rounded-lg hover:bg-[#0B5942] cursor-pointer"
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            <span>+ إضافة طالب هنا</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingInlineGroup(grp);
+                              setInlineGroupGrade(grp.gradeLevel);
+                              setGroupSetupPrompt(null);
+                              setPendingResumeAddStudent(false);
+                              setShowInlineGroupPanel(true);
+                              scrollToPanelById('inline-group-panel');
+                            }}
+                            className="px-2.5 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-semibold rounded-lg hover:border-[#0B3B32] cursor-pointer"
+                          >
+                            تعديل
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Selected Grade + Month Summary KPI Bar */}
         <div className="grid grid-cols-2 lg:grid-cols-5 bg-[#FAF8F5] border border-[#E5E0D5] rounded-xl divide-y lg:divide-y-0 lg:divide-x lg:divide-x-reverse divide-[#E5E0D5]">
@@ -1954,93 +2545,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         </div>
       )}
 
-      {/* Post-Save Day-1 Competitive Edge Ready Banner */}
-      {dayOneCreatedBanner && (
-        <div className="bg-[#ECFDF5] border border-[#0D6E52]/35 rounded-2xl p-5 space-y-3">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-[#0B3B32] text-[#F5D08A] flex items-center justify-center shrink-0">
-                <Sparkles className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="font-display text-base font-bold text-[#0F1E2E]">
-                  تم حفظ الطالب وإعداد بطاقة الترحيب وبصمة الحصة الأولى — {dayOneCreatedBanner.student.fullName} (#{dayOneCreatedBanner.student.studentCode})
-                </h3>
-                <p className="text-xs text-[#065F46] mt-0.5">
-                  أول نقطة تركيز: {dayOneCreatedBanner.student.dayOneFocusTopic} · التفاعل المبدئي: {dayOneCreatedBanner.student.dayOneEngagement}
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setDayOneCreatedBanner(null)}
-              className="p-1 text-[#065F46] hover:opacity-75 cursor-pointer"
-              aria-label="إغلاق"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 pt-1">
-            {(() => {
-              const adapted = adaptFirestoreStudentToScorecard({
-                student: dayOneCreatedBanner.student,
-                teacher: dayOneCreatedBanner.teacher,
-                teacherProfiles,
-                sessions,
-                records,
-              });
-              const shareUrl = buildScorecardShareUrl(
-                adapted.student.id,
-                adapted.term,
-                adapted.monthLabel
-              );
-              const waText = buildDayOneWelcomeWhatsAppText(
-                adapted.student,
-                adapted.teacher,
-                shareUrl
-              );
-              const waHref = buildCenterWhatsAppLink(
-                dayOneCreatedBanner.student.parentPhone || '',
-                waText
-              );
-              return (
-                <a
-                  href={waHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0D6E52] text-white text-xs font-bold rounded-lg hover:bg-[#0B5942]"
-                >
-                  <MessageCircle className="w-4 h-4" />
-                  <span>إرسال رسالة اليوم الأول عبر واتساب</span>
-                </a>
-              );
-            })()}
-            <a
-              href={buildPortalUrl({
-                scorecard: dayOneCreatedBanner.student.id,
-                source: 'firestore',
-                month: selectedMonthName,
-                teacher:
-                  dayOneCreatedBanner.teacher?.id ||
-                  dayOneCreatedBanner.student.teacherId ||
-                  methodologyTargetTeacherId,
-              })}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#0F1E2E] text-white text-xs font-bold rounded-lg hover:bg-[#1A2F45]"
-            >
-              <BarChart3 className="w-4 h-4 text-[#F5D08A]" />
-              <span>عرض التقرير الرقمي الشهري</span>
-              <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-            </a>
-          </div>
-        </div>
-      )}
-
       {/* Add / Edit Student Form Panel */}
       {showForm && (
         <form
+          id="add-student-form-panel"
           onSubmit={handleSaveStudent}
           className="bg-white border border-[#9E7221]/50 rounded-xl p-6 space-y-5"
         >
@@ -2069,10 +2577,27 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                   onChange={(e) => {
                     const tid = e.target.value;
                     const t = teacherProfiles.find((tp) => tp.id === tid);
+                    const gradeGroups = groups.filter(
+                      (g) =>
+                        g.isActive !== false &&
+                        (!tid || g.teacherId === tid) &&
+                        g.gradeLevel === form.gradeLevel
+                    );
+                    const firstGrp = gradeGroups[0];
+                    const hasFirstFee =
+                      typeof firstGrp?.monthlyFee === 'number' ||
+                      (firstGrp?.extraFeeItems && firstGrp.extraFeeItems.length > 0);
+                    const autoFee = hasFirstFee
+                      ? computeGroupTotalFee(firstGrp)
+                      : typeof t?.gradeFees?.[form.gradeLevel] === 'number'
+                      ? t.gradeFees[form.gradeLevel]
+                      : 0;
                     setForm({
                       ...form,
                       sheetTeacherId: tid,
-                      groupName: form.groupName || (t ? `مادة ${t.subject}` : ''),
+                      primaryGroupId: firstGrp?.id || '',
+                      groupName: firstGrp?.title || (t ? `مادة ${t.subject}` : ''),
+                      tuitionAmountDue: autoFee,
                     });
                   }}
                   className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-semibold"
@@ -2118,19 +2643,48 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-[#334155] mb-1.5">
-                الصف الدراسي *
+                ١) الصف الدراسي *
               </label>
               <select
                 required
                 value={form.gradeLevel}
-                onChange={(e) => setForm({ ...form, gradeLevel: e.target.value })}
-                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+                onChange={(e) => {
+                  const nextGrade = e.target.value;
+                  const tid =
+                    scopedTeacher?.id ||
+                    form.sheetTeacherId ||
+                    (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : '');
+                  const teacherObj = teacherProfiles.find((tp) => tp.id === tid);
+                  const gradeGroups = groups.filter(
+                    (g) =>
+                      g.isActive !== false &&
+                      (!tid || g.teacherId === tid) &&
+                      g.gradeLevel === nextGrade
+                  );
+                  const firstGrp = gradeGroups[0];
+                  const hasFirstFee =
+                    typeof firstGrp?.monthlyFee === 'number' ||
+                    (firstGrp?.extraFeeItems && firstGrp.extraFeeItems.length > 0);
+                  const autoFee = hasFirstFee
+                    ? computeGroupTotalFee(firstGrp)
+                    : typeof teacherObj?.gradeFees?.[nextGrade] === 'number'
+                    ? teacherObj.gradeFees[nextGrade]
+                    : 0;
+                  setForm({
+                    ...form,
+                    gradeLevel: nextGrade,
+                    primaryGroupId: firstGrp?.id || '',
+                    groupName: firstGrp?.title || (teacherObj ? `مادة ${teacherObj.subject}` : ''),
+                    tuitionAmountDue: autoFee,
+                  });
+                }}
+                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-bold"
               >
                 {!GRADE_LEVELS.includes(form.gradeLevel as (typeof GRADE_LEVELS)[number]) &&
                   form.gradeLevel && (
                     <option value={form.gradeLevel}>{form.gradeLevel}</option>
                   )}
-                {GRADE_LEVELS.map((g) => (
+                {Array.from(new Set([...visibleGradeTabs, ...GRADE_LEVELS])).map((g) => (
                   <option key={g} value={g}>
                     {g}
                   </option>
@@ -2140,17 +2694,86 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-[#334155] mb-1.5">
-                المجموعة *
+                ٢) المجموعة داخل {form.gradeLevel} *
               </label>
-              <input
-                type="text"
-                required
-                maxLength={FIELD_LIMITS.groupNameMax}
-                value={form.groupName}
-                onChange={(e) => setForm({ ...form, groupName: e.target.value })}
-                placeholder="مجموعة السبت والثلاثاء"
-                className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-              />
+              {groupsForSelectedGrade.length > 0 ? (
+                <select
+                  required
+                  value={form.primaryGroupId || ''}
+                  onChange={(e) => {
+                    const gid = e.target.value;
+                    const chosen = groupsForSelectedGrade.find((g) => g.id === gid);
+                    const tid =
+                      scopedTeacher?.id ||
+                      form.sheetTeacherId ||
+                      (effectiveSheetTeacherId !== 'all' ? effectiveSheetTeacherId : '');
+                    const teacherObj = teacherProfiles.find((tp) => tp.id === tid);
+                    const hasChosenFee =
+                      typeof chosen?.monthlyFee === 'number' ||
+                      (chosen?.extraFeeItems && chosen.extraFeeItems.length > 0);
+                    const autoFee = hasChosenFee
+                      ? computeGroupTotalFee(chosen)
+                      : typeof teacherObj?.gradeFees?.[form.gradeLevel] === 'number'
+                      ? teacherObj.gradeFees[form.gradeLevel]
+                      : form.tuitionAmountDue;
+                    setForm({
+                      ...form,
+                      primaryGroupId: gid,
+                      groupName: chosen?.title || '',
+                      tuitionAmountDue: autoFee,
+                    });
+                  }}
+                  className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#0B3B32]/40 rounded-lg text-sm font-bold text-[#0F1E2E]"
+                >
+                  {!form.primaryGroupId && <option value="">اختر المجموعة...</option>}
+                  {groupsForSelectedGrade.map((g) => {
+                    const slotsTxt =
+                      g.scheduleDays && g.scheduleDays.length > 0
+                        ? g.scheduleDays.map((s) => `${s.day} ${s.timeSlot}`).join(' + ')
+                        : `${g.dayOfWeek} ${g.timeSlot}`;
+                    const gTotalFee = computeGroupTotalFee(g);
+                    return (
+                      <option key={g.id} value={g.id}>
+                        {g.title} ({slotsTxt})
+                        {gTotalFee > 0 ? ` — ${gTotalFee} ج.م` : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : (
+                <div className="space-y-2">
+                  <div className="p-2.5 rounded-lg bg-[#FAF5EB] border border-[#9E7221]/50 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[#8A641E]">
+                      لا توجد مجموعات مضافة لصف «{form.gradeLevel}» بعد.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openInlineGroupCreator(
+                          form.gradeLevel,
+                          `أضف مجموعة لصف «${form.gradeLevel}» بمصروفاتها وأيامها — وسنعيدك فوراً لاستكمال إضافة الطالب.`,
+                          !editingId
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#0B3B32] text-white text-[11px] font-bold rounded-lg cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3 text-[#F5D08A]" />
+                      <span>أضف مجموعة لهذا الصف الآن</span>
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    maxLength={FIELD_LIMITS.groupNameMax}
+                    value={form.groupName}
+                    onChange={(e) =>
+                      setForm({ ...form, primaryGroupId: '', groupName: e.target.value })
+                    }
+                    placeholder="أو اكتب اسم المجموعة يدوياً..."
+                    className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+                  />
+                </div>
+              )}
             </div>
 
             <div>
@@ -2236,15 +2859,21 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="block text-xs font-semibold text-[#334155] mb-1.5">
-                  المطلوب (ج.م)
+                  المطلوب (تلقائي حسب الصف/المجموعة)
                 </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={form.tuitionAmountDue}
-                  onChange={(e) => setForm({ ...form, tuitionAmountDue: Number(e.target.value) })}
-                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
-                />
+                {editingId ? (
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.tuitionAmountDue}
+                    onChange={(e) => setForm({ ...form, tuitionAmountDue: Number(e.target.value) })}
+                    className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
+                  />
+                ) : (
+                  <div className="w-full px-3 py-2 bg-[#ECFDF5]/60 border border-[#A7F3D0] rounded-lg text-sm font-mono font-bold text-[#0B3B32] tabular-nums">
+                    {form.tuitionAmountDue > 0 ? `${form.tuitionAmountDue} ج.م` : '0 ج.م (لم يُحدد)'}
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#334155] mb-1.5">
@@ -2254,7 +2883,13 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                   type="number"
                   min={0}
                   value={form.tuitionAmountPaid}
-                  onChange={(e) => setForm({ ...form, tuitionAmountPaid: Number(e.target.value) })}
+                  onChange={(e) => {
+                    const paid = Number(e.target.value);
+                    const due = Number(form.tuitionAmountDue) || 0;
+                    const nextStatus: TuitionStatus =
+                      due > 0 && paid >= due ? 'مدفوع' : paid > 0 ? 'جزئي' : 'غير مدفوع';
+                    setForm({ ...form, tuitionAmountPaid: paid, tuitionStatus: nextStatus });
+                  }}
                   className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
                 />
               </div>
@@ -2290,136 +2925,54 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             </div>
           </div>
 
-          {/* Day-1 Competitive Edge: First Session Fingerprint & Initial Diagnostic */}
-          <div className="bg-[#FAF5EB] border border-[#9E7221]/40 rounded-xl p-4 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-[#9E7221]" />
-                <div>
-                  <p className="text-xs font-bold text-[#0F1E2E]">
-                    بصمة الحصة الأولى والتشخيص الأولي (ميزة تنافسية فورية من أول يوم)
-                  </p>
-                  <p className="text-[11px] text-[#4A5568]">
-                    تظهر فوراً في ملف الطالب وبوابته وبطاقته الرقمية، وتجهز رسالة ترحيب لولي الأمر بضغطة زر.
-                  </p>
-                </div>
-              </div>
-              <label className="inline-flex items-center gap-2 text-xs font-bold text-[#0B3B32] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={form.enableDayOne}
-                  onChange={(e) => setForm({ ...form, enableDayOne: e.target.checked })}
-                  className="accent-[#0B3B32] w-4 h-4"
-                />
-                <span>إنشاء بطاقة الترحيب والتشخيص الأولي</span>
-              </label>
-            </div>
-
-            {form.enableDayOne && (
-              <div className="space-y-3 pt-2 border-t border-[#9E7221]/25">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-bold text-[#334155] mb-1.5">
-                      حضور الحصة الأولى
-                    </label>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(['حضر', 'اعتذر', 'غاب'] as const).map((st) => (
-                        <button
-                          key={st}
-                          type="button"
-                          onClick={() => setForm({ ...form, dayOneAttendance: st })}
-                          className={`px-3 py-1.5 rounded-lg border text-xs font-bold cursor-pointer ${
-                            form.dayOneAttendance === st
-                              ? 'bg-[#0B3B32] text-white border-[#0B3B32]'
-                              : 'bg-white text-[#334155] border-[#D8D1C4]'
-                          }`}
-                        >
-                          {st === 'حضر' ? 'حضر الحصة الأولى' : st}
-                        </button>
-                      ))}
-                    </div>
+          {(() => {
+            const chosenGrp = groupsForSelectedGrade.find((g) => g.id === form.primaryGroupId);
+            if (!chosenGrp) return null;
+            const grpSlots =
+              chosenGrp.scheduleDays && chosenGrp.scheduleDays.length > 0
+                ? chosenGrp.scheduleDays.map((s) => `${s.day} (${s.timeSlot})`).join(' · ')
+                : `${chosenGrp.dayOfWeek} (${chosenGrp.timeSlot})`;
+            const baseFee = Number(chosenGrp.monthlyFee) || 0;
+            const extras = Array.isArray(chosenGrp.extraFeeItems) ? chosenGrp.extraFeeItems : [];
+            const totalFee = computeGroupTotalFee(chosenGrp);
+            return (
+              <div className="bg-[#FAF8F5] border border-[#0B3B32]/25 rounded-xl p-3.5 space-y-2">
+                <p className="text-xs font-extrabold text-[#0B3B32]">
+                  ما سيتم تحديده تلقائياً للطالب عند الحفظ:
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                  <div className="bg-white border border-[#E5E0D5] rounded-lg px-3 py-2">
+                    <span className="text-[10px] text-[#64748B] block">الصف والمجموعة</span>
+                    <strong className="text-[#0F1E2E]">
+                      {chosenGrp.gradeLevel} — {chosenGrp.title}
+                    </strong>
                   </div>
-
-                  <div>
-                    <label className="block text-[11px] font-bold text-[#334155] mb-1.5">
-                      الانطباع والتفاعل المبدئي
-                    </label>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(['تفاعل ممتاز', 'تفاعل جيد', 'يحتاج تشجيع'] as const).map((eng) => (
-                        <button
-                          key={eng}
-                          type="button"
-                          onClick={() => setForm({ ...form, dayOneEngagement: eng })}
-                          className={`px-3 py-1.5 rounded-lg border text-xs font-bold cursor-pointer ${
-                            form.dayOneEngagement === eng
-                              ? 'bg-[#9E7221] text-white border-[#9E7221]'
-                              : 'bg-white text-[#334155] border-[#D8D1C4]'
-                          }`}
-                        >
-                          {eng}
-                        </button>
-                      ))}
-                    </div>
+                  <div className="bg-white border border-[#E5E0D5] rounded-lg px-3 py-2">
+                    <span className="text-[10px] text-[#64748B] block">الأيام والمواعيد</span>
+                    <strong className="text-[#0F1E2E]">{grpSlots}</strong>
+                  </div>
+                  <div className="bg-white border border-[#E5E0D5] rounded-lg px-3 py-2">
+                    <span className="text-[10px] text-[#64748B] block">المصروفات المحددة</span>
+                    <strong className="font-mono text-[#0D6E52] tabular-nums">
+                      {totalFee} ج.م
+                    </strong>
+                    {extras.length > 0 && (
+                      <span className="text-[10px] text-[#64748B] block">
+                        ({baseFee} أساسي + {extras.map((ex) => `${ex.name} ${ex.amount}`).join(' + ')})
+                      </span>
+                    )}
                   </div>
                 </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-[#334155] mb-1.5">
-                    أول نقطة تركيز وتحسين للطالب
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={200}
-                    value={form.dayOneFocusTopic}
-                    onChange={(e) => setForm({ ...form, dayOneFocusTopic: e.target.value })}
-                    placeholder="مثال: تأسيس العمليات الجبرية وحل المسائل اللفظية"
-                    className="w-full px-3.5 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs font-semibold"
-                  />
-                  {(() => {
-                    const teacherForForm =
-                      teacherProfiles.find((tp) => tp.id === form.sheetTeacherId) ||
-                      activeSheetTeacher;
-                    const subj = teacherForForm?.subject || scopedTeacher?.subject || '';
-                    const chips = FOCUS_SUGGESTIONS_BY_SUBJECT[subj] || [
-                      'تأسيس الأساسيات وحل التدريبات المتدرجة',
-                      'سرعة الحل والمراجعة الدورية بعد كل حصة',
-                    ];
-                    return (
-                      <div className="flex flex-wrap gap-1.5 mt-2">
-                        {chips.map((chip) => (
-                          <button
-                            key={chip}
-                            type="button"
-                            onClick={() => setForm({ ...form, dayOneFocusTopic: chip })}
-                            className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
-                              form.dayOneFocusTopic === chip
-                                ? 'bg-[#0F1E2E] text-white border-[#0F1E2E]'
-                                : 'bg-white text-[#4A5568] border-[#D8D1C4] hover:border-[#0B3B32]'
-                            }`}
-                          >
-                            {chip}
-                          </button>
-                        ))}
-                      </div>
-                    );
-                  })()}
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-[#334155] mb-1">
-                    رسالة الترحيب والتوجيه الأولى لولي الأمر والطالب (اختياري)
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={400}
-                    value={form.dayOneWelcomeNote}
-                    onChange={(e) => setForm({ ...form, dayOneWelcomeNote: e.target.value })}
-                    placeholder="بداية مبشرة، نبدأ معاً بخطة متابعة أسبوعية لضمان التفوق..."
-                    className="w-full px-3.5 py-2 bg-white border border-[#D8D1C4] rounded-lg text-xs"
-                  />
-                </div>
               </div>
-            )}
+            );
+          })()}
+
+          {/* Welcome Notice: generated automatically on first attendance */}
+          <div className="bg-[#ECFDF5]/60 border border-[#A7F3D0] rounded-xl p-3.5 flex items-start gap-2.5">
+            <Sparkles className="w-4 h-4 text-[#0D6E52] shrink-0 mt-0.5" />
+            <p className="text-xs text-[#065F46] leading-relaxed">
+              تُجهّز رسالة الترحيب لولي الأمر تلقائياً من قالب الترحيب القابل للتعديل داخل شاشة «التنبيهات» فور تسجيل أول حضور فعلي للطالب في أي حصة (بحالة «جديد» دون إرسال تلقائي).
+            </p>
           </div>
 
           {saveError && (
@@ -2478,6 +3031,18 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setYearSectionTab('leaderboard')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              yearSectionTab === 'leaderboard'
+                ? 'bg-[#0F1E2E] text-white'
+                : 'bg-[#FAF8F5] text-[#334155] border border-[#D8D1C4] hover:border-[#0F1E2E]'
+            }`}
+          >
+            <Award className="w-4 h-4 text-[#D4AF37]" />
+            <span>لوحة الترتيب والجوائز</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setYearSectionTab('roster')}
             className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
               yearSectionTab === 'roster'
@@ -2491,19 +3056,59 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         </div>
       </div>
 
-      {yearSectionTab === 'months' ? (
+      {yearSectionTab === 'leaderboard' ? (
+        <GroupLeaderboardPanel
+          students={activeGradeStudents}
+          groups={groups}
+          sessions={sessions}
+          records={records}
+          enrollmentCards={enrollmentCards}
+          registrations={registrations}
+          studentLinks={studentLinks}
+          scopedTeacher={scopedTeacher}
+          activeSheetTeacherId={effectiveSheetTeacherId}
+          gradeFilter={gradeFilter}
+          methodology={methodology}
+          selectedMonthPrefix={selectedMonthPrefix}
+          selectedMonthName={selectedMonthName}
+          selectedMonthTargetYear={selectedMonthTargetYear}
+          auditActor={auditActor}
+          ownerId={ownerId}
+          awardTemplate={activeTemplates?.awardTemplate}
+          teacherName={activeSheetTeacher?.name || scopedTeacher?.name}
+          onOpenStudentProfile={(studentId) => {
+            setYearSectionTab('roster');
+            setDossierTab('profile');
+            setSelectedStudentId(studentId);
+          }}
+        />
+      ) : yearSectionTab === 'months' ? (
         <div className="space-y-4">
           {/* Month Filter + Export + Quick Session Launch */}
           <div className="bg-white border border-[#E5E0D5] rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-[#64748B] absolute right-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={monthSearch}
-                onChange={(e) => setMonthSearch(e.target.value)}
-                placeholder={`ابحث عن طالب بالكود أو الاسم داخل شهر ${selectedMonthName}...`}
-                className="w-full pr-10 pl-4 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
-              />
+            <div className="flex flex-1 flex-col sm:flex-row gap-2">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-[#64748B] absolute right-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={monthSearch}
+                  onChange={(e) => setMonthSearch(e.target.value)}
+                  placeholder={`ابحث عن طالب بالكود أو الاسم داخل شهر ${selectedMonthName}...`}
+                  className="w-full pr-10 pl-4 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
+                />
+              </div>
+              <select
+                value={riskStatusFilter}
+                onChange={(e) => setRiskStatusFilter(e.target.value as 'الكل' | StudentRiskStatus)}
+                className="px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-semibold text-[#0F1E2E]"
+              >
+                <option value="الكل">كل حالات المتابعة</option>
+                {STUDENT_RISK_STATUSES.map((st) => (
+                  <option key={st} value={st}>
+                    الحالة: {st}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {onOpenAttendanceSheet && (
@@ -2532,6 +3137,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                   'اسم الطالب',
                   'الصف الدراسي',
                   'المجموعة',
+                  'الحالة',
                   'الشهر',
                   'عدد الحصص',
                   'حاضر',
@@ -2553,6 +3159,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                     st.fullName,
                     st.gradeLevel,
                     st.groupName,
+                    analysisEvalByStudentId.get(st.id)?.status || 'مستقر',
                     `${selectedMonthName} ${selectedMonthTargetYear}`,
                     mm?.totalSessions ?? 0,
                     mm?.attendedCount ?? 0,
@@ -2656,6 +3263,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                   <thead>
                     <tr className="bg-[#F7F4EE] border-b border-[#E5E0D5] text-xs font-semibold text-[#4A5568]">
                       <th className="py-3 px-3">الكود والطالب</th>
+                      <th className="py-3 px-3">الحالة</th>
                       <th className="py-3 px-3">
                         {getCriterionLabel(methodology, 'attendance', 'الحضور')}
                       </th>
@@ -2676,6 +3284,9 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                   <tbody className="divide-y divide-[#E5E0D5] text-xs">
                     {monthTabFilteredStudents.map((st) => {
                       const mm = monthlyMetricsByStudentId.get(st.id);
+                      const riskEval = analysisEvalByStudentId.get(st.id);
+                      const riskStyle = getRiskStatusStyle(riskEval?.status || 'مستقر');
+                      const isAnalyzingRow = analyzingStudentId === st.id;
                       const pct = mm?.overallLevelPercent ?? null;
                       const tier =
                         pct !== null ? getPercentageTierLabel(pct, methodology.thresholds) : null;
@@ -2685,20 +3296,39 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
                       const teacherObj =
                         teacherProfiles.find((tp) => tp.id === st.teacherId) || activeSheetTeacher;
-                      const shareUrl = buildScorecardShareUrl(
-                        st.id,
-                        inferTermForMonthLabel(selectedMonthName),
-                        selectedMonthName
-                      );
-                      const waText = buildCustomMonthlyParentReportText({
-                        student: st,
-                        teacher: teacherObj,
-                        metrics: mm,
-                        monthName: selectedMonthName,
-                        targetYear: selectedMonthTargetYear,
-                        methodology,
-                        shareUrl,
-                      });
+                      const shareUrl = st.parentPortalToken
+                        ? buildParentPortalUrl(st.parentPortalToken)
+                        : buildScorecardShareUrl(
+                            st.id,
+                            inferTermForMonthLabel(selectedMonthName),
+                            selectedMonthName
+                          );
+                      const useCustomReport =
+                        Boolean(activeTemplates?.reportTemplate?.trim()) &&
+                        activeTemplates?.reportTemplate?.trim() !==
+                          DEFAULT_TEACHER_TEMPLATES.reportTemplate;
+                      const waText = useCustomReport
+                        ? renderCenterTemplate(activeTemplates?.reportTemplate, {
+                            studentName: st.fullName,
+                            groupName: st.groupName,
+                            teacherName: teacherObj?.name || 'المعلم',
+                            date: todayIsoDate(),
+                            gradeLevel: st.gradeLevel,
+                            attendancePercent: mm?.attendancePercent ?? null,
+                            examAvgPercent: mm?.examAvgPercent ?? null,
+                            homeworkPercent: mm?.homeworkPercent ?? null,
+                            feesStatus: st.tuitionStatus,
+                            portalLink: shareUrl,
+                          })
+                        : buildCustomMonthlyParentReportText({
+                            student: st,
+                            teacher: teacherObj,
+                            metrics: mm,
+                            monthName: selectedMonthName,
+                            targetYear: selectedMonthTargetYear,
+                            methodology,
+                            shareUrl,
+                          });
                       const waHref = buildCenterWhatsAppLink(st.parentPhone || '', waText);
 
                       return (
@@ -2722,6 +3352,15 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                             <div className="text-[11px] text-[#64748B] mt-0.5">
                               {st.gradeLevel} · {st.groupName}
                             </div>
+                          </td>
+
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-lg border text-[11px] font-bold whitespace-nowrap ${riskStyle.badgeClass}`}
+                              title={riskEval?.reasons.join(' · ') || ''}
+                            >
+                              {riskStyle.label}
+                            </span>
                           </td>
 
                           <td className="py-3 px-3 whitespace-nowrap">
@@ -2860,6 +3499,48 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
                           <td className="py-3 px-3 whitespace-nowrap">
                             <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={Boolean(analyzingStudentId)}
+                                onClick={() => void handleRunStudentAnalysis(st, true)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FAF5EB] border border-[#9E7221]/45 text-[#8A641E] text-[11px] font-bold rounded-lg hover:bg-[#F3ECD9] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                title="تحليل وإعادة تحليل حالة الطالب"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${isAnalyzingRow ? 'animate-spin' : ''}`} />
+                                <span>{isAnalyzingRow ? 'جاري...' : 'إعادة تحليل'}</span>
+                              </button>
+                              {(() => {
+                                const stateRec = findMonthlyReportStateRecord(
+                                  records,
+                                  st.id,
+                                  selectedMonthTargetYear,
+                                  selectedMonthNumber
+                                );
+                                const monthReportState = parseMonthlyReportTeacherState(stateRec);
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setReportWorkbenchTarget({
+                                        student: st,
+                                        monthName: selectedMonthName,
+                                        year: selectedMonthTargetYear,
+                                      })
+                                    }
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold rounded-lg border cursor-pointer whitespace-nowrap ${
+                                      monthReportState.isLocked
+                                        ? 'bg-[#FEF3C7] border-[#F59E0B]/50 text-[#92400E]'
+                                        : 'bg-[#FAF5EB] border-[#9E7221]/45 text-[#8A641E] hover:bg-[#F3ECD9]'
+                                    }`}
+                                    title="مراجعة واعتماد وإقفال التقرير الشهري لولي الأمر"
+                                  >
+                                    <BarChart3 className="w-3.5 h-3.5" />
+                                    <span>
+                                      {monthReportState.isLocked ? 'التقرير (مقفل)' : 'التقرير الشهري'}
+                                    </span>
+                                  </button>
+                                );
+                              })()}
                               <a
                                 href={buildPortalUrl({
                                   scorecard: st.id,
@@ -2874,13 +3555,51 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                                 title="فتح التقرير الرقمي في صفحة جديدة"
                               >
                                 <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
-                                <span>التقرير</span>
+                                <span>البطاقة الرقمية</span>
                                 <ExternalLink className="w-3 h-3 opacity-80" />
                               </a>
+                              <button
+                                type="button"
+                                disabled={busyPortalStudentId === st.id}
+                                onClick={() => void handleCopyParentPortalLink(st)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-bold rounded-lg hover:border-[#0B3B32] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                title="نسخ رابط تقرير ولي الأمر المباشر (بدون تسجيل دخول)"
+                              >
+                                {copiedPortalStudentId === st.id ? (
+                                  <Check className="w-3.5 h-3.5 text-[#0D6E52]" />
+                                ) : (
+                                  <Link2 className="w-3.5 h-3.5 text-[#9E7221]" />
+                                )}
+                                <span>{copiedPortalStudentId === st.id ? 'تم النسخ ✓' : 'نسخ اللينك'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyPortalStudentId === st.id}
+                                onClick={() => void handleRegenerateParentPortalLink(st)}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#4A5568] text-[11px] font-semibold rounded-lg hover:text-[#B91C1C] hover:border-[#FECACA] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                title="إعادة توليد اللينك وإيقاف اللينك القديم"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                <span>إعادة توليد اللينك</span>
+                              </button>
                               <a
                                 href={waHref}
                                 target="_blank"
                                 rel="noopener noreferrer"
+                                onClick={() => {
+                                  if (!st.parentPortalToken) {
+                                    void ensureStudentParentPortalToken({
+                                      student: st,
+                                      sessions,
+                                      records,
+                                      groups,
+                                      teacherProfiles,
+                                      parentAlerts,
+                                      skipRecentAlertSync: isManagerOnly,
+                                      auditActor,
+                                    });
+                                  }
+                                }}
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#ECFDF5] border border-[#0D6E52]/30 text-[#0D6E52] text-[11px] font-bold rounded-lg hover:bg-[#D1FAE5]"
                                 title="إرسال تقرير الشهر لولي الأمر عبر واتساب"
                               >
@@ -3163,6 +3882,29 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                                 </a>
                               <button
                                 type="button"
+                                disabled={busyPortalStudentId === s.id}
+                                onClick={() => void handleCopyParentPortalLink(s)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-[11px] font-bold rounded-lg hover:border-[#0B3B32] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                title="نسخ رابط ولي الأمر المباشر"
+                              >
+                                {copiedPortalStudentId === s.id ? (
+                                  <Check className="w-3.5 h-3.5 text-[#0D6E52]" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5 text-[#9E7221]" />
+                                )}
+                                <span>{copiedPortalStudentId === s.id ? 'تم النسخ' : 'نسخ اللينك'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyPortalStudentId === s.id}
+                                onClick={() => void handleRegenerateParentPortalLink(s)}
+                                className="p-1.5 text-[#4A5568] hover:text-[#B91C1C] hover:bg-[#FEF2F2] rounded cursor-pointer"
+                                title="إعادة توليد اللينك وإيقاف القديم"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => openEdit(s)}
                                 className="p-1.5 text-[#4A5568] hover:text-[#0F1E2E] hover:bg-[#F3F0EA] rounded cursor-pointer"
                                 title="تعديل الطالب"
@@ -3211,6 +3953,20 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setReportWorkbenchTarget({
+                      student: selectedStudent,
+                      monthName: selectedMonthName,
+                      year: selectedMonthTargetYear,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FAF5EB] border border-[#9E7221]/50 text-[#8A641E] text-xs font-bold rounded-lg hover:bg-[#F3ECD9] cursor-pointer whitespace-nowrap"
+                >
+                  <BarChart3 className="w-3.5 h-3.5" />
+                  <span>إدارة التقرير الشهري وإقفاله</span>
+                </button>
                 <a
                   href={buildPortalUrl({
                     scorecard: selectedStudent.id,
@@ -3222,9 +3978,73 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0B3B32] text-white text-xs font-semibold rounded-lg hover:bg-[#134E42] whitespace-nowrap"
                 >
                   <BarChart3 className="w-3.5 h-3.5 text-[#F5D08A]" />
-                  <span>عرض التقرير الرقمي الشهري</span>
+                  <span>عرض البطاقة الرقمية</span>
                   <ExternalLink className="w-3 h-3 opacity-80" />
                 </a>
+                <button
+                  type="button"
+                  disabled={busyPortalStudentId === selectedStudent.id}
+                  onClick={() => void handleCopyParentPortalLink(selectedStudent)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#D8D1C4] text-[#0F1E2E] text-xs font-bold rounded-lg hover:border-[#0B3B32] cursor-pointer whitespace-nowrap"
+                >
+                  {copiedPortalStudentId === selectedStudent.id ? (
+                    <Check className="w-3.5 h-3.5 text-[#0D6E52]" />
+                  ) : (
+                    <Link2 className="w-3.5 h-3.5 text-[#9E7221]" />
+                  )}
+                  <span>
+                    {copiedPortalStudentId === selectedStudent.id
+                      ? 'تم نسخ اللينك ✓'
+                      : 'نسخ اللينك'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busyPortalStudentId === selectedStudent.id}
+                  onClick={() => void handleRegenerateParentPortalLink(selectedStudent)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FAF8F5] border border-[#D8D1C4] text-[#4A5568] text-xs font-semibold rounded-lg hover:text-[#B91C1C] hover:border-[#FECACA] cursor-pointer whitespace-nowrap"
+                  title="إيقاف الرابط السابق وإنشاء رابط جديد غير قابل للتخمين"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>إعادة توليد اللينك</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingManualCard}
+                  onClick={async () => {
+                    if (syncingManualCard) return;
+                    setSyncingManualCard(true);
+                    setManualCardNotice(null);
+                    try {
+                      const updated = await syncStudentsProgressToCards({
+                        targetStudentIds: [selectedStudent.id],
+                        students,
+                        sessions,
+                        records,
+                        parentAlerts,
+                        registrations,
+                        groups,
+                        teacherProfiles,
+                        skipRecentAlertSync: isManagerOnly,
+                      });
+                      setManualCardNotice(
+                        updated > 0
+                          ? `تم تحديث بطاقة الطالب «${selectedStudent.fullName}» يدوياً.`
+                          : `بطاقة الطالب «${selectedStudent.fullName}» محدّثة بالفعل.`
+                      );
+                    } finally {
+                      setSyncingManualCard(false);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                    cfg.cardUpdateMode === 'manual'
+                      ? 'bg-[#0F1E2E] text-white border-[#0F1E2E] hover:bg-[#1A2F45]'
+                      : 'bg-white text-[#0F1E2E] border-[#D8D1C4] hover:bg-[#FAF8F5]'
+                  }`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingManualCard ? 'animate-spin' : ''}`} />
+                  <span>{syncingManualCard ? 'جاري التحديث...' : 'تحديث بطاقة الطالب'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={openQuickHonorForm}
@@ -3239,6 +4059,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                     setSelectedStudentId(null);
                     setShowHonorQuick(false);
                     setHonorSavedNotice(null);
+                    setManualCardNotice(null);
                   }}
                   className="p-1.5 text-[#64748B] hover:text-[#0F1E2E] cursor-pointer"
                 >
@@ -3246,6 +4067,19 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 </button>
               </div>
             </div>
+
+            {manualCardNotice && (
+              <div className="p-2.5 rounded-lg bg-[#ECFDF5] border border-[#A7F3D0] text-xs font-semibold text-[#0D6E52] flex items-center justify-between gap-2">
+                <span>{manualCardNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setManualCardNotice(null)}
+                  className="text-[#0D6E52] hover:opacity-75 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
 
             {/* Dossier Sub-Tabs: Profile vs Analysis */}
             <div className="flex items-center gap-2 border-b border-[#E5E0D5] pb-3">
@@ -3697,11 +4531,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             )}
 
             {selectedStudent.dayOneFocusTopic && (
-              <div className="p-4 rounded-xl bg-[#ECFDF5]/60 border border-[#0D6E52]/25 space-y-2.5">
+              <div className="p-4 rounded-xl bg-[#FAF8F5] border border-[#E5E0D5] space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-[#0B3B32] inline-flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4 text-[#9E7221]" />
-                    <span>بصمة الحصة الأولى والتشخيص الأولي</span>
+                  <span className="text-xs font-bold text-[#0F1E2E]">
+                    ملاحظة التسجيل المبدئي (سجل سابق)
                   </span>
                   {selectedStudent.dayOneRecordedDate && (
                     <span className="text-[11px] font-mono text-[#64748B] tabular-nums">
@@ -3709,52 +4542,17 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="text-xs text-[#0F1E2E] space-y-1">
+                <div className="text-xs text-[#334155] space-y-1">
                   <p>
-                    <strong className="text-[#065F46]">أول نقطة تركيز:</strong>{' '}
+                    <strong className="text-[#065F46]">نقطة التركيز:</strong>{' '}
                     {selectedStudent.dayOneFocusTopic}
                   </p>
-                  <p className="text-[#334155]">
-                    <strong>حضور البداية:</strong> {selectedStudent.dayOneAttendance || 'حضر'} ·{' '}
-                    <strong>التفاعل المبدئي:</strong> {selectedStudent.dayOneEngagement || 'تفاعل جيد'}
-                  </p>
                   {selectedStudent.dayOneWelcomeNote && (
-                    <p className="text-[#4A5568] bg-white/80 p-2 rounded-lg border border-[#E5E0D5]">
+                    <p className="text-[#4A5568] bg-white p-2 rounded-lg border border-[#E5E0D5]">
                       {selectedStudent.dayOneWelcomeNote}
                     </p>
                   )}
                 </div>
-                {(() => {
-                  const adapted = adaptFirestoreStudentToScorecard({
-                    student: selectedStudent,
-                    teacher:
-                      teacherProfiles.find((tp) => tp.id === selectedStudent.teacherId) ||
-                      activeSheetTeacher,
-                    teacherProfiles,
-                    sessions,
-                    records,
-                  });
-                  const shareUrl = buildScorecardShareUrl(
-                    adapted.student.id,
-                    adapted.term,
-                    adapted.monthLabel
-                  );
-                  const waHref = buildCenterWhatsAppLink(
-                    selectedStudent.parentPhone || '',
-                    buildDayOneWelcomeWhatsAppText(adapted.student, adapted.teacher, shareUrl)
-                  );
-                  return (
-                    <a
-                      href={waHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0D6E52] text-white text-[11px] font-bold rounded-lg hover:bg-[#0B5942]"
-                    >
-                      <MessageCircle className="w-3.5 h-3.5" />
-                      <span>إرسال بطاقة الحصة الأولى لولي الأمر (واتساب)</span>
-                    </a>
-                  );
-                })()}
               </div>
             )}
 
@@ -4001,6 +4799,24 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         </>
       )}
 
+      {reportWorkbenchTarget && (
+        <MonthlyParentReportWorkbench
+          student={reportWorkbenchTarget.student}
+          sessions={sessions}
+          records={records}
+          groups={groups}
+          teacherProfiles={teacherProfiles}
+          parentAlerts={parentAlerts}
+          methodology={methodology}
+          teacherId={methodologyTargetTeacherId}
+          ownerId={ownerId}
+          auditActor={auditActor}
+          isManagerOnly={isManagerOnly}
+          initialMonthName={reportWorkbenchTarget.monthName || selectedMonthName}
+          initialYear={reportWorkbenchTarget.year || selectedMonthTargetYear}
+          onClose={() => setReportWorkbenchTarget(null)}
+        />
+      )}
     </div>
   );
 };

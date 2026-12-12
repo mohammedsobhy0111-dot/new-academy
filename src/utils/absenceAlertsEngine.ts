@@ -14,13 +14,19 @@ import {
   type NormalizedAttendance,
   type NormalizedAttendanceStatus,
   type NormalizedSession,
+  type ResolvedCenterAssistantConfig,
   type SessionAttendanceStatus,
   type Student,
   type TeacherProfile,
 } from '../types';
+import {
+  ASSISTANT_CONFIG_DEFAULTS,
+  renderAssistantTemplate,
+  resolveAssistantConfig,
+} from './assistantConfig';
 
-export const ABSENCE_LOOKBACK_DAYS = 14;
-export const ABSENCE_ALERT_THRESHOLD = 3;
+export const ABSENCE_LOOKBACK_DAYS = ASSISTANT_CONFIG_DEFAULTS.absencePeriodDays;
+export const ABSENCE_ALERT_THRESHOLD = ASSISTANT_CONFIG_DEFAULTS.absenceThreshold;
 
 export function sanitizeFirestoreId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
@@ -55,12 +61,16 @@ export function subtractIsoDays(isoDate: string, days: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
-export function get14DayPeriodWindow(referenceDate?: string): {
+export function get14DayPeriodWindow(
+  referenceDate?: string,
+  lookbackDays?: number
+): {
   periodStart: string;
   periodEnd: string;
 } {
+  const days = Math.max(1, Math.round(lookbackDays ?? ASSISTANT_CONFIG_DEFAULTS.absencePeriodDays));
   const periodEnd = referenceDate || getLocalTodayIso();
-  const periodStart = subtractIsoDays(periodEnd, ABSENCE_LOOKBACK_DAYS - 1);
+  const periodStart = subtractIsoDays(periodEnd, days - 1);
   return { periodStart, periodEnd };
 }
 
@@ -427,6 +437,49 @@ function sameStringArray(a: string[], b: string[]): boolean {
   return true;
 }
 
+function computeStudentConsecutiveAbsencesMap(
+  classSessions: ClassSession[],
+  normalizedAttendance: NormalizedAttendance[],
+  normalizedSessions: NormalizedSession[]
+): Map<string, number> {
+  const sessionDateById = new Map(normalizedSessions.map((s) => [s.id, s.date || '']));
+  const timelineByStudent = new Map<string, Array<{ date: string; absent: boolean }>>();
+
+  normalizedAttendance.forEach((att) => {
+    const dt = (att.date || sessionDateById.get(att.session_id) || '').trim().slice(0, 10);
+    if (!dt) return;
+    const list = timelineByStudent.get(att.student_id) || [];
+    list.push({ date: dt, absent: att.status === 'غايب' });
+    timelineByStudent.set(att.student_id, list);
+  });
+
+  classSessions.forEach((cs) => {
+    const dt = (cs.sessionDate || '').trim().slice(0, 10);
+    if (!dt) return;
+    cs.entries.forEach((entry) => {
+      const list = timelineByStudent.get(entry.studentId) || [];
+      const attStr = String(entry.attendance || '').trim();
+      const alreadyAtDate = list.some((x) => x.date === dt);
+      if (!alreadyAtDate) {
+        list.push({ date: dt, absent: attStr === 'غاب' || attStr === 'غايب' });
+        timelineByStudent.set(entry.studentId, list);
+      }
+    });
+  });
+
+  const result = new Map<string, number>();
+  timelineByStudent.forEach((events, sid) => {
+    events.sort((a, b) => b.date.localeCompare(a.date));
+    let streak = 0;
+    for (const ev of events) {
+      if (ev.absent) streak += 1;
+      else break;
+    }
+    result.set(sid, streak);
+  });
+  return result;
+}
+
 export async function reconcile14DayAbsenceAlerts(params: {
   normalizedSessions: NormalizedSession[];
   normalizedAttendance: NormalizedAttendance[];
@@ -436,6 +489,7 @@ export async function reconcile14DayAbsenceAlerts(params: {
   groups: ClassGroup[];
   teacherProfiles: TeacherProfile[];
   scopedTeacherId?: string | null;
+  assistantConfig?: ResolvedCenterAssistantConfig;
   ownerId: string;
 }): Promise<ReconcileAlertsResult> {
   const {
@@ -447,10 +501,21 @@ export async function reconcile14DayAbsenceAlerts(params: {
     groups,
     teacherProfiles,
     scopedTeacherId,
+    assistantConfig,
     ownerId,
   } = params;
 
-  const { periodStart, periodEnd } = get14DayPeriodWindow();
+  const cfg = assistantConfig || resolveAssistantConfig(null);
+  if (!cfg.enableAttendanceAlerts) {
+    return {
+      createdCount: 0,
+      updatedCount: 0,
+      backfilledSessionsCount: 0,
+      aiFailedCount: 0,
+    };
+  }
+
+  const { periodStart, periodEnd } = get14DayPeriodWindow(undefined, cfg.absencePeriodDays);
   const { summaries, sessionsNeedingBackfill } = compute14DayStudentAbsences({
     normalizedSessions,
     normalizedAttendance,
@@ -462,7 +527,7 @@ export async function reconcile14DayAbsenceAlerts(params: {
     periodEnd,
   });
 
-  // 1. Backfill normalized sessions & attendance tables for 14-day class_sessions
+  // 1. Backfill normalized sessions & attendance tables for period class_sessions
   let backfilledSessionsCount = 0;
   if (sessionsNeedingBackfill.length > 0) {
     const existingSessIds = new Set(normalizedSessions.map((s) => s.id));
@@ -499,9 +564,17 @@ export async function reconcile14DayAbsenceAlerts(params: {
     }
   }
 
-  // 2. Reconcile students with >= 3 absences in last 14 days
+  const consecutiveMap = cfg.consecutiveAbsenceAlertEnabled
+    ? computeStudentConsecutiveAbsencesMap(classSessions, normalizedAttendance, normalizedSessions)
+    : new Map<string, number>();
+
+  // 2. Reconcile students matching threshold OR consecutive absences rule
   const candidates = summaries.filter((s) => {
-    if (s.absenceCount < ABSENCE_ALERT_THRESHOLD) return false;
+    const streak = consecutiveMap.get(s.studentId) || 0;
+    const meetsCount = s.absenceCount >= cfg.absenceThreshold;
+    const meetsStreak =
+      cfg.consecutiveAbsenceAlertEnabled && streak >= cfg.consecutiveAbsenceThreshold;
+    if (!meetsCount && !meetsStreak) return false;
     if (scopedTeacherId && s.teacherId && s.teacherId !== scopedTeacherId) return false;
     return true;
   });
@@ -513,6 +586,42 @@ export async function reconcile14DayAbsenceAlerts(params: {
   if (candidates.length === 0) {
     return { createdCount, updatedCount, backfilledSessionsCount, aiFailedCount };
   }
+
+  const studentGradeMap = new Map(students.map((st) => [st.id, st.gradeLevel]));
+
+  const buildAlertMessage = async (
+    cand: Student14DayAbsenceSummary
+  ): Promise<{ message: string; aiStatus: string }> => {
+    if (cfg.messageMode === 'template') {
+      return {
+        message: renderAssistantTemplate(cfg.messageTemplate, {
+          studentName: cand.studentName,
+          count: cand.absenceCount,
+          ruleTitle: 'الغياب',
+          groupName: cand.groupName,
+          teacherName: cand.teacherName,
+          periodDays: cfg.absencePeriodDays,
+          dates: cand.dates,
+          threshold: cfg.absenceThreshold,
+          gradeLevel: studentGradeMap.get(cand.studentId) || '',
+        }),
+        aiStatus: 'ok',
+      };
+    }
+
+    const aiRes = await requestAbsenceMessageFromServer({
+      studentName: cand.studentName,
+      groupName: cand.groupName,
+      teacherName: cand.teacherName,
+      absenceCount: cand.absenceCount,
+      dates: cand.dates,
+    });
+    if (aiRes.ok) {
+      return { message: aiRes.message, aiStatus: 'ok' };
+    }
+    aiFailedCount += 1;
+    return { message: '', aiStatus: 'failed' };
+  };
 
   const writeOperations: Array<
     | {
@@ -559,23 +668,10 @@ export async function reconcile14DayAbsenceAlerts(params: {
       let nextMessage = openAlert.message || '';
       let nextAiStatus = openAlert.ai_status || (nextMessage ? 'ok' : 'failed');
 
-      if (datesChanged || countChanged) {
-        const aiRes = await requestAbsenceMessageFromServer({
-          studentName: cand.studentName,
-          groupName: cand.groupName,
-          teacherName: cand.teacherName,
-          absenceCount: cand.absenceCount,
-          dates: cand.dates,
-        });
-        if (aiRes.ok) {
-          nextMessage = aiRes.message;
-          nextAiStatus = 'ok';
-        } else {
-          // Keep alert numbers intact; if it previously had no message keep '' and mark failed
-          aiFailedCount += 1;
-          nextMessage = '';
-          nextAiStatus = 'failed';
-        }
+      if (datesChanged || countChanged || cfg.messageMode === 'template') {
+        const built = await buildAlertMessage(cand);
+        nextMessage = built.message;
+        nextAiStatus = built.aiStatus;
       }
 
       writeOperations.push({
@@ -611,16 +707,7 @@ export async function reconcile14DayAbsenceAlerts(params: {
       continue;
     }
 
-    const aiRes = await requestAbsenceMessageFromServer({
-      studentName: cand.studentName,
-      groupName: cand.groupName,
-      teacherName: cand.teacherName,
-      absenceCount: cand.absenceCount,
-      dates: cand.dates,
-    });
-    if (!aiRes.ok) {
-      aiFailedCount += 1;
-    }
+    const built = await buildAlertMessage(cand);
 
     const alertId = sanitizeFirestoreId(createDocId('alert'));
     writeOperations.push({
@@ -633,7 +720,7 @@ export async function reconcile14DayAbsenceAlerts(params: {
         type: 'absence',
         absence_count: cand.absenceCount,
         dates: cand.dates.slice(0, 60),
-        message: (aiRes.ok ? aiRes.message : '').slice(0, 1500),
+        message: built.message.slice(0, 1500),
         status: 'جديد' as AbsenceAlertLifecycleStatus,
         teacher_id: resolvedTeacherId,
         student_name: cand.studentName.slice(0, 120),
@@ -641,7 +728,7 @@ export async function reconcile14DayAbsenceAlerts(params: {
         teacher_name: cand.teacherName.slice(0, 120),
         period_start: periodStart,
         period_end: periodEnd,
-        ai_status: aiRes.ok ? 'ok' : 'failed',
+        ai_status: built.aiStatus,
         owner_id: ownerId,
         created_at: serverTimestamp(),
         updated_at: serverTimestamp(),

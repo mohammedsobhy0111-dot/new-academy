@@ -4,6 +4,7 @@ import {
   CALENDAR_MONTH_NAME_TO_NUMBER,
   computeStudentMonthlyMetrics,
   FIELD_LIMITS,
+  todayIsoDate,
   type AlertPriority,
   type ClassSession,
   type ParentAlert,
@@ -16,7 +17,9 @@ import {
   buildCustomMonthlyParentReportText,
   type TeacherMethodologyConfig,
 } from './methodologyConfig';
+import { buildParentPortalUrl } from './parentPortalToken';
 import { buildPortalUrl } from './portalUrls';
+import { DEFAULT_TEACHER_TEMPLATES, renderCenterTemplate } from './templatesConfig';
 
 export type CustomCriteriaAlertRule = 'off' | 'below_threshold';
 
@@ -127,6 +130,7 @@ export function compileMonthlyReportsForStudents(params: {
   methodology: TeacherMethodologyConfig;
   existingAlerts?: ParentAlert[];
   teacherId: string;
+  reportTemplate?: string;
 }): CompiledMonthlyReportItem[] {
   const {
     students,
@@ -139,6 +143,7 @@ export function compileMonthlyReportsForStudents(params: {
     methodology,
     existingAlerts = [],
     teacherId,
+    reportTemplate,
   } = params;
 
   const existingById = new Map(existingAlerts.map((a) => [a.id, a]));
@@ -158,22 +163,43 @@ export function compileMonthlyReportsForStudents(params: {
       metrics.examCount > 0 ||
       metrics.monthlyPaidAmount > 0;
 
-    const scorecardUrl = buildPortalUrl({
-      scorecard: student.id,
-      source: 'firestore',
-      month: monthName,
-      teacher: teacher?.id || student.teacherId || teacherId,
-    });
+    const scorecardUrl = student.parentPortalToken
+      ? buildParentPortalUrl(student.parentPortalToken)
+      : buildPortalUrl({
+          scorecard: student.id,
+          source: 'firestore',
+          month: monthName,
+          teacher: teacher?.id || student.teacherId || teacherId,
+        });
 
-    const message = buildCustomMonthlyParentReportText({
-      student,
-      teacher,
-      metrics,
-      monthName,
-      targetYear: year,
-      methodology,
-      shareUrl: scorecardUrl,
-    }).slice(0, FIELD_LIMITS.alertMessageMax);
+    const useCustomReportTemplate =
+      Boolean(reportTemplate && reportTemplate.trim()) &&
+      reportTemplate?.trim() !== DEFAULT_TEACHER_TEMPLATES.reportTemplate;
+
+    const message = (
+      useCustomReportTemplate
+        ? renderCenterTemplate(reportTemplate, {
+            studentName: student.fullName,
+            groupName: student.groupName,
+            teacherName: teacher?.name || 'المعلم',
+            date: todayIsoDate(),
+            gradeLevel: student.gradeLevel,
+            attendancePercent: metrics.attendancePercent,
+            examAvgPercent: metrics.examAvgPercent,
+            homeworkPercent: metrics.homeworkPercent,
+            feesStatus: student.tuitionStatus,
+            portalLink: scorecardUrl,
+          })
+        : buildCustomMonthlyParentReportText({
+            student,
+            teacher,
+            metrics,
+            monthName,
+            targetYear: year,
+            methodology,
+            shareUrl: scorecardUrl,
+          })
+    ).slice(0, FIELD_LIMITS.alertMessageMax);
 
     const priority: AlertPriority =
       metrics.overallLevelPercent !== null && metrics.overallLevelPercent < 60
@@ -209,6 +235,7 @@ export async function queueMonthlyReportsToFirestore(params: {
   ownerId: string;
   onlyWithActivity?: boolean;
   overwriteExisting?: boolean;
+  lockedStudentIds?: Set<string>;
 }): Promise<{ queuedCount: number; skippedCount: number }> {
   const {
     items,
@@ -216,12 +243,14 @@ export async function queueMonthlyReportsToFirestore(params: {
     ownerId,
     onlyWithActivity = true,
     overwriteExisting = false,
+    lockedStudentIds,
   } = params;
 
   if (!ownerId) return { queuedCount: 0, skippedCount: items.length };
 
   const candidates = items.filter((item) => {
     if (onlyWithActivity && !item.hasMonthActivity) return false;
+    if (lockedStudentIds && lockedStudentIds.has(item.student.id)) return false;
     if (!overwriteExisting && item.existingAlert) return false;
     return true;
   });

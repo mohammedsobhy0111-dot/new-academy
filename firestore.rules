@@ -118,6 +118,10 @@ service cloud.firestore {
       return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
     }
 
+    function isValidNullableInt(data, field, minVal, maxVal) {
+      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
     function isValidOptionalTeacherIdList(data) {
       return !('assignedTeacherIds' in data) || (
         data.assignedTeacherIds is list
@@ -179,7 +183,7 @@ service cloud.firestore {
         'tuitionAmountDue', 'tuitionAmountPaid', 'attendanceNote', 'generalNote',
         'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
         'dayOneWelcomeNote', 'dayOneRecordedDate',
-        'teacherId', 'assignedTeacherIds', 'primaryGroupId',
+        'teacherId', 'assignedTeacherIds', 'primaryGroupId', 'parentPortalToken',
         'ownerId', 'createdAt', 'updatedAt'
       ])
       && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
@@ -203,6 +207,7 @@ service cloud.firestore {
       && isValidOptionalString(data, 'teacherId', 128)
       && isValidOptionalTeacherIdList(data)
       && isValidOptionalString(data, 'primaryGroupId', 128)
+      && isValidOptionalString(data, 'parentPortalToken', 128)
       && data.ownerId is string
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
@@ -216,6 +221,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'studentId', 'studentName', 'recordType', 'title',
         'score', 'maxScore', 'amount', 'statusLabel', 'dateLabel', 'notes',
+        'reportStateJson', 'isLocked',
         'teacherId', 'groupId', 'ownerId', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.studentId)
@@ -228,6 +234,8 @@ service cloud.firestore {
       && isValidOptionalString(data, 'statusLabel', 80)
       && data.dateLabel is string && data.dateLabel.size() >= 1 && data.dateLabel.size() <= 40
       && isValidOptionalString(data, 'notes', 500)
+      && isValidOptionalString(data, 'reportStateJson', 25000)
+      && (!('isLocked' in data) || data.isLocked is bool)
       && isValidOptionalString(data, 'teacherId', 128)
       && isValidOptionalString(data, 'groupId', 128)
       && data.ownerId is string
@@ -477,6 +485,9 @@ service cloud.firestore {
         'studentCode', 'monthlyDue', 'monthlyPaid', 'tuitionStatus',
         'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
         'dayOneWelcomeNote', 'dayOneRecordedDate',
+        'groupName', 'absentCount', 'recitationPercent', 'activityPercent',
+        'parentPortalToken', 'recentExamsSummary', 'feeItemsSummary',
+        'monthlyReportJson', 'reportMonthLabel', 'isReportLocked',
         'reportUpdatedAt', 'submittedAt'
       ])
       && data.roleType in ['student', 'parent']
@@ -511,6 +522,16 @@ service cloud.firestore {
       && isValidOptionalString(data, 'dayOneFocusTopic', 200)
       && isValidOptionalString(data, 'dayOneWelcomeNote', 400)
       && isValidOptionalString(data, 'dayOneRecordedDate', 40)
+      && isValidOptionalString(data, 'groupName', 100)
+      && isValidOptionalNumber(data, 'absentCount', 0, 5000)
+      && isValidOptionalNumber(data, 'recitationPercent', 0, 100)
+      && isValidOptionalNumber(data, 'activityPercent', 0, 100)
+      && isValidOptionalString(data, 'parentPortalToken', 128)
+      && isValidOptionalString(data, 'recentExamsSummary', 1200)
+      && isValidOptionalString(data, 'feeItemsSummary', 800)
+      && isValidOptionalString(data, 'monthlyReportJson', 20000)
+      && isValidOptionalString(data, 'reportMonthLabel', 60)
+      && (!('isReportLocked' in data) || data.isReportLocked is bool)
       && (!('reportUpdatedAt' in data) || data.reportUpdatedAt is timestamp)
       && data.submittedAt is timestamp;
     }
@@ -570,7 +591,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'title', 'gradeLevel', 'groupName', 'groupId', 'instructorName', 'teacherId',
         'sessionDate', 'sessionNotes', 'assessmentType', 'enabledCriteria', 'examMaxScore',
-        'entries', 'ownerId', 'createdAt', 'updatedAt'
+        'sessionStatus', 'isExtra', 'entries', 'ownerId', 'createdAt', 'updatedAt'
       ])
       && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
       && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
@@ -580,7 +601,9 @@ service cloud.firestore {
       && isValidOptionalString(data, 'teacherId', 128)
       && data.sessionDate is string && data.sessionDate.size() >= 1 && data.sessionDate.size() <= 40
       && isValidOptionalString(data, 'sessionNotes', 500)
-      && (!('assessmentType' in data) || data.assessmentType in ['حصة متابعة', 'امتحان حصة', 'تسميع', 'امتحان شامل', 'نشاط تفاعلي'])
+      && (!('assessmentType' in data) || data.assessmentType in ['حصة', 'حصة متابعة', 'امتحان حصة', 'تسميع', 'امتحان شامل', 'نشاط تفاعلي'])
+      && (!('sessionStatus' in data) || data.sessionStatus in ['جارية', 'مكتملة'])
+      && (!('isExtra' in data) || data.isExtra is bool)
       && (!('enabledCriteria' in data) || (
         data.enabledCriteria is list &&
         data.enabledCriteria.size() >= 1 &&
@@ -636,7 +659,7 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'name', 'subject', 'title', 'bio', 'highlights', 'phone', 'photoUrl',
-        'displayOrder', 'isVisible', 'hiddenBuiltInTabs', 'activeGrades', 'alertRules',
+        'displayOrder', 'isVisible', 'hiddenBuiltInTabs', 'activeGrades', 'gradeFees', 'welcomeTemplate', 'alertRules',
         'updatedBy', 'createdAt', 'updatedAt'
       ])
       && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
@@ -658,6 +681,8 @@ service cloud.firestore {
         && data.activeGrades.size() <= 15
         && (data.activeGrades.size() == 0 || (data.activeGrades[0] is string && data.activeGrades[0].size() <= 80))
       ))
+      && (!('gradeFees' in data) || (data.gradeFees is map && data.gradeFees.size() <= 15))
+      && isValidOptionalString(data, 'welcomeTemplate', 1200)
       && (!('alertRules' in data) || isValidTeacherAlertRules(data.alertRules))
       && data.updatedBy is string && data.updatedBy == request.auth.uid
       && data.createdAt is timestamp
@@ -705,6 +730,77 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidAssistantConfig(data) {
+      return data.keys().hasAll([
+        'enableAttendanceAlerts', 'enableExamAlerts', 'enableRecitationAlerts',
+        'enableHomeworkAlerts', 'enableActivityAlerts', 'enableFeesAlerts',
+        'consecutiveAbsenceAlertEnabled', 'examCompareMode', 'feesTreatPartialAsDelay',
+        'messageMode', 'recipientScope', 'cardUpdateMode', 'updatedBy', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'enableAttendanceAlerts', 'enableExamAlerts', 'enableRecitationAlerts',
+        'enableHomeworkAlerts', 'enableActivityAlerts', 'enableFeesAlerts',
+        'absenceThreshold', 'absencePeriodDays', 'consecutiveAbsenceAlertEnabled',
+        'consecutiveAbsenceThreshold', 'examThresholdPercent', 'examCompareMode',
+        'recitationTriggerCount', 'homeworkTriggerCount', 'activityTriggerCount',
+        'feesDelayDays', 'feesTreatPartialAsDelay', 'atRiskAttendanceBelow',
+        'atRiskExamAvgBelow', 'atRiskConsecutiveAbsences', 'followupAttendanceBelow',
+        'followupExamAvgBelow', 'messageMode', 'messageTemplate', 'welcomeTemplate', 'recipientScope',
+        'cardUpdateMode', 'updatedBy', 'updatedByEmail', 'updatedAt'
+      ])
+      && data.enableAttendanceAlerts is bool
+      && data.enableExamAlerts is bool
+      && data.enableRecitationAlerts is bool
+      && data.enableHomeworkAlerts is bool
+      && data.enableActivityAlerts is bool
+      && data.enableFeesAlerts is bool
+      && isValidNullableInt(data, 'absenceThreshold', 1, 30)
+      && isValidNullableInt(data, 'absencePeriodDays', 1, 90)
+      && data.consecutiveAbsenceAlertEnabled is bool
+      && isValidNullableInt(data, 'consecutiveAbsenceThreshold', 1, 15)
+      && isValidNullableInt(data, 'examThresholdPercent', 1, 100)
+      && data.examCompareMode in ['full_score', 'student_average']
+      && isValidNullableInt(data, 'recitationTriggerCount', 1, 20)
+      && isValidNullableInt(data, 'homeworkTriggerCount', 1, 20)
+      && isValidNullableInt(data, 'activityTriggerCount', 1, 20)
+      && isValidNullableInt(data, 'feesDelayDays', 0, 180)
+      && data.feesTreatPartialAsDelay is bool
+      && isValidNullableInt(data, 'atRiskAttendanceBelow', 1, 100)
+      && isValidNullableInt(data, 'atRiskExamAvgBelow', 1, 100)
+      && isValidNullableInt(data, 'atRiskConsecutiveAbsences', 1, 20)
+      && isValidNullableInt(data, 'followupAttendanceBelow', 1, 100)
+      && isValidNullableInt(data, 'followupExamAvgBelow', 1, 100)
+      && data.messageMode in ['ai', 'template']
+      && (!('messageTemplate' in data) || data.messageTemplate == null || (data.messageTemplate is string && data.messageTemplate.size() <= 1200))
+      && (!('welcomeTemplate' in data) || data.welcomeTemplate == null || (data.welcomeTemplate is string && data.welcomeTemplate.size() <= 1200))
+      && data.recipientScope in ['manager_only', 'manager_and_parent']
+      && data.cardUpdateMode in ['auto_after_session', 'manual']
+      && data.updatedBy is string && data.updatedBy == request.auth.uid
+      && isValidOptionalString(data, 'updatedByEmail', 120)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTemplatesConfig(data) {
+      return data.keys().hasAll([
+        'welcomeTemplate', 'absenceTemplate', 'examTemplate',
+        'reportTemplate', 'awardTemplate', 'updatedBy', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'welcomeTemplate', 'absenceTemplate', 'examTemplate',
+        'reportTemplate', 'awardTemplate', 'teacherTemplates',
+        'updatedBy', 'updatedByEmail', 'updatedAt'
+      ])
+      && data.welcomeTemplate is string && data.welcomeTemplate.size() <= 1200
+      && data.absenceTemplate is string && data.absenceTemplate.size() <= 1200
+      && data.examTemplate is string && data.examTemplate.size() <= 1200
+      && data.reportTemplate is string && data.reportTemplate.size() <= 1200
+      && data.awardTemplate is string && data.awardTemplate.size() <= 1200
+      && (!('teacherTemplates' in data) || (data.teacherTemplates is map && data.teacherTemplates.size() <= 40))
+      && data.updatedBy is string && data.updatedBy == request.auth.uid
+      && isValidOptionalString(data, 'updatedByEmail', 120)
+      && data.updatedAt is timestamp;
+    }
+
     function isValidClassGroup(data) {
       return data.keys().hasAll([
         'teacherId', 'teacherName', 'subject', 'title', 'gradeLevel',
@@ -712,7 +808,8 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'teacherId', 'teacherName', 'subject', 'title', 'gradeLevel',
-        'dayOfWeek', 'timeSlot', 'location', 'notes', 'isActive', 'ownerId', 'createdAt', 'updatedAt'
+        'dayOfWeek', 'timeSlot', 'scheduleDays', 'monthlyFee', 'extraFeeItems',
+        'location', 'notes', 'isActive', 'ownerId', 'createdAt', 'updatedAt'
       ])
       && data.teacherId is string && data.teacherId.size() >= 1 && data.teacherId.size() <= 128
       && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120
@@ -721,6 +818,29 @@ service cloud.firestore {
       && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 80
       && data.dayOfWeek is string && data.dayOfWeek.size() >= 1 && data.dayOfWeek.size() <= 40
       && data.timeSlot is string && data.timeSlot.size() >= 1 && data.timeSlot.size() <= 60
+      && (!('scheduleDays' in data) || (
+        data.scheduleDays is list
+        && data.scheduleDays.size() <= 7
+        && (data.scheduleDays.size() == 0 || (
+          data.scheduleDays[0] is map
+          && data.scheduleDays[0].keys().hasAll(['day', 'timeSlot'])
+          && data.scheduleDays[0].day is string && data.scheduleDays[0].day.size() >= 1 && data.scheduleDays[0].day.size() <= 40
+          && data.scheduleDays[0].timeSlot is string && data.scheduleDays[0].timeSlot.size() >= 1 && data.scheduleDays[0].timeSlot.size() <= 60
+        ))
+      ))
+      && isValidOptionalNumber(data, 'monthlyFee', 0, 1000000)
+      && (!('extraFeeItems' in data) || (
+        data.extraFeeItems is list
+        && data.extraFeeItems.size() <= 15
+        && (data.extraFeeItems.size() == 0 || (
+          data.extraFeeItems[0] is map
+          && data.extraFeeItems[0].keys().hasAll(['id', 'name', 'amount'])
+          && data.extraFeeItems[0].keys().hasOnly(['id', 'name', 'amount'])
+          && data.extraFeeItems[0].id is string && data.extraFeeItems[0].id.size() >= 1 && data.extraFeeItems[0].id.size() <= 64
+          && data.extraFeeItems[0].name is string && data.extraFeeItems[0].name.size() >= 1 && data.extraFeeItems[0].name.size() <= 80
+          && data.extraFeeItems[0].amount is number && data.extraFeeItems[0].amount >= 0 && data.extraFeeItems[0].amount <= 1000000
+        ))
+      ))
       && data.location is string && data.location.size() >= 1 && data.location.size() <= 120
       && isValidOptionalString(data, 'notes', 400)
       && data.isActive is bool
@@ -765,7 +885,8 @@ service cloud.firestore {
         'session_create', 'session_update', 'session_save', 'session_delete',
         'grade_or_tuition_record', 'alert_create', 'alert_send', 'parent_alert_send',
         'group_save', 'enrollment_link',
-        'registration_convert', 'registration_update', 'permission_update'
+        'registration_convert', 'registration_update', 'permission_update',
+        'assistant_config_update', 'report_approve', 'report_lock', 'report_reopen'
       ]
       && data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60
       && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
@@ -1233,7 +1354,7 @@ service cloud.firestore {
             'tuitionAmountDue', 'tuitionAmountPaid', 'attendanceNote', 'generalNote',
             'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
             'dayOneWelcomeNote', 'dayOneRecordedDate',
-            'teacherId', 'assignedTeacherIds', 'primaryGroupId', 'updatedAt'
+            'teacherId', 'assignedTeacherIds', 'primaryGroupId', 'parentPortalToken', 'updatedAt'
           ])) ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'fullName', 'studentCode', 'gradeLevel', 'groupName',
@@ -1241,7 +1362,7 @@ service cloud.firestore {
             'tuitionAmountDue', 'tuitionAmountPaid', 'attendanceNote', 'generalNote',
             'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
             'dayOneWelcomeNote', 'dayOneRecordedDate',
-            'primaryGroupId', 'updatedAt'
+            'primaryGroupId', 'parentPortalToken', 'updatedAt'
           ])
         );
       allow delete: if isValidId(studentId)
@@ -1273,7 +1394,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'studentName', 'recordType', 'title', 'score', 'maxScore',
-          'amount', 'statusLabel', 'dateLabel', 'notes', 'teacherId', 'groupId', 'updatedAt'
+          'amount', 'statusLabel', 'dateLabel', 'notes', 'reportStateJson', 'isLocked',
+          'teacherId', 'groupId', 'updatedAt'
         ]);
       allow delete: if isValidId(recordId) && canAccessTeacherData(existing());
     }
@@ -1472,16 +1594,23 @@ service cloud.firestore {
     match /enrollment_cards/{cardId} {
       allow get: if isValidId(cardId);
       allow list: if isCenterAdmin() || (isScopedTeacherAccount() && matchesCallerTeacher(existing()));
-      allow create: if isValidId(cardId)
-        && isValidEnrollmentCardCreate(incoming())
-        && incoming().status == 'جديد'
-        && incoming().submittedAt == request.time;
+      allow create: if isValidId(cardId) && (
+        (
+          isValidEnrollmentCardCreate(incoming())
+          && incoming().status == 'جديد'
+          && incoming().submittedAt == request.time
+        ) || (
+          canAccessTeacherData(incoming())
+          && isValidEnrollmentCardUpdate(incoming())
+          && incoming().submittedAt == request.time
+        )
+      );
       allow update: if isValidId(cardId)
         && canAccessTeacherData(existing())
         && isValidEnrollmentCardUpdate(incoming())
         && incoming().submittedAt == existing().submittedAt
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'gradeLevel', 'subjectName', 'teacherId', 'teacherName', 'status',
+          'displayLabel', 'gradeLevel', 'subjectName', 'teacherId', 'teacherName', 'status',
           'studentId', 'academicStatus', 'overallLevelPercent', 'attendancePercent',
           'attendedCount', 'totalSessions', 'homeworkPercent', 'examAvgPercent',
           'latestExamTitle', 'latestExamPercent', 'latestExamDate', 'teacherFeedbackNote',
@@ -1489,6 +1618,9 @@ service cloud.firestore {
           'studentCode', 'monthlyDue', 'monthlyPaid', 'tuitionStatus',
           'dayOneAttendance', 'dayOneEngagement', 'dayOneFocusTopic',
           'dayOneWelcomeNote', 'dayOneRecordedDate',
+          'groupName', 'absentCount', 'recitationPercent', 'activityPercent',
+          'parentPortalToken', 'recentExamsSummary', 'feeItemsSummary',
+          'monthlyReportJson', 'reportMonthLabel', 'isReportLocked',
           'reportUpdatedAt'
         ]);
       allow delete: if isValidId(cardId) && canAccessTeacherData(existing());
@@ -1522,7 +1654,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'gradeLevel', 'groupName', 'groupId', 'instructorName', 'sessionDate', 'sessionNotes',
           'assessmentType', 'enabledCriteria', 'examMaxScore',
-          'entries', 'updatedAt'
+          'sessionStatus', 'isExtra', 'entries', 'updatedAt'
         ]);
       allow delete: if isValidId(sessionId) && canAccessTeacherData(existing());
     }
@@ -1546,7 +1678,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'subject', 'title', 'bio', 'highlights', 'phone', 'photoUrl',
-          'displayOrder', 'isVisible', 'hiddenBuiltInTabs', 'activeGrades', 'alertRules',
+          'displayOrder', 'isVisible', 'hiddenBuiltInTabs', 'activeGrades', 'gradeFees', 'welcomeTemplate', 'alertRules',
           'updatedBy', 'updatedAt'
         ]);
       allow delete: if isValidId(profileId) && isCenterAdmin();
@@ -1591,7 +1723,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'teacherId', 'teacherName', 'subject', 'title', 'gradeLevel',
-          'dayOfWeek', 'timeSlot', 'location', 'notes', 'isActive', 'updatedAt'
+          'dayOfWeek', 'timeSlot', 'scheduleDays', 'monthlyFee', 'extraFeeItems',
+          'location', 'notes', 'isActive', 'updatedAt'
         ]);
       allow delete: if isValidId(groupId) && canAccessTeacherData(existing());
     }
@@ -1645,6 +1778,24 @@ service cloud.firestore {
         && isValidCenterWhatsAppConfig(incoming())
         && incoming().updatedAt == request.time;
       allow delete: if isCenterAdmin();
+    }
+
+    match /center_settings/assistant_config {
+      allow get: if isAdmin();
+      allow list: if isPrimaryOwner();
+      allow create, update: if isPrimaryOwner()
+        && isValidAssistantConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /center_settings/templates {
+      allow get: if isAdmin();
+      allow list: if isCenterAdmin();
+      allow create, update: if isAdmin()
+        && isValidTemplatesConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
     match /subject_tabs/{tabId} {

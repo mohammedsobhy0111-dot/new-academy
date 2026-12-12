@@ -24,6 +24,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   GraduationCap,
   KeyRound,
   LayoutDashboard,
@@ -34,6 +35,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Sliders,
   SlidersHorizontal,
   Sparkles,
   UserPlus,
@@ -64,7 +66,9 @@ import {
   type Announcement,
   type AuditLogEntry,
   type AuthorizedTeacher,
+  type CenterAssistantConfig,
   type CenterRule,
+  type CenterTemplatesDoc,
   type CenterWhatsAppConfig,
   type ClassGroup,
   type ClassSession,
@@ -92,6 +96,12 @@ import {
   type AbsenceAlert,
 } from '../types';
 import type { AuditActorContext } from '../utils/auditLog';
+import { resolveAssistantConfig } from '../utils/assistantConfig';
+import {
+  CENTER_TEMPLATES_COLLECTION,
+  CENTER_TEMPLATES_DOC_ID,
+  resolveTemplatesForTeacher,
+} from '../utils/templatesConfig';
 import {
   evaluateAllCenterRules,
   getCurrentMonthKey,
@@ -101,6 +111,8 @@ import { buildPortalUrl } from '../utils/portalUrls';
 import { syncRegistrationsToTeacherSheets } from '../utils/registrationSync';
 import { AbsenceAlertsScreen } from './teacher/AbsenceAlertsScreen';
 import { AppearanceCustomizer } from './teacher/AppearanceCustomizer';
+import { AssistantSettingsScreen } from './teacher/AssistantSettingsScreen';
+import { TemplatesSettingsScreen } from './teacher/TemplatesSettingsScreen';
 import { AuthorizedTeachersManager } from './teacher/AuthorizedTeachersManager';
 import { CenterAssistantScreen } from './teacher/CenterAssistantScreen';
 import { GroupsAndRosterManager } from './teacher/GroupsAndRosterManager';
@@ -122,6 +134,8 @@ import { TeachersRosterManager, type ScopedTeacherContext } from './teacher/Teac
 type TeacherSection =
   | 'overview'
   | 'center_assistant'
+  | 'assistant_settings'
+  | 'templates'
   | 'rules'
   | 'monthly_analysis'
   | 'teacher_page_tabs'
@@ -222,6 +236,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const syncedRegIdsRef = useRef<Set<string>>(new Set());
   const [appearance, setAppearance] = useState<SiteAppearance>(DEFAULT_SITE_APPEARANCE);
   const [whatsAppConfig, setWhatsAppConfig] = useState<CenterWhatsAppConfig>(DEFAULT_WHATSAPP_CONFIG);
+  const [rawAssistantConfig, setRawAssistantConfig] =
+    useState<Partial<CenterAssistantConfig> | null>(null);
+  const assistantConfig = useMemo(
+    () => resolveAssistantConfig(rawAssistantConfig),
+    [rawAssistantConfig]
+  );
+  const [templatesDoc, setTemplatesDoc] = useState<Partial<CenterTemplatesDoc> | null>(null);
   const [authorizedTeachers, setAuthorizedTeachers] = useState<AuthorizedTeacher[]>([]);
   const [passwordConfiguredIds, setPasswordConfiguredIds] = useState<Set<string>>(new Set());
   const [authRecord, setAuthRecord] = useState<AuthorizedTeacher | null>(null);
@@ -810,6 +831,28 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         },
         (err) => reportListenerError(err, OperationType.GET, 'center_settings/whatsapp')
       ),
+      onSnapshot(
+        doc(db, 'center_settings', 'assistant_config'),
+        (snap) => {
+          if (snap.exists()) {
+            setRawAssistantConfig(snap.data() as Partial<CenterAssistantConfig>);
+          } else {
+            setRawAssistantConfig(null);
+          }
+        },
+        (err) => reportListenerError(err, OperationType.GET, 'center_settings/assistant_config')
+      ),
+      onSnapshot(
+        doc(db, CENTER_TEMPLATES_COLLECTION, CENTER_TEMPLATES_DOC_ID),
+        (snap) => {
+          if (snap.exists()) {
+            setTemplatesDoc(snap.data() as Partial<CenterTemplatesDoc>);
+          } else {
+            setTemplatesDoc(null);
+          }
+        },
+        (err) => reportListenerError(err, OperationType.GET, 'center_settings/templates')
+      ),
       ...(isCenterAdmin
         ? [
             onSnapshot(
@@ -1341,6 +1384,36 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     if (!scopedTeacher) return responses;
     return responses.filter((r) => !r.teacherId || r.teacherId === scopedTeacher.id);
   }, [responses, scopedTeacher]);
+
+  const centerAnalyticsDataset = useMemo(
+    () => ({
+      students,
+      records,
+      classSessions: sessions,
+      normalizedSessions,
+      normalizedAttendance,
+      studentLinks,
+      teacherProfiles: mergedTeacherProfiles,
+    }),
+    [
+      students,
+      records,
+      sessions,
+      normalizedSessions,
+      normalizedAttendance,
+      studentLinks,
+      mergedTeacherProfiles,
+    ]
+  );
+
+  const triggeredRulesCount = useMemo(() => {
+    if (!isCenterAdmin) return 0;
+    return evaluateAllCenterRules(
+      centerRules,
+      centerAnalyticsDataset,
+      getCurrentMonthKey()
+    ).filter((r) => r.triggered).length;
+  }, [isCenterAdmin, centerRules, centerAnalyticsDataset]);
 
   // Automatically route new portal registrations straight into the assigned teacher's sheet (idempotent)
   useEffect(() => {
@@ -1934,36 +2007,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     (r) => r.status === 'جديد'
   ).length;
 
-  const centerAnalyticsDataset = useMemo(
-    () => ({
-      students,
-      records,
-      classSessions: sessions,
-      normalizedSessions,
-      normalizedAttendance,
-      studentLinks,
-      teacherProfiles: mergedTeacherProfiles,
-    }),
-    [
-      students,
-      records,
-      sessions,
-      normalizedSessions,
-      normalizedAttendance,
-      studentLinks,
-      mergedTeacherProfiles,
-    ]
-  );
-
-  const triggeredRulesCount = useMemo(() => {
-    if (!isCenterAdmin) return 0;
-    return evaluateAllCenterRules(
-      centerRules,
-      centerAnalyticsDataset,
-      getCurrentMonthKey()
-    ).filter((r) => r.triggered).length;
-  }, [isCenterAdmin, centerRules, centerAnalyticsDataset]);
-
   const navigateToSection = (target: string, tab?: ContentSubTab) => {
     if (tab) setContentTab(tab);
     if (target === 'groups') {
@@ -2038,6 +2081,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               icon: <Bot className="w-5 h-5" />,
               badgeCount: pendingParentAlertsCount,
             },
+            ...(isPrimaryOwner
+              ? [
+                  {
+                    id: 'assistant_settings' as TeacherSection,
+                    label: 'إعدادات مساعد السنتر',
+                    subtitle: 'القواعد · الحدود · القوالب · المعاينة',
+                    icon: <Sliders className="w-5 h-5" />,
+                  },
+                ]
+              : []),
             {
               id: 'rules',
               label: 'القواعد',
@@ -2057,6 +2110,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               subtitle: 'إضافة معلم · صلاحيات البريد · تصميم البوابة',
               icon: <Settings className="w-5 h-5" />,
             },
+            {
+              id: 'templates',
+              label: 'القوالب',
+              subtitle: 'الترحيب · الغياب · الامتحان · التقرير · الجائزة',
+              icon: <FileText className="w-5 h-5" />,
+            },
           ],
         },
         {
@@ -2071,14 +2130,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             },
             {
               id: 'sessions',
-              label: `سجل الحصص والغياب والمعايير (${sessions.length})`,
-              subtitle: 'متابعة الحضور والدرجات والتنبيهات الفورية',
+              label: `الحصص والامتحان الشامل (${sessions.length})`,
+              subtitle: 'بدء حصة أو امتحان شامل ورصد الحضور بالكود',
               icon: <ClipboardCheck className="w-5 h-5" />,
             },
             {
               id: 'alerts',
               label: 'التنبيهات',
-              subtitle: 'تنبيهات الغياب (3+ في آخر 14 يوم)',
+              subtitle: assistantConfig.enableAttendanceAlerts
+                ? `تنبيهات الغياب (${assistantConfig.absenceThreshold}+ في آخر ${assistantConfig.absencePeriodDays} يوم)`
+                : 'تنبيهات الغياب (متوقفة من الإعدادات)',
               icon: <BellRing className="w-5 h-5" />,
               badgeCount: newAbsenceAlertsCount,
             },
@@ -2130,8 +2191,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           items: [
             {
               id: 'sessions',
-              label: `الحصص والغياب والامتحانات (${scopedOverviewSessions.length})`,
-              subtitle: 'رصد الغياب · معايير التنبيه الفوري · الدرجات',
+              label: `الحصص والامتحان الشامل (${scopedOverviewSessions.length})`,
+              subtitle: 'حصة أو امتحان شامل · رصد بالكود · متابعة البنود',
               icon: <ClipboardCheck className="w-5 h-5" />,
             },
           ],
@@ -2150,7 +2211,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             {
               id: 'alerts',
               label: 'التنبيهات',
-              subtitle: 'تنبيهات الغياب (3+ في آخر 14 يوم)',
+              subtitle: assistantConfig.enableAttendanceAlerts
+                ? `تنبيهات الغياب (${assistantConfig.absenceThreshold}+ في آخر ${assistantConfig.absencePeriodDays} يوم)`
+                : 'تنبيهات الغياب (متوقفة من الإعدادات)',
               icon: <BellRing className="w-5 h-5" />,
               badgeCount: newAbsenceAlertsCount,
             },
@@ -2197,6 +2260,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               label: 'ملفي الشخصي والنبذة',
               subtitle: 'بيانات المعلم والنبذة والصورة',
               icon: <GraduationCap className="w-5 h-5" />,
+            },
+            {
+              id: 'templates',
+              label: 'القوالب',
+              subtitle: 'تعديل قوالب الترحيب والغياب والامتحان والتقرير والجائزة',
+              icon: <FileText className="w-5 h-5" />,
             },
           ],
         },
@@ -2534,6 +2603,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               }}
               onOpenHonorsTab={() => navigateToSection('honors')}
               onOpenVisualAnalytics={() => navigateToSection('overview')}
+              assistantConfig={assistantConfig}
+              activeTemplates={resolveTemplatesForTeacher(
+                templatesDoc,
+                selectedSheetTeacherId || effectiveTeacherId || boundProfileId || scopedTeacher?.id
+              )}
               auditActor={auditActor}
               ownerId={user.uid}
             />
@@ -2568,6 +2642,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               }}
               normalizedSessions={scopedNormalizedSessions}
               normalizedAttendance={scopedNormalizedAttendance}
+              assistantConfig={assistantConfig}
+              activeTemplates={resolveTemplatesForTeacher(
+                templatesDoc,
+                scopedTeacher?.id || effectiveTeacherId || boundProfileId
+              )}
               auditActor={auditActor}
               ownerId={user.uid}
             />
@@ -2588,8 +2667,29 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               analysisReports={analysisReports}
               scopedTeacher={scopedTeacher}
               isCenterAdmin={isCenterAdmin}
+              assistantConfig={assistantConfig}
               auditActor={auditActor}
               ownerId={user.uid}
+            />
+          )}
+
+          {/* PRIMARY OWNER ONLY: ASSISTANT SETTINGS («إعدادات مساعد السنتر») */}
+          {section === 'assistant_settings' && isPrimaryOwner && (
+            <AssistantSettingsScreen
+              rawConfig={rawAssistantConfig}
+              activeConfig={assistantConfig}
+              isPrimaryOwner={isPrimaryOwner}
+              ownerUid={user.uid}
+              ownerEmail={user.email || ''}
+              auditActor={auditActor}
+              students={students}
+              classSessions={sessions}
+              records={records}
+              groups={groups}
+              parentAlerts={parentAlerts}
+              teacherProfiles={mergedTeacherProfiles}
+              enrollmentCards={enrollmentCards}
+              registrations={registrations}
             />
           )}
 
@@ -2605,6 +2705,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               teacherProfiles={mergedTeacherProfiles}
               scopedTeacher={scopedTeacher}
               isCenterAdmin={isCenterAdmin}
+              assistantConfig={assistantConfig}
               ownerId={user.uid}
             />
           )}
@@ -2650,6 +2751,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 setPrefillStudentId(studentId);
                 setSection('students');
               }}
+              assistantConfig={assistantConfig}
+              groups={isCenterAdmin ? groups : scopedGroups}
+              activeTemplates={resolveTemplatesForTeacher(
+                templatesDoc,
+                scopedTeacher?.id || effectiveTeacherId || boundProfileId
+              )}
               auditActor={auditActor}
               ownerId={user.uid}
             />
@@ -2756,6 +2863,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   isCenterAdmin={isCenterAdmin}
                   ownerId={user.uid}
                   auditActor={auditActor}
+                  onOpenExtraSession={(sessId) => {
+                    setPrefillSessionId(sessId);
+                    setSection('sessions');
+                  }}
                 />
               )}
 
@@ -2763,6 +2874,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 <ManualLedger
                   students={scopedStudents}
                   records={scopedRecords}
+                  groups={scopedGroups}
+                  sessions={scopedOverviewSessions}
+                  parentAlerts={scopedAlerts}
+                  registrations={scopedOverviewRegistrations}
+                  teacherProfiles={mergedTeacherProfiles}
                   scopedTeacher={scopedTeacher}
                   auditActor={auditActor}
                   ownerId={user.uid}
@@ -2952,6 +3068,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 />
               )}
             </div>
+          )}
+
+          {/* SETTINGS -> TEMPLATES SCREEN («القوالب») */}
+          {section === 'templates' && (
+            <TemplatesSettingsScreen
+              templatesDoc={templatesDoc}
+              teacherProfiles={mergedTeacherProfiles}
+              scopedTeacher={scopedTeacher}
+              isCenterAdmin={isCenterAdmin}
+              auditActor={auditActor}
+              ownerId={user.uid}
+            />
           )}
 
           {/* CONSOLIDATED TAB 7: TEACHERS + APPEARANCE + ACCESS */}

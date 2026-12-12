@@ -9,6 +9,7 @@ import {
   type EnrollmentCard,
   type ParentAlert,
   type PortalRegistration,
+  type ResolvedCenterAssistantConfig,
   type Student,
   type StudentAnalysisExamSnapshot,
   type StudentAnalysisMetricsSnapshot,
@@ -17,6 +18,7 @@ import {
   type StudentRiskStatus,
   type TuitionStatus,
 } from '../types';
+import { resolveAssistantConfig } from './assistantConfig';
 import type { TeacherMethodologyConfig } from './methodologyConfig';
 import { findStudentForRegistration } from './studentCardSync';
 
@@ -188,36 +190,50 @@ export function classifyStudentDeterministicStatus(params: {
   examAvgPercent: number | null;
   consecutiveAbsences: number;
   tuitionStatus: TuitionStatus;
+  assistantConfig?: ResolvedCenterAssistantConfig;
 }): {
   status: StudentRiskStatus;
   reasons: string[];
 } {
   const { attendancePercent, examAvgPercent, consecutiveAbsences, tuitionStatus } = params;
+  const cfg = params.assistantConfig || resolveAssistantConfig(null);
   const riskReasons: string[] = [];
   const followupReasons: string[] = [];
 
-  if (attendancePercent !== null && attendancePercent < 70) {
-    riskReasons.push(`نسبة الحضور ${attendancePercent}% (أقل من 70%)`);
+  if (attendancePercent !== null && attendancePercent < cfg.atRiskAttendanceBelow) {
+    riskReasons.push(
+      `نسبة الحضور ${attendancePercent}% (أقل من ${cfg.atRiskAttendanceBelow}%)`
+    );
   }
-  if (examAvgPercent !== null && examAvgPercent < 50) {
-    riskReasons.push(`متوسط الامتحانات ${examAvgPercent}% (أقل من 50%)`);
+  if (examAvgPercent !== null && examAvgPercent < cfg.atRiskExamAvgBelow) {
+    riskReasons.push(
+      `متوسط الامتحانات ${examAvgPercent}% (أقل من ${cfg.atRiskExamAvgBelow}%)`
+    );
   }
-  if (consecutiveAbsences >= 3) {
-    riskReasons.push(`${consecutiveAbsences} غيابات متتالية بدون حضور`);
+  if (consecutiveAbsences >= cfg.atRiskConsecutiveAbsences) {
+    riskReasons.push(
+      `${consecutiveAbsences} غيابات متتالية بدون حضور (الحد ${cfg.atRiskConsecutiveAbsences})`
+    );
   }
 
   if (riskReasons.length > 0) {
     return { status: 'في خطر', reasons: riskReasons };
   }
 
-  if (attendancePercent !== null && attendancePercent < 80) {
-    followupReasons.push(`نسبة الحضور ${attendancePercent}% (أقل من 80%)`);
+  if (attendancePercent !== null && attendancePercent < cfg.followupAttendanceBelow) {
+    followupReasons.push(
+      `نسبة الحضور ${attendancePercent}% (أقل من ${cfg.followupAttendanceBelow}%)`
+    );
   }
-  if (examAvgPercent !== null && examAvgPercent < 65) {
-    followupReasons.push(`متوسط الامتحانات ${examAvgPercent}% (أقل من 65%)`);
+  if (examAvgPercent !== null && examAvgPercent < cfg.followupExamAvgBelow) {
+    followupReasons.push(
+      `متوسط الامتحانات ${examAvgPercent}% (أقل من ${cfg.followupExamAvgBelow}%)`
+    );
   }
-  if (tuitionStatus !== 'مدفوع') {
+  if (tuitionStatus === 'غير مدفوع') {
     followupReasons.push(`حالة المصاريف: ${tuitionStatus}`);
+  } else if (tuitionStatus === 'جزئي' && cfg.feesTreatPartialAsDelay) {
+    followupReasons.push('حالة المصاريف: دفع جزئي (يُحسب كتأخير)');
   }
 
   if (followupReasons.length > 0) {
@@ -238,6 +254,7 @@ export function buildStudentAnalysisEvaluation(params: {
   records: StudentRecord[];
   parentAlerts: ParentAlert[];
   methodology?: TeacherMethodologyConfig;
+  assistantConfig?: ResolvedCenterAssistantConfig;
 }): DeterministicStudentEvaluation {
   const {
     student,
@@ -247,8 +264,10 @@ export function buildStudentAnalysisEvaluation(params: {
     records,
     parentAlerts,
     methodology,
+    assistantConfig,
   } = params;
 
+  const cfg = assistantConfig || resolveAssistantConfig(null);
   const matchedCard = findMatchingEnrollmentCard(student, enrollmentCards, registrations);
   const computed = computeStudentMetrics(student.id, sessions, records, methodology);
 
@@ -303,6 +322,7 @@ export function buildStudentAnalysisEvaluation(params: {
     examAvgPercent,
     consecutiveAbsences,
     tuitionStatus,
+    assistantConfig: cfg,
   });
 
   const notesUsed = extractLastThreeNotes(student, records);

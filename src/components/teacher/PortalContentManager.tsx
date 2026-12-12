@@ -115,7 +115,7 @@ export const PortalContentManager: React.FC<PortalContentManagerProps> = ({
   const [schInstructor, setSchInstructor] = useState('');
   const [schNotes, setSchNotes] = useState('');
   const [schActive, setSchActive] = useState(true);
-  const [schSessionKind, setSchSessionKind] = useState<SessionAssessmentType>('حصة متابعة');
+  const [schSessionKind, setSchSessionKind] = useState<SessionAssessmentType>('حصة');
   const [schAutoPrep, setSchAutoPrep] = useState(true);
   const [prepNotice, setPrepNotice] = useState<string | null>(null);
 

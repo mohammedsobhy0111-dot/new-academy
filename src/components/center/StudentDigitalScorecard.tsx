@@ -39,12 +39,21 @@ import {
 } from '../../types/center';
 import { buildStudentDigitalScorecard } from '../../utils/centerAnalyticsEngine';
 
+export interface ApprovedMonthlyNarrativeProp {
+  approved: boolean;
+  strengths: string[];
+  weaknesses: string[];
+  recommendation: string;
+  isLocked?: boolean;
+}
+
 interface StudentDigitalScorecardProps {
   student: CenterStudent;
   teacher: CenterTeacher;
   sessions: CenterSession[];
   term: TermName;
   monthLabel: string;
+  approvedNarrative?: ApprovedMonthlyNarrativeProp | null;
   onClose: () => void;
   closeLabel?: string;
 }
@@ -55,6 +64,7 @@ export const StudentDigitalScorecard: React.FC<StudentDigitalScorecardProps> = (
   sessions,
   term,
   monthLabel,
+  approvedNarrative,
   onClose,
   closeLabel = 'إغلاق التقرير',
 }) => {
@@ -733,56 +743,118 @@ export const StudentDigitalScorecard: React.FC<StudentDigitalScorecardProps> = (
           )}
         </section>
 
-        {/* 4. Executive Analysis & Next Month Plan */}
-        <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {/* Strengths */}
-          <div className="bg-white border border-[#E5E0D5] rounded-2xl p-5 space-y-3">
-            <div className="flex items-center gap-2 text-emerald-800">
-              <CheckCircle2 className="w-5 h-5 shrink-0" />
-              <h3 className="text-base font-bold">نقاط القوة</h3>
+        {/* 3.5 Exact Attendance & Absence Dates Breakdown */}
+        {scorecard.sessionTimeline.length > 0 && (
+          <section className="bg-white border border-[#E5E0D5] rounded-2xl p-5 space-y-3">
+            <h3 className="text-sm font-bold text-[#0F1E2E]">
+              تفصيل أيام الحضور والغياب والاعتذار — شهر {monthLabel}
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 space-y-1">
+                <p className="font-bold text-emerald-900">أيام الحضور</p>
+                {scorecard.sessionTimeline
+                  .filter((s) => s.attendance === 'حاضر')
+                  .map((s) => (
+                    <p key={s.sessionId} className="text-[#0F1E2E]">
+                      حضر يوم <strong className="font-mono">{s.sessionDate}</strong> ({s.title})
+                    </p>
+                  ))}
+              </div>
+              <div className="bg-red-50/70 border border-red-200 rounded-xl p-3 space-y-1">
+                <p className="font-bold text-red-900">غياب بدون عذر</p>
+                {scorecard.sessionTimeline.filter((s) => s.attendance === 'غائب بدون عذر').length ===
+                0 ? (
+                  <p className="text-emerald-700">لا يوجد غياب بدون عذر</p>
+                ) : (
+                  scorecard.sessionTimeline
+                    .filter((s) => s.attendance === 'غائب بدون عذر')
+                    .map((s) => (
+                      <p key={s.sessionId} className="text-red-900">
+                        غاب يوم <strong className="font-mono">{s.sessionDate}</strong> ({s.title})
+                      </p>
+                    ))
+                )}
+              </div>
+              <div className="bg-[#FAF5EB] border border-[#E8D5AC] rounded-xl p-3 space-y-1">
+                <p className="font-bold text-[#8A641E]">اعتذار بعذر</p>
+                {scorecard.sessionTimeline.filter((s) => s.attendance === 'غائب بعذر مسبق').length ===
+                0 ? (
+                  <p className="text-[#64748B]">لا توجد حصص بعذر</p>
+                ) : (
+                  scorecard.sessionTimeline
+                    .filter((s) => s.attendance === 'غائب بعذر مسبق')
+                    .map((s) => (
+                      <p key={s.sessionId} className="text-[#78350F]">
+                        اعتذر عن حصة <strong className="font-mono">{s.sessionDate}</strong> ({s.title})
+                      </p>
+                    ))
+                )}
+              </div>
             </div>
-            <ul className="space-y-2 text-xs sm:text-sm leading-relaxed text-[#334155]">
-              {scorecard.strengths.map((item, i) => (
-                <li key={i} className="bg-emerald-50/70 rounded-xl px-3.5 py-2.5">
-                  {item}
-                </li>
-              ))}
-            </ul>
-          </div>
+          </section>
+        )}
 
-          {/* Areas to Improve */}
-          <div className="bg-white border border-[#E5E0D5] rounded-2xl p-5 space-y-3">
-            <div className="flex items-center gap-2 text-[#8A641E]">
-              <AlertTriangle className="w-5 h-5 shrink-0" />
-              <h3 className="text-base font-bold">نقاط تحتاج إلى تحسين</h3>
+        {/* 4. Executive Analysis & Next Month Plan — strictly gated by teacher "تم" approval */}
+        {approvedNarrative?.approved && (
+          <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Strengths */}
+            <div className="bg-white border border-[#E5E0D5] rounded-2xl p-5 space-y-3">
+              <div className="flex items-center gap-2 text-emerald-800">
+                <CheckCircle2 className="w-5 h-5 shrink-0" />
+                <h3 className="text-base font-bold">نقاط القوة</h3>
+              </div>
+              <ul className="space-y-2 text-xs sm:text-sm leading-relaxed text-[#334155]">
+                {(approvedNarrative.strengths.length > 0
+                  ? approvedNarrative.strengths
+                  : scorecard.strengths
+                ).map((item, i) => (
+                  <li key={i} className="bg-emerald-50/70 rounded-xl px-3.5 py-2.5">
+                    {item}
+                  </li>
+                ))}
+              </ul>
             </div>
-            <ul className="space-y-2 text-xs sm:text-sm leading-relaxed text-[#334155]">
-              {scorecard.improvements.map((item, i) => (
-                <li key={i} className="bg-[#FAF5EB]/70 rounded-xl px-3.5 py-2.5">
-                  {item}
-                </li>
-              ))}
-            </ul>
-          </div>
 
-          {/* Teacher Recommendation for Next Month */}
-          <div className="bg-white border border-[#E5E0D5] rounded-2xl p-5 space-y-3">
-            <div className="flex items-center gap-2 text-[#0B3B32]">
-              <Compass className="w-5 h-5 shrink-0" />
-              <h3 className="text-base font-bold">توصية المعلم للشهر القادم</h3>
+            {/* Areas to Improve */}
+            <div className="bg-white border border-[#E5E0D5] rounded-2xl p-5 space-y-3">
+              <div className="flex items-center gap-2 text-[#8A641E]">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h3 className="text-base font-bold">نقاط تحتاج إلى تحسين</h3>
+              </div>
+              <ul className="space-y-2 text-xs sm:text-sm leading-relaxed text-[#334155]">
+                {(approvedNarrative.weaknesses.length > 0
+                  ? approvedNarrative.weaknesses
+                  : scorecard.improvements
+                ).map((item, i) => (
+                  <li key={i} className="bg-[#FAF5EB]/70 rounded-xl px-3.5 py-2.5">
+                    {item}
+                  </li>
+                ))}
+              </ul>
             </div>
-            <ul className="space-y-2 text-xs sm:text-sm leading-relaxed text-[#334155]">
-              {scorecard.nextMonthRecommendations.map((item, i) => (
-                <li key={i} className="bg-[#FAF8F5] rounded-xl px-3.5 py-2.5 flex items-start gap-2">
-                  <span className="w-5 h-5 rounded-md bg-[#0B3B32] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
-                    {i + 1}
-                  </span>
-                  <span>{item}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </section>
+
+            {/* Teacher Recommendation for Next Month */}
+            <div className="bg-white border border-[#E5E0D5] rounded-2xl p-5 space-y-3">
+              <div className="flex items-center gap-2 text-[#0B3B32]">
+                <Compass className="w-5 h-5 shrink-0" />
+                <h3 className="text-base font-bold">توصية المعلم للشهر القادم</h3>
+              </div>
+              <ul className="space-y-2 text-xs sm:text-sm leading-relaxed text-[#334155]">
+                {(approvedNarrative.recommendation.trim()
+                  ? [approvedNarrative.recommendation.trim()]
+                  : scorecard.nextMonthRecommendations
+                ).map((item, i) => (
+                  <li key={i} className="bg-[#FAF8F5] rounded-xl px-3.5 py-2.5 flex items-start gap-2">
+                    <span className="w-5 h-5 rounded-md bg-[#0B3B32] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
+                      {i + 1}
+                    </span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </section>
+        )}
       </div>
     </div>
   );

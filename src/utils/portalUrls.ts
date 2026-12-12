@@ -9,6 +9,7 @@ export interface PortalUrlParams {
   grade?: string | null;
   form?: string | null;
   scorecard?: string | null;
+  parent?: string | null;
   source?: ScorecardSourceParam | null;
   term?: string | null;
   month?: string | null;
@@ -22,6 +23,7 @@ export interface ParsedPortalUrlParams {
   grade: string | null;
   form: string | null;
   scorecard: string | null;
+  parent: string | null;
   source: ScorecardSourceParam;
   term: string | null;
   month: string | null;
@@ -29,7 +31,7 @@ export interface ParsedPortalUrlParams {
 
 /**
  * Builds a clean standalone URL that opens any sub-page, teacher portal,
- * subject, grade, survey, or digital scorecard directly in a new tab.
+ * subject, grade, survey, digital scorecard, or public parent report directly.
  */
 export function buildPortalUrl(params: PortalUrlParams = {}): string {
   const search = new URLSearchParams();
@@ -51,6 +53,9 @@ export function buildPortalUrl(params: PortalUrlParams = {}): string {
   }
   if (params.form) {
     search.set('form', params.form);
+  }
+  if (params.parent) {
+    search.set('parent', params.parent);
   }
   if (params.scorecard) {
     search.set('scorecard', params.scorecard);
@@ -83,6 +88,7 @@ export function readPortalQueryParams(): ParsedPortalUrlParams {
       grade: null,
       form: null,
       scorecard: null,
+      parent: null,
       source: 'center',
       term: null,
       month: null,
@@ -101,6 +107,7 @@ export function readPortalQueryParams(): ParsedPortalUrlParams {
     grade: sp.get('grade') || null,
     form: sp.get('form') || null,
     scorecard: sp.get('scorecard') || null,
+    parent: sp.get('parent') || null,
     source:
       rawSource === 'firestore' || rawSource === 'card' || rawSource === 'center'
         ? rawSource
