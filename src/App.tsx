@@ -28,6 +28,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { StudentPortal } from './components/StudentPortal';
 import { TeacherDashboard } from './components/TeacherDashboard';
 import { PublicSurveyView } from './components/PublicSurveyView';
+import { PublicReferralView } from './components/ReferralsFeature';
 import { ParentLiveReportView } from './components/center/ParentLiveReportView';
 import { StudentDigitalScorecard } from './components/center/StudentDigitalScorecard';
 import {
@@ -53,6 +54,11 @@ const UnifiedNewAcademyApp: React.FC = () => {
   const [route, setRoute] = useState<AppRoute>(initialQuery.page);
   const [portalHomeSignal, setPortalHomeSignal] = useState(0);
   const [activeSurveyFormId, setActiveSurveyFormId] = useState<string | null>(initialQuery.form);
+  const [referralCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const code = new URLSearchParams(window.location.search).get('ref');
+    return code && code.trim() ? code.trim() : null;
+  });
 
   // Firebase Auth state for TeacherDashboard & Firestore scorecard new-tab mode
   const [user, setUser] = useState<User | null>(null);
@@ -373,6 +379,10 @@ const UnifiedNewAcademyApp: React.FC = () => {
         brandName={appearance.brandName || 'نيو أكاديمي'}
       />
     );
+  }
+
+  if (referralCode) {
+    return <PublicReferralView code={referralCode} />;
   }
 
   if (activeSurveyFormId) {
