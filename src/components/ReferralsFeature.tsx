@@ -849,7 +849,6 @@ export const ProspectsReferralsManager: React.FC<ProspectsReferralsManagerProps>
   );
 };
 
-export default ProspectsReferralsManager;
 
 
 /* ===== public: referral landing page ===== */
@@ -1179,5 +1178,3 @@ export const PublicReferralView: React.FC<PublicReferralViewProps> = ({ code }) 
     </div>
   );
 };
-
-export default PublicReferralView;
