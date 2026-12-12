@@ -1684,8 +1684,8 @@ export const DEFAULT_TEACHER_PROFILES: TeacherProfile[] = [
   {
     id: 'tch_mohammed_sobhy',
     name: 'مستر محمد صبحي',
-    subject: 'العلوم',
-    title: 'معلم العلوم · سنتر نيو أكاديمي',
+    subject: 'الرياضيات',
+    title: 'معلم الرياضيات · سنتر نيو أكاديمي',
     bio: 'شرح مبسط ومنظم للمنهج مع متابعة مستمرة لمستوى كل طالب وحل تدريبات شاملة على كل درس.',
     highlights: 'متابعة دورية · امتحانات تقييمية · ملخصات مركزة',
     phone: '',
@@ -1696,8 +1696,8 @@ export const DEFAULT_TEACHER_PROFILES: TeacherProfile[] = [
   {
     id: 'tch_ahmed_kafafy',
     name: 'مستر أحمد كفافي',
-    subject: 'الرياضيات',
-    title: 'معلم الرياضيات · سنتر نيو أكاديمي',
+    subject: 'العلوم',
+    title: 'معلم العلوم · سنتر نيو أكاديمي',
     bio: 'تأسيس قوي وتدريب عملي على أفكار الامتحانات المتنوعة لضمان أعلى درجات التفوق والفهم.',
     highlights: 'تأسيس وتطبيق · بنوك أسئلة · مراجعات نهائية',
     phone: '',
@@ -1828,8 +1828,8 @@ export const DEFAULT_SUBJECT_TABS: SubjectTab[] = [
     subjectName: 'الرياضيات',
     subtitle: 'تأسيس وتدريب عملي على أفكار الامتحانات المتنوعة',
     imageUrl: DEFAULT_MATH_TAB_IMAGE,
-    teacherId: 'tch_ahmed_kafafy',
-    teacherName: 'مستر أحمد كفافي',
+    teacherId: 'tch_mohammed_sobhy',
+    teacherName: 'مستر محمد صبحي',
     studyPlanText:
       'المرحلة 1: تأسيس القوانين الأساسية والتدريب على مسائل الفهم\nالمرحلة 2: حل بنوك الأسئلة والتدريبات المتدرجة لكل وحدة\nالمرحلة 3: مراجعات شاملة وحل امتحانات سابقة بالـ %',
     examNoticeTitle: 'الامتحان الشامل الشهري — الرياضيات',
@@ -1846,8 +1846,8 @@ export const DEFAULT_SUBJECT_TABS: SubjectTab[] = [
     subjectName: 'العلوم',
     subtitle: 'شرح مبسط وتجارب عملية وملخصات شاملة للمنهج',
     imageUrl: DEFAULT_SCIENCE_TAB_IMAGE,
-    teacherId: 'tch_mohammed_sobhy',
-    teacherName: 'مستر محمد صبحي',
+    teacherId: 'tch_ahmed_kafafy',
+    teacherName: 'مستر أحمد كفافي',
     studyPlanText:
       'المرحلة 1: فهم المفاهيم العلمية والقوانين خطوة بخطوة\nالمرحلة 2: تطبيق عملي وحل تدريبات وملخصات مركزة لكل درس\nالمرحلة 3: اختبارات تقييمية دورية وامتحان شامل قبل المراجعات',
     examNoticeTitle: 'الامتحان الشامل — العلوم',
@@ -2319,4 +2319,3 @@ export interface CenterTemplatesDoc extends TeacherTemplatesSet {
   updatedByEmail?: string;
   updatedAt?: Timestamp;
 }
-
