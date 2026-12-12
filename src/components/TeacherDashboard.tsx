@@ -120,6 +120,7 @@ import { ManualLedger } from './teacher/ManualLedger';
 import { MonthlyAnalysisScreen } from './teacher/MonthlyAnalysisScreen';
 import { ParentAlertsManager } from './teacher/ParentAlertsManager';
 import { PortalContentManager, type ContentSubTab } from './teacher/PortalContentManager';
+import { ProspectsReferralsManager } from './ReferralsFeature';
 import { RegistrationsManager } from './teacher/RegistrationsManager';
 import { RulesManagerScreen } from './teacher/RulesManagerScreen';
 import { SessionTrackerManager } from './teacher/SessionTrackerManager';
@@ -145,6 +146,7 @@ type TeacherSection =
   | 'sessions'
   | 'students'
   | 'registrations'
+  | 'prospects'
   | 'manual'
   | 'honors'
   | 'alerts'
@@ -2164,6 +2166,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               badgeCount: pendingRegistrationsCount + unreadSupportCount,
             },
             {
+              id: 'prospects',
+              label: 'أولياء الأمور المرشحين',
+              subtitle: 'ترشيحات · روابط واتساب · عدّاد لكل ولي أمر',
+              icon: <Users className="w-5 h-5" />,
+            },
+            {
               id: 'content',
               label: 'محتوى البوابة والأوائل والفورم',
               subtitle: `المواعيد · حاجات تهمك · الأوائل (${honors.length})`,
@@ -2248,6 +2256,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               subtitle: `تسجيل الطلاب الجدد (${scopedOverviewRegistrations.length}) · الدعم`,
               icon: <UserPlus className="w-5 h-5" />,
               badgeCount: pendingRegistrationsCount + unreadSupportCount,
+            },
+            {
+              id: 'prospects',
+              label: 'أولياء الأمور المرشحين',
+              subtitle: 'ترشيحات · روابط واتساب · عدّاد لكل ولي أمر',
+              icon: <Users className="w-5 h-5" />,
             },
             {
               id: 'content',
@@ -2888,6 +2902,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           )}
 
           {/* CONSOLIDATED TAB 5: REGISTRATIONS + SUPPORT INBOX */}
+          {section === 'prospects' && (
+            <ProspectsReferralsManager
+              ownerId={user?.uid || ''}
+              teacherId={boundProfileId}
+              isCenterAdmin={isCenterAdmin}
+              onGoToStudents={() => setSection('students')}
+            />
+          )}
+
           {section === 'registrations' && (
             <div className="space-y-5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white border border-[#E5E0D5] rounded-2xl p-2.5">
