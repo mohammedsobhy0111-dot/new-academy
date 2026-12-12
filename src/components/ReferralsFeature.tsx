@@ -1,3 +1,4 @@
+export const PROSPECTS_COLLECTION = 'prospective_parents';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   addDoc,
