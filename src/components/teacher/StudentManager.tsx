@@ -169,7 +169,7 @@ const emptyStudentForm = {
   studentPhone: '',
   parentName: '',
   parentPhone: '',
-  academicStatus: 'جيد' as AcademicStatus,
+  academicStatus: '' as AcademicStatus,
   tuitionStatus: 'غير مدفوع' as TuitionStatus,
   tuitionAmountDue: 0,
   tuitionAmountPaid: 0,
@@ -2829,6 +2829,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 }
                 className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm"
               >
+                <option value="">لم يُقيَّم بعد (يُحدَّد لاحقًا)</option>
                 {ACADEMIC_STATUSES.map((st) => (
                   <option key={st} value={st}>
                     {st}
@@ -2879,19 +2880,9 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 <label className="block text-xs font-semibold text-[#334155] mb-1.5">
                   المدفوع (ج.م)
                 </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={form.tuitionAmountPaid}
-                  onChange={(e) => {
-                    const paid = Number(e.target.value);
-                    const due = Number(form.tuitionAmountDue) || 0;
-                    const nextStatus: TuitionStatus =
-                      due > 0 && paid >= due ? 'مدفوع' : paid > 0 ? 'جزئي' : 'غير مدفوع';
-                    setForm({ ...form, tuitionAmountPaid: paid, tuitionStatus: nextStatus });
-                  }}
-                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#D8D1C4] rounded-lg text-sm font-mono tabular-nums"
-                />
+                <div className="w-full px-3 py-2 bg-[#F1EFEA] border border-[#D8D1C4] rounded-lg text-[11px] leading-5 text-[#64748B]">
+                  لا يتم تحصيل أي مبلغ عند التسجيل. يُسجَّل المستحق فقط، ويُدفع لاحقًا من شيت الطالب.
+                </div>
               </div>
             </div>
           </div>
