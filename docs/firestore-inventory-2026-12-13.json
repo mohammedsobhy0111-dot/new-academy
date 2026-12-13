@@ -1,0 +1,138 @@
+{
+  "capturedAt": "2026-12-13T11:02+02:00",
+  "note": "Inventory of document IDs read from the Firebase console data browser. This is NOT a restorable backup: it records which documents exist, not their field values.",
+  "project": "lofty-wall-87cdj",
+  "database": "ai-studio-newacademy-ff32826b-3f6d-44f1-b095-4c5d2271b0c3",
+  "counts": {
+    "students": 3,
+    "enrollment_cards": 2,
+    "groups_or_classes": 1,
+    "parent_alerts": 8,
+    "prospective_parents": 1,
+    "referral_codes": 2,
+    "schedules": 3,
+    "sessions": 1,
+    "class_sessions": 1,
+    "attendance": 2,
+    "student_records": 3,
+    "student_teacher": 3,
+    "subject_tabs": 2,
+    "summaries": 1,
+    "analysis_reports": 1,
+    "announcements": 1,
+    "audit_logs": 51,
+    "center_settings": 1,
+    "authorized_teachers": 3,
+    "teacher_profiles": 3,
+    "teacher_passcodes": 3
+  },
+  "students": [
+    {
+      "id": "std_mxg0v7ne_ryvlbnp6",
+      "name": "محمد صبحي مرسي سراج",
+      "code": "101",
+      "card": "pt_957c51c22634cca4b94ed50f9886b91527fccf88"
+    },
+    {
+      "id": "std_mxhjbtqg_umud27l5",
+      "name": "محمد عمر فتح الله",
+      "code": "101",
+      "card": "pt_d4280be21113645ec491fcbdf8fa03e7f4341ba8"
+    },
+    {
+      "id": "std_mxkglti4_p57mc870",
+      "name": "سلمي احمد جودة",
+      "code": "102",
+      "card": null
+    }
+  ],
+  "ids": {
+    "enrollment_cards": [
+      "pt_957c51c22634cca4b94ed50f9886b91527fccf88",
+      "pt_d4280be21113645ec491fcbdf8fa03e7f4341ba8"
+    ],
+    "groups_or_classes": [
+      "grp_mxkf5ll6_i4n5ncvo"
+    ],
+    "parent_alerts": [
+      "palert_d1_std_mxg0v7ne_ryvlbnp6",
+      "palert_d1_std_mxhjbtqg_umud27l5",
+      "palert_mrep_2026_12_std_mxg0v7ne_ryvlbnp6",
+      "palert_mrep_2026_12_std_mxhjbtqg_umud27l5",
+      "palert_mrep_2026_12_std_mxkglti4_p57mc870",
+      "palert_rule_fees_std_mxhjbtqg_umud27l5_2026-12-10_u2pm",
+      "palert_welcome_std_mxg0v7ne_ryvlbnp6",
+      "palert_welcome_std_mxkglti4_p57mc870"
+    ],
+    "prospective_parents": [
+      "FExgYR7wodVi2MKKIWCT"
+    ],
+    "referral_codes": [
+      "46pvjk",
+      "qiye4u"
+    ],
+    "schedules": [
+      "sch_demo_1",
+      "sch_demo_2",
+      "sch_grp_grp_mxkf5ll6_i4n5ncvo"
+    ],
+    "sessions": [
+      "sess_mxkgt9jc_f4qvbmrt"
+    ],
+    "class_sessions": [
+      "sess_mxkgt9jc_f4qvbmrt"
+    ],
+    "attendance": [
+      "att_sess_mxkgt9jc_f4qvbmrt_std_mxg0v7ne_ryvlbnp6",
+      "att_sess_mxkgt9jc_f4qvbmrt_std_mxkglti4_p57mc870"
+    ],
+    "student_records": [
+      "rec_mxg1ut9h_k3t87f3k",
+      "rec_mxg1vket_4i4d5ar8",
+      "rec_mxkixyl2_d9dwdlmx"
+    ],
+    "student_teacher": [
+      "std_mxg0v7ne_ryvlbnp6__tch_mohammed_sobhy",
+      "std_mxhjbtqg_umud27l5__tch_mohammed_omar",
+      "std_mxkglti4_p57mc870__tch_mohammed_sobhy"
+    ],
+    "subject_tabs": [
+      "tab_math",
+      "tab_science"
+    ],
+    "summaries": [
+      "sum_demo_1"
+    ],
+    "analysis_reports": [
+      "rep_mxlh0yhm_bm1d86cm"
+    ],
+    "announcements": [
+      "ann_demo_1"
+    ],
+    "center_settings": [
+      "top_admin"
+    ],
+    "teacher_profiles": [
+      "tch_ahmed_kafafy",
+      "tch_mohammed_omar",
+      "tch_mohammed_sobhy"
+    ],
+    "teacher_passcodes": [
+      "ahmedkefafy18_at_gmail_dot_com",
+      "mohammedsobhy752_at_gmail_dot_com",
+      "mohammedumar2008m_at_gmail_dot_com"
+    ],
+    "authorized_teachers": [
+      "ahmedkefafy18_at_gmail_dot_com",
+      "mohammedsobhy752_at_gmail_dot_com",
+      "mohammedumar2008m_at_gmail_dot_com"
+    ],
+    "audit_logs_first5": [
+      "aud_mxfwtisn_67fe3tgh",
+      "aud_mxfwwzzr_piu3b3ch",
+      "aud_mxfxqeic_1exk7uks",
+      "aud_mxg0v7ni_lj92iwa4",
+      "aud_mxg1utq4_frd4qhm3"
+    ]
+  }
+}
