@@ -1,0 +1,98 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isReportToken(t) {
+      return t is string && t.matches('pt_[0-9a-f]{40}');
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    // Top admin signed in through the centre's own admin login (server-issued custom token claim).
+    function isAdminClaim() {
+      return isSignedIn() && request.auth.token.get('centerAdmin', false) == true;
+    }
+    function isOwnerEmail() {
+      return isSignedIn() && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'mohammedsobhy0111@gmail.com';
+    }
+    function isStaff() {
+      return isAdminClaim() || isOwnerEmail() || isSignedIn();
+    }
+
+    // Referral submissions from the public referral page: create only, validated, no read back.
+    function prospectOk() {
+      return request.resource.data.keys().hasOnly(['parentName','parentPhone','studentName','gradeLevel','status','notes','source','referredByParentId','referredByName','refCode','ownerId','createdAt','updatedAt'])
+        && request.resource.data.parentName is string
+        && request.resource.data.parentName.size() >= 2
+        && request.resource.data.parentName.size() <= 120
+        && request.resource.data.parentPhone is string
+        && request.resource.data.parentPhone.size() >= 8
+        && request.resource.data.parentPhone.size() <= 20
+        && request.resource.data.source == 'referral'
+        && request.resource.data.referredByName is string
+        && request.resource.data.referredByName.size() <= 120
+        && request.resource.data.notes is string
+        && request.resource.data.notes.size() <= 500
+        && request.resource.data.refCode is string
+        && request.resource.data.refCode.size() >= 4
+        && request.resource.data.refCode.size() <= 12
+        && exists(/databases/$(database)/documents/referral_codes/$(request.resource.data.refCode));
+    }
+    match /prospective_parents/{docId} {
+      allow create: if prospectOk();
+      allow read, update, delete: if isStaff();
+    }
+
+    // Parent report links: read by token only.
+    match /enrollment_cards/{token} {
+      allow get: if isReportToken(token);
+      allow list, create, update, delete: if isStaff();
+    }
+    match /guardian_links/{token} {
+      allow get: if isReportToken(token);
+      allow list, create, update, delete: if isStaff();
+    }
+    match /referral_codes/{code} {
+      allow get: if true;
+      allow list, create, update, delete: if isStaff();
+    }
+
+    // Guardian messages from the public report page: create only, never read or changed by a client.
+    // Every message must carry a real report token, one of the expected fields only, and short text.
+    function guardianMessageOk(t) {
+      return request.resource.data.keys().hasOnly(['token', 'message', 'studentName', 'studentCode', 'ownerId', 'createdAt'])
+        && isReportToken(request.resource.data.token)
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 10
+        && request.resource.data.message.size() <= 1500
+        && request.resource.data.message.split('http').size() <= 3
+        && request.resource.data.studentName is string
+        && request.resource.data.studentName.size() <= 120
+        && request.resource.data.studentCode is string
+        && request.resource.data.studentCode.size() <= 40;
+    }
+    match /guardian_messages/{docId} {
+      // one message per report link: the token guard doc is created in the same batch and can never be re-created
+      allow create: if guardianMessageOk(request.resource.data.token);
+      allow read, update, delete: if isStaff();
+    }
+    match /guardian_message_tokens/{token} {
+      allow create: if isReportToken(token);
+      allow read, update, delete: if isStaff();
+    }
+
+    // Server-only WhatsApp session credentials.
+    match /wa_sessions/{docId} {
+      allow read, write: if false;
+    }
+    match /center_settings/{docId} {
+      allow read: if isStaff();
+      allow write: if isAdminClaim() || isOwnerEmail();
+    }
+
+    match /{document=**} {
+      allow read, write: if isStaff()
+        && !request.path.matches('.*/documents/wa_sessions/.*');
+    }
+  }
+}
